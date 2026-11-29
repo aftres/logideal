@@ -1,0 +1,1558 @@
+<!DOCTYPE html>
+<html lang="en" data-theme=""><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="LogiDeal — a local-first quest wallet with encrypted escrow and AI adjudication.">
+<title>LogiDeal · MagiDeal — quest wallet</title>
+<style>
+
+/* ============ TOKENS ============ */
+:root[data-theme="logi"]{
+  --bg:#05080e; --bg2:#0a1220; --panel:rgba(10,18,31,.88); --panel2:#0d1626;
+  --line:#1a2a3d; --line2:#274360; --ink:#d9efe4; --dim:#618070; --faint:#33485c;
+  --accent:#34f5a5; --accent2:#5bc8ff; --warn:#ffb454; --danger:#ff5f76; --violet:#b78cff;
+  --on-accent:#03130b;
+  --font-d:'Michroma','Noto Sans SC',sans-serif; --font-b:'IBM Plex Mono','Noto Sans SC',monospace;
+  --r-card:3px; --r-chip:2px; --r-btn:3px;
+  --glow:0 0 18px rgba(52,245,165,.18);
+}
+:root[data-theme="magi"]{
+  --bg:#e7dab8; --bg2:#f2e8cd; --panel:#f8f0da; --panel2:#efe4c6;
+  --line:#d3c194; --line2:#b39e6d; --ink:#2d2312; --dim:#8a7a56; --faint:#c7b48a;
+  --accent:#96660f; --accent2:#8a2f2b; --warn:#b06a1f; --danger:#8a2f2b; --violet:#5b4a8a;
+  --on-accent:#f8f0da;
+  --font-d:'Cormorant Garamond','Noto Serif SC',serif; --font-b:'Noto Serif SC',serif;
+  --r-card:12px 3px 12px 3px; --r-chip:10px 2px 10px 2px; --r-btn:4px;
+  --glow:0 6px 24px rgba(90,70,20,.18);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{min-height:100%}
+body{
+  min-height:100dvh; background:var(--bg); color:var(--ink);
+  font-family:var(--font-b); font-size:15px; line-height:1.65;
+  display:flex; justify-content:center; overflow-x:hidden;
+  transition:background .5s ease, color .5s ease;
+}
+/* textures */
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;transition:opacity .5s}
+:root[data-theme="logi"] body::before{
+  background:
+    linear-gradient(rgba(52,245,165,.045) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(52,245,165,.045) 1px,transparent 1px);
+  background-size:44px 44px;
+  mask-image:radial-gradient(ellipse at 50% 20%,black 30%,transparent 85%);
+}
+:root[data-theme="logi"] body::after{
+  content:"";position:fixed;left:0;right:0;height:120px;top:-120px;z-index:0;pointer-events:none;
+  background:linear-gradient(180deg,transparent,rgba(52,245,165,.05),transparent);
+  animation:scan 9s linear infinite;
+}
+@keyframes scan{to{transform:translateY(120vh)}}
+:root[data-theme="magi"] body::before{
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+}
+body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  background:radial-gradient(ellipse at 50% 0%,transparent 55%,rgba(0,0,0,.14));}
+#app{position:relative;z-index:1;width:100%;max-width:620px;padding:26px 18px 130px}
+:root[data-theme="magi"] #app{max-width:640px}
+
+/* ============ SHARED WIDGETS ============ */
+.topbar{display:flex;align-items:center;gap:14px;margin-bottom:26px}
+.wordmark{font-family:var(--font-d);font-size:20px;letter-spacing:.35em;line-height:1.05}
+:root[data-theme="magi"] .wordmark{letter-spacing:.22em;font-weight:700;font-size:23px}
+.wm-sub{display:block;font-family:var(--font-b);font-size:9.5px;letter-spacing:.42em;color:var(--dim);margin-top:5px}
+:root[data-theme="magi"] .wm-sub{letter-spacing:.3em}
+.icon-btn{
+  width:40px;height:40px;flex:0 0 40px;display:grid;place-items:center;cursor:pointer;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r-btn);color:var(--dim);
+  transition:.25s;
+}
+.icon-btn:hover{color:var(--accent);border-color:var(--line2);box-shadow:var(--glow)}
+.topbar .sp{flex:1}
+h1{font-family:var(--font-d);font-size:24px;letter-spacing:.12em;font-weight:600}
+:root[data-theme="magi"] h1{font-size:27px}
+h2{font-family:var(--font-d);font-size:13px;letter-spacing:.22em;color:var(--dim);
+  margin:30px 0 12px;display:flex;align-items:center;gap:10px;text-transform:uppercase}
+h2::after{content:"";flex:1;height:1px;background:var(--line)}
+.btn{
+  font-family:var(--font-b);font-size:14px;font-weight:600;letter-spacing:.14em;cursor:pointer;
+  padding:14px 22px;border-radius:var(--r-btn);border:1px solid var(--line2);
+  background:var(--panel2);color:var(--ink);transition:.22s;display:inline-flex;align-items:center;justify-content:center;gap:9px;
+}
+.btn:hover{border-color:var(--accent);color:var(--accent);box-shadow:var(--glow);transform:translateY(-1px)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.primary:hover{filter:brightness(1.1);color:var(--on-accent)}
+.btn.danger{border-color:var(--danger);color:var(--danger)}
+.btn.danger:hover{background:var(--danger);color:var(--on-accent)}
+.btn.sm{padding:8px 14px;font-size:12px}
+.btn:disabled{opacity:.4;cursor:not-allowed;transform:none;box-shadow:none}
+.field{margin-bottom:18px}
+.field label{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;letter-spacing:.18em;color:var(--dim);margin-bottom:7px;text-transform:uppercase}
+.field .hint{font-size:11px;letter-spacing:.05em;text-transform:none;color:var(--faint)}
+input[type=text],select,textarea{
+  width:100%;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-card);
+  color:var(--ink);font-family:var(--font-b);font-size:14px;padding:12px 14px;outline:none;transition:.2s;
+}
+textarea{min-height:96px;resize:vertical}
+input:focus,textarea:focus{border-color:var(--accent);box-shadow:var(--glow)}
+::placeholder{color:var(--faint)}
+select{cursor:pointer}
+select option{background:var(--panel2);color:var(--ink)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-card);padding:18px;backdrop-filter:blur(4px)}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;font-size:11px;letter-spacing:.14em;font-weight:600;
+  padding:4px 11px;border-radius:var(--r-chip);border:1px solid;white-space:nowrap;
+}
+.chip .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.chip.st-open{color:var(--accent);border-color:var(--accent)}
+.chip.st-open .dot{animation:pulse 1.6s ease infinite}
+.chip.st-progress{color:var(--accent2);border-color:var(--accent2)}
+.chip.ok{color:var(--accent);border-color:var(--accent)}
+.chip.st-done{color:var(--dim);border-color:var(--faint)}
+@keyframes pulse{50%{opacity:.25}}
+.mono{font-variant-numeric:tabular-nums;letter-spacing:.06em}
+.muted{color:var(--dim)} .small{font-size:12.5px}
+.hr{height:1px;background:var(--line);margin:18px 0}
+details{border:1px solid var(--line);border-radius:var(--r-card);background:var(--panel);margin-bottom:10px}
+details summary{cursor:pointer;padding:12px 15px;font-size:13px;letter-spacing:.1em;color:var(--dim);list-style:none;display:flex;justify-content:space-between}
+details summary::after{content:"+";color:var(--faint)}
+details[open] summary::after{content:"−"}
+details .body{padding:0 15px 14px;font-size:13.5px}
+.toast{
+  position:fixed;bottom:26px;left:50%;transform:translate(-50%,20px);z-index:60;opacity:0;pointer-events:none;
+  background:var(--panel2);border:1px solid var(--accent);color:var(--accent);
+  padding:10px 20px;border-radius:var(--r-btn);font-size:13px;letter-spacing:.12em;transition:.3s;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+
+/* ============ MODAL / DROP ============ */
+.modal-ov{position:fixed;inset:0;z-index:55;background:rgba(3,6,10,.6);display:grid;place-items:center;padding:20px;animation:fade .18s ease}
+@keyframes fade{from{opacity:0}}
+.modal{width:100%;max-width:400px;background:var(--panel2);border:1px solid var(--line2);border-radius:var(--r-card);padding:20px;box-shadow:var(--glow)}
+.modal .m-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:16px;font-family:var(--font-d);font-size:13px;letter-spacing:.18em;color:var(--dim);text-transform:uppercase}
+.drop{border:1px dashed var(--line2);border-radius:var(--r-card);padding:22px 14px;text-align:center;color:var(--dim);cursor:pointer;font-size:13px;letter-spacing:.06em;transition:.2s}
+.drop:hover,.drop.over{border-color:var(--accent);color:var(--accent);box-shadow:var(--glow)}
+.fmeta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--dim)}
+
+/* ============ GATE ============ */
+.gate{position:fixed;inset:0;z-index:50;display:flex;flex-direction:column;background:#05080e}
+.gate-row{flex:1;display:flex;min-height:0}
+.gate-panel{
+  flex:1;border:0;cursor:pointer;position:relative;overflow:hidden;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+  font-family:inherit;transition:flex .5s cubic-bezier(.22,1,.36,1);padding:30px 18px;text-align:center;
+}
+.gate-panel:hover{flex:1.35}
+.gate-logi{background:#05080e;color:#d9efe4;
+  background-image:linear-gradient(rgba(52,245,165,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(52,245,165,.06) 1px,transparent 1px);
+  background-size:40px 40px}
+.gate-magi{background:#ece0c0;color:#2d2312;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.06'/%3E%3C/svg%3E")}
+.gate-logi::after{content:"";position:absolute;top:0;bottom:0;right:0;width:1px;background:linear-gradient(180deg,transparent,#34f5a5,transparent);opacity:.6}
+.gate-name{font-size:clamp(26px,5vw,44px);letter-spacing:.32em;line-height:1}
+.gate-logi .gate-name{font-family:'Michroma','Noto Sans SC',sans-serif;color:#34f5a5;text-shadow:0 0 26px rgba(52,245,165,.45)}
+.gate-magi .gate-name{font-family:'Cormorant Garamond','Noto Serif SC',serif;font-weight:700;color:#8a2f2b;letter-spacing:.2em}
+.gate-sub{font-size:13px;letter-spacing:.3em;opacity:.75}
+.gate-tag{font-size:12px;letter-spacing:.18em;opacity:.55;line-height:2}
+.gate-desc{max-width:38ch;font-size:11.5px;line-height:1.95;letter-spacing:.03em;opacity:.52}
+.gate-logi .gate-sub,.gate-logi .gate-tag{font-family:'IBM Plex Mono','Noto Sans SC',monospace}
+.gate-magi .gate-sub,.gate-magi .gate-tag{font-family:'Noto Serif SC',serif}
+.gate-glyph{width:96px;height:96px;display:grid;place-items:center;margin-bottom:8px}
+.gate-logi .gate-glyph svg{filter:drop-shadow(0 0 10px rgba(52,245,165,.5))}
+.gate-magi .gate-glyph svg{animation:spin 40s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.gate-foot{padding:16px;text-align:center;font-size:11px;letter-spacing:.4em;color:#5f7d74;background:#05080e;font-family:'IBM Plex Mono','Noto Sans SC',monospace}
+.gate-langs{display:flex;gap:6px;justify-content:center;margin-top:10px;letter-spacing:.1em}
+.gate-langs button{background:none;border:1px solid #2a3f39;color:#5f7d74;font:inherit;font-size:10px;letter-spacing:.16em;padding:4px 10px;border-radius:99px;cursor:pointer;transition:.18s}
+.gate-langs button:hover{color:#34f5a5;border-color:#34f5a5}
+.gate-langs button.on{color:#34f5a5;border-color:#34f5a5}
+
+/* ============ EDITION NOTES（版本说明 = 说明书） ============ */
+.edcard{border:1px solid var(--line);border-radius:var(--r-card);background:var(--panel);padding:14px 16px;margin-top:10px}
+.edcard.cur{border-color:var(--accent);box-shadow:var(--glow)}
+.edhead{display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:11px;letter-spacing:.16em;color:var(--dim);margin-bottom:7px}
+.edhead b{color:var(--accent);font-size:12.5px;letter-spacing:.12em}
+.eddesc{font-size:12.5px;line-height:1.75;color:var(--ink);opacity:.9}
+.edflow{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:9px 0 7px;font-size:11px;color:var(--dim)}
+.edflow span{border:1px solid var(--line2);border-radius:99px;padding:2px 8px;white-space:nowrap}
+.edflow i{font-style:normal;color:var(--faint)}
+.edai{font-size:11.5px;line-height:1.7;color:var(--dim)}
+@media (max-width:640px){.gate-row{flex-direction:column}.gate-logi::after{right:0;left:0;top:auto;bottom:0;width:auto;height:1px;background:linear-gradient(90deg,transparent,#34f5a5,transparent)}}
+
+/* ============ BOARD ============ */
+.board-head{display:flex;align-items:baseline;gap:12px;margin:6px 0 18px}
+.board-head .count{font-size:12px;color:var(--dim);letter-spacing:.2em}
+.qcard{
+  display:block;width:100%;text-align:left;cursor:pointer;margin-bottom:12px;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r-card);
+  padding:16px 17px;color:var(--ink);font-family:var(--font-b);transition:.22s;position:relative;overflow:hidden;
+}
+.qcard::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--faint);transition:.22s}
+.qcard:hover{border-color:var(--line2);box-shadow:var(--glow);transform:translateY(-2px)}
+.qcard.so::before{background:var(--accent)} .qcard.sp2::before{background:var(--accent2)}
+.qcard.sd::before{background:var(--faint)}
+.qc-top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px}
+.qname{font-size:16px;font-weight:600;letter-spacing:.04em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qc-reward{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--dim);margin-bottom:6px}
+.qc-reward svg{flex:0 0 auto}
+.qc-meta{font-size:11px;color:var(--faint);letter-spacing:.1em}
+.empty{border:1px dashed var(--line2);border-radius:var(--r-card);padding:54px 20px;text-align:center;color:var(--dim)}
+.empty .g{font-size:34px;letter-spacing:.3em;margin-bottom:14px;color:var(--faint)}
+.dock{
+  position:fixed;bottom:0;left:0;right:0;z-index:20;display:flex;justify-content:center;gap:12px;
+  padding:14px 18px calc(14px + env(safe-area-inset-bottom));
+  background:linear-gradient(180deg,transparent,var(--bg) 38%);
+}
+.dock .btn{flex:0 1 240px}
+
+/* ============ PUBLISH DONE ============ */
+.seal-stage{display:grid;place-items:center;padding:22px 0 8px}
+.seal-stage canvas{image-rendering:pixelated;border-radius:var(--r-card)}
+.seal-ring{width:216px;height:216px;display:grid;place-items:center;position:relative}
+.seal-ring svg{position:absolute;inset:0}
+:root[data-theme="magi"] .seal-ring svg{animation:spin 34s linear infinite}
+:root[data-theme="logi"] .seal-ring svg{animation:pulse 2.4s ease infinite}
+.code-box{
+  font-family:'IBM Plex Mono',monospace;font-size:12px;word-break:break-all;line-height:1.9;
+  background:var(--bg2);border:1px dashed var(--line2);border-radius:var(--r-card);
+  padding:14px;color:var(--dim);max-height:120px;overflow:auto;
+}
+:root[data-theme="magi"] .code-box{font-family:'Noto Serif SC',serif}
+
+/* ============ DETAIL ============ */
+.d-head{margin-bottom:6px}
+.d-title-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.d-title-row h1{flex:1}
+.meta-grid{display:grid;grid-template-columns:auto 1fr;gap:5px 16px;font-size:12.5px;margin-top:14px}
+.meta-grid dt{color:var(--faint);letter-spacing:.14em}
+.meta-grid dd{color:var(--dim);word-break:break-all}
+.sealbox{border:1px solid var(--line2);border-radius:var(--r-card);padding:18px;display:flex;gap:16px;align-items:center;background:var(--panel)}
+.sealbox .ic{flex:0 0 54px;width:54px;height:54px;display:grid;place-items:center}
+.sealbox.locked .ic svg{animation:pulse 2.2s ease infinite}
+.sealbox.unlocked{border-style:dashed}
+.sealbox .amt{font-size:15px;font-weight:600}
+.sealbox .st{font-size:11px;letter-spacing:.2em;color:var(--dim)}
+.sealbox.locked .st{color:var(--warn)}
+.sealbox.unlocked .st{color:var(--accent)}
+.timeline{display:flex;margin:6px 0 2px}
+.tl-node{flex:1;text-align:center;position:relative;padding-top:22px;font-size:11px;letter-spacing:.12em;color:var(--faint)}
+.tl-node::before{content:"";position:absolute;top:8px;left:50%;transform:translateX(-50%);width:9px;height:9px;border-radius:50%;background:var(--faint)}
+.tl-node::after{content:"";position:absolute;top:12px;left:calc(50% + 8px);right:calc(-50% + 8px);height:1px;background:var(--line)}
+.tl-node:last-child::after{display:none}
+.tl-node.on{color:var(--accent)} .tl-node.on::before{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+.verdict-doc{border:1px solid var(--line2);border-radius:var(--r-card);background:var(--panel2);padding:20px;position:relative}
+:root[data-theme="magi"] .verdict-doc{border-style:double;border-width:3px}
+.verdict-doc .vd-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.verdict-doc .stamp{
+  font-size:11px;letter-spacing:.2em;font-weight:700;padding:5px 10px;border:1.5px solid currentColor;border-radius:var(--r-chip);transform:rotate(-4deg);
+}
+.stamp.ok{color:var(--accent)} .stamp.no{color:var(--danger)}
+.review{border:1px solid var(--line);border-radius:var(--r-card);padding:15px;margin-bottom:10px;background:var(--panel)}
+.review .who{font-size:11px;letter-spacing:.2em;color:var(--dim);margin-bottom:6px}
+.stars{color:var(--accent);letter-spacing:4px;font-size:15px}
+.stars button{background:none;border:0;color:var(--faint);font-size:19px;cursor:pointer;padding:0 2px;transition:.15s}
+.stars button.on,.stars button:hover{color:var(--accent)}
+.bard{margin-top:6px;padding:16px 18px;border-left:2px solid var(--accent);color:var(--dim);font-style:italic;font-size:13.5px}
+.action-box{margin-top:26px;border-top:1px solid var(--line);padding-top:20px;display:flex;flex-direction:column;gap:10px}
+.action-box .row{display:flex;gap:10px;flex-wrap:wrap}
+.action-box .row .btn{flex:1;min-width:150px}
+
+/* ============ SETTINGS ============ */
+.seg{display:flex;border:1px solid var(--line2);border-radius:var(--r-btn);overflow:hidden}
+.seg button{flex:1;padding:12px;background:transparent;border:0;color:var(--dim);font-family:var(--font-b);font-size:13px;letter-spacing:.12em;cursor:pointer;transition:.2s}
+.seg button.on{background:var(--accent);color:var(--on-accent);font-weight:600}
+.idrow{display:flex;align-items:center;gap:10px;padding:11px 13px;border:1px solid var(--line);border-radius:var(--r-card);background:var(--panel);margin-bottom:8px}
+.idrow .code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}
+.idrow .nm{font-weight:600;font-size:13.5px}
+.idrow .icon-btn{width:32px;height:32px;flex-basis:32px}
+.linkrow{display:flex;gap:10px;flex-wrap:wrap}
+.linkrow a{color:var(--accent2);text-decoration:none;border-bottom:1px dashed var(--faint);font-size:13.5px;letter-spacing:.06em}
+.linkrow a:hover{border-color:var(--accent2)}
+.busy-ov{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:80;backdrop-filter:blur(2px)}
+.busy-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 22px;font-size:13.5px;letter-spacing:.06em;display:flex;align-items:center;gap:10px}
+.busy-card .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.spin{display:inline-block;width:10px;height:10px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:rot .8s linear infinite;vertical-align:-1px;margin-right:6px}
+@keyframes rot{to{transform:rotate(360deg)}}
+.reveal{animation:up .45s cubic-bezier(.22,1,.36,1) both}
+@keyframes up{from{opacity:0;transform:translateY(14px)}}
+/* ============ FIRST-RUN ONBOARDING（第一次使用引导） ============ */
+.ob-lead{font-size:13px;line-height:1.8;color:var(--dim);margin-bottom:4px}
+.ob-card{margin-top:14px}
+.ob-card h2{margin-top:0}
+.ob-flow{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:9px}
+.ob-flow li{display:flex;gap:10px;align-items:flex-start;font-size:13px;line-height:1.7}
+.ob-flow li b{flex:none;width:22px;height:22px;border-radius:50%;border:1px solid var(--accent);color:var(--accent);font-size:11px;display:inline-flex;align-items:center;justify-content:center;margin-top:1px}
+.ob-flow li span{color:var(--ink);opacity:.92}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div class="toast" id="toast"></div>
+
+<script>
+'use strict';
+/* ================= STATE ================= */
+const LS='logideal.v1';
+let S={theme:null,lang:'en',view:'gate',stack:[],quests:[],ids:[],wallets:[],reviews:{},api:{provider:'local',ep:'',key:'',model:''},detailId:null,pending:null,lastCode:'',pendingFile:null,pendingFileObj:null,modal:null,seedSig:null,online:false,sample:false,meId:null,meta:null,busy:false};
+function save(){localStorage.setItem(LS,JSON.stringify({theme:S.theme,lang:S.lang,quests:S.quests,ids:S.ids,reviews:S.reviews,api:S.api,seedSig:S.seedSig||null,meId:S.meId||null,sample:!!S.sample}))}
+function load(){try{const d=JSON.parse(localStorage.getItem(LS));if(d){Object.assign(S,{theme:d.theme||null,lang:d.lang||'en',quests:d.quests||[],ids:d.ids||[],reviews:d.reviews||{},sample:!!d.sample});S.seedSig=d.seedSig||null;S.meId=d.meId||null;S.api=Object.assign({provider:'local',ep:'',key:'',model:''},d.api||{});S.quests.forEach(q=>{if(q.status!=='open'&&q.status!=='progress'&&q.status!=='done')q.status=q.verdict?'done':'progress'})}}catch(e){}}
+
+/* ================= UTILS ================= */
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const hash=s=>{let h=5381;for(let i=0;i<s.length;i++)h=(h*33^s.charCodeAt(i))>>>0;return h};
+const fmt=ts=>{const d=new Date(ts),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`};
+function b64e(o){const b=new TextEncoder().encode(JSON.stringify(o));let s='';b.forEach(c=>s+=String.fromCharCode(c));return btoa(s).replaceAll('+','-').replaceAll('/','_').replaceAll('=','')}
+const fmtSize=s=>s<1024?s+' B':s<1048576?(s/1024).toFixed(1)+' KB':(s/1048576).toFixed(1)+' MB';
+function b64d(s){const b=atob(s.replaceAll('-','+').replaceAll('_','/'));const u=Uint8Array.from(b,c=>c.charCodeAt(0));return JSON.parse(new TextDecoder().decode(u))}
+function genIdCode(){const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<12;i++){s+=a[Math.floor(Math.random()*a.length)];if(i%4===3&&i<11)s+='-'}return 'LG-'+s}
+function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(t._x);t._x=setTimeout(()=>t.classList.remove('show'),1800)}
+function copyTxt(t2,m){navigator.clipboard?.writeText(t2).then(()=>toast(m||'COPIED')).catch(()=>toast(m||'COPIED'))}
+
+/* ================= CORE REST 适配层（core 不含 UI：这里只经 HTTP 对接） ================= */
+const API={
+ async req(method,path,body){
+  const opt={method,headers:{}};
+  if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body)}
+  const r=await fetch(path,opt);
+  let j=null;try{j=await r.json()}catch(e){/* 非 JSON */}
+  if(!r.ok||(j&&j.error))throw new Error((j&&j.error)||('HTTP '+r.status));
+  return j;
+ },
+ get:p=>API.req('GET',p),
+ post:(p,b)=>API.req('POST',p,b||{}),
+ patch:(p,b)=>API.req('PATCH',p,b||{})
+};
+const errHuman=e=>String((e&&e.message)||e).replace(/\s+/g,' ').slice(0,140);
+const walletName=id=>{const w=(S.wallets||[]).find(x=>x.walletId===id);return w?w.name:(id?short(id):'')};
+const curWallet=()=>(S.wallets||[]).find(w=>w.walletId===S.meId)||null;
+const aiReady=()=>!!(S.meta&&S.meta.aiEnv&&S.meta.aiEnv.LOGIDEAL_AI_KEY);
+function fileToB64(f){return new Promise((res,rej)=>{const r=new FileReader();r.onerror=()=>rej(new Error('文件读取失败'));r.onload=()=>res(String(r.result).split(',')[1]||'');r.readAsDataURL(f)})}
+// deal（core 字段）→ quest（UI 视图字段）。视图层只认 quest，不直接碰 deal。
+function toQuest(d){
+ const ev=(d.evidence||[]).filter(e=>e&&e.content);
+ const st=d.state==='posted'?'open':(d.state==='settled'||d.state==='failed')?'done':d.state==='adjudicating'?'hearing':'progress';
+ return {
+  id:d.id,name:d.title,content:d.terms||'',safety:'',fallback:'',
+  reward:d.faceValue||'',creatorId:d.client,creatorName:walletName(d.client),
+  contractorId:d.hero||null,contractorName:d.hero?walletName(d.hero):'',
+  designatedHero:d.designatedHero||null,
+  contractorCode:null,judgeCode:null,
+  status:st,ts:Date.parse(d.createdAt)||Date.now(),
+  file:d.asset?{name:d.asset.name,size:d.asset.size,fp:'0x'+String(d.asset.sha256||'').slice(0,8).toUpperCase()}:null,
+  evidence:ev.length?{text:ev.map(e=>e.content).join('\n'),ts:Date.parse(ev[ev.length-1].at)||Date.now()}:null,
+  verdict:d.verdict?{approve:d.state==='settled',text:d.verdict.reason||'',byName:d.verdict.adjudicator||'',ai:true,ts:Date.parse(d.verdict.at)||Date.now()}:null,
+  reviews:(S.reviews&&S.reviews[d.id])||null,
+  storeState:d.state,raw:d
+ };
+}
+// 从服务端拉真实状态（钱包 + 任务 + 元信息）。失败 = 保持示例模式。
+async function refresh(){
+ const [ws,meta]=await Promise.all([API.get('/wallets'),API.get('/meta')]);
+ S.meta=meta||null;
+ S.wallets=ws||[];
+ S.ids=(ws||[]).map(w=>({code:w.walletId,name:w.name,default:!!w.default}));
+ if(!S.meId||!S.ids.some(x=>x.code===S.meId))S.meId=((S.ids.find(x=>x.default)||S.ids[0]||{}).code)||null;
+ // 每个身份只看自己的单：委托方或受托方是当前身份（D-31）。别人的单要凭合约码才看得到。
+ const ds=await API.get('/deals'+(S.meId?`?wallet=${encodeURIComponent(S.meId)}`:''));
+ S.quests=(ds||[]).map(toQuest);
+ S.online=true;S.sample=false;
+ save();
+}
+// 解密取钱（勇者下载 / 委托方取回）：blob 触发浏览器下载（party = 当前钱包 walletId）
+async function downloadMoney(d,party){
+ try{
+  const r=await fetch(`/deals/${encodeURIComponent(d.id)}/download?party=${encodeURIComponent(party)}`);
+  if(!r.ok){let j=null;try{j=await r.json()}catch(e){}throw new Error((j&&j.error)||('HTTP '+r.status))}
+  const blob=await r.blob();const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);a.download=(d.asset&&d.asset.name)||'asset.bin';a.click();URL.revokeObjectURL(a.href);
+  toast(t('downloadOk'));
+ }catch(e){toast(t('downloadFail')+errHuman(e))}
+}
+// 提交履约证明后立即请 AI 裁决（D-30/D-32）：已对接 opencode → /hear（AI 真读卷宗，
+// 必要时先追问 1~2 轮）；否则已配置模型端点 → /hear（同样走追问）；都没有 → 留给双方自判。
+// v0.1 双方同机，故以委托方身份发起；跨机后由委托人本机点。
+async function autoJudge(q){
+ const id=encodeURIComponent(q.id);
+ if(!((S.meta&&S.meta.ocHooked)||aiReady())){toast(t('judgeManual'));return}
+ try{
+  const r=await API.post(`/deals/${id}/hear`,{wallet:q.creatorId});
+  if(r&&r.ok===false){toast(t('judgeManual'));return}
+  if(r&&r.hearing)toast(t('hearingAsked'));
+ }catch(e){toast(t('judgeManual'))}
+}
+
+/* ================= I18N ================= */
+const STR={
+logi:{zh:{
+ board:'委托看板',count:'笔委托',newQ:'发起委托',acceptQ:'承接委托',settings:'设置',back:'返回',cancel:'取消',copy:'复制',copied:'已复制',
+ stOpen:'待承接',stHearing:'AI 追问中',stProgress:'履约中',stDone:'已清算',stFailed:'已退还',empty:'看板暂无委托',emptySub:'发起第一笔委托，或凭合约编码承接',
+ fName:'委托名称',fNamePh:'例如：讨伐北方山岭的绯红巨龙',fContent:'委托内容',fContentPh:'写清交付物、验收标准与截止时间',aiDraft:'AI 起草',fSafety:'合规条款',fFallback:'违约与清算条款',
+ fContractor:'指定受托方',fContractorPh:'标识码 · 留空 = 公开市场挂单',fJudge:'指定仲裁方',fJudgePh:'标识码 · 留空 = 默认 AI 仲裁',
+ heroBad:'受托方要填本机身份名或 16 位标识码',heroSelf:'不能把委托指定给自己',reserved:'这单是留给别人的，你不能承接',
+ judging:'AI 正在读卷宗，请稍等…',judgeManual:'AI 没在，你可以自己判',aiWriting:'AI 正在写…',aiDraftFail:'AI 起草没跑起来，你可以自己写',
+ hearingT:'AI 追问',hearingNote:'最多追问 2 轮，每轮 2 问，答复限时 10 分钟',hearingLeft:'剩余',hearingWaitOther:'等待对方答复',hearingPh:'如实回答，AI 会据此判断',hearingSend:'提交答复',hearingExpired:'答复已超时',hearingJudgeNow:'请 AI 按现有材料裁定',hearingAsked:'AI 想先问几个问题，请到详情页答复',hearingGo:'AI 正在综合双方答复…',
+ rvFollow:'追评（质量 / 售后）',rvFollowPh:'补充使用后的情况…',rvFollowBtn:'提交追评',rvFollowOnce:'每笔交易只能追评一次',rvFollowLate:'超过 7 天，不能再追评',rvFollowLen:'追评最多 200 字',rvFollowUsed:'已追评',
+ fReward:'托管数字资产',fRewardPh:'酬劳明细：魔法书 / 金币 / 干粮……',publish:'签署并托管',
+ pdT:'合约已生效 · 资产已托管',pdCode:'合约编码',pdNote:'受托方凭此编码承接委托，履约交割',pdBack:'返回看板',
+ acT:'承接委托',acPh:'粘贴合约编码……',acParse:'解析编码',acScan:'扫码承接（下一版本）',acBad:'编码无效，请核对后重试',acPreview:'委托概要',acConfirm:'确认承接',
+ dContent:'委托内容',dSafety:'合规条款',dFallback:'违约与清算条款',dReward:'托管资产',sealed:'已锁定 · ESCROW',unsealed:'已释放 · RELEASED',
+ rCreator:'委托方',rContractor:'受托方',rJudge:'仲裁方',judgeAI:'AI 仲裁（默认）',openBid:'公开挂单',
+ tlC:'签署',tlA:'承接',tlE:'履约证明',tlV:'仲裁',
+ evPh:'输入履约证明：交付物、记录、哈希……',evBtn:'提交履约证明',
+ jdPh:'裁决意见……',jdOk:'支持履约 · 释放资产',jdNo:'驳回 · 退回履约',
+ vdDoc:'仲裁裁决书',vdOk:'履约成立',vdNo:'履约驳回',rv:'信用评价',rvC:'委托方评价受托方',rvA:'受托方评价委托方',rvPh:'写下评价……',rvBtn:'提交评价',
+ nft:'履约哈希已存证 · NFT 记录板（规划中）',waitOpen:'等待受托方承接',notYou:'本委托已指定受托方，你的标识码不匹配',needJudge:'证明已提交，请你出具裁决',
+ reclaim:'收回委托',reclaimAsk:'确定收回这笔委托？托管资产将退回给你。',reclaimed:'已收回，托管资产已退回',waitJudge:'已提交，等待仲裁方裁决',
+ setVer:'版本 · 一体两面',setLang:'语言',setApi:'AI API 对接',setApiNote:'填好模型端点，页面里的 AI 起草与 AI 仲裁才会生效。',
+ setCrypto:'加密方式',setIds:'身份标识码',idNew:'新建标识码',idRename:'重命名',idDelAll:'删除全部',idDelWarn:'将删除全部标识码，记录不可恢复。',idDelOk:'确认删除',idDelNo:'再想想',
+ idRule:'唯一码终身不变，只有名字可以改。',idName:'名字',idNamePh:'例如：主账号',deleted:'已删除',
+ save:'保存',saved:'已保存',
+ apiProv:'AI 提供商',apiLocal:'本机 opencode',apiCustom:'OpenAI 兼容 · 自定义',apiDeepSeek:'DeepSeek',apiQwen:'通义',apiKimi:'Kimi',apiLocalNote:'用你本机 opencode 的 AI，无需 Key。',apiModel:'模型名（可选）',
+ fDrop:'点击选择或拖入文件',fSealed:'已加密封存',fFp:'演示指纹',fRewardNote:'报酬明细（可选备注）',fileReq:'请先选择要封存的文件',
+ setGh:'GitHub 与反馈',me:'我',
+ cryptoDemo:'AES-256-GCM',cryptoBody:'v0.1 只注册 AES-256-GCM——TLS 1.3 / NIST 同款行业标准；只影响新封存，旧文件按自己的算法照常可解。',
+ curId:'当前身份',usingNow:'正在使用',useThis:'切换',noId:'还没有身份码，先新建一个',
+ setMode:'运行模式',modeOnline:'连接本机服务',modeSample:'示例模式',modeSampleNote:'示例模式只演示界面，数据不落盘、不发交易。',modeOffline:'连不上本机服务：',
+ aiOn:'AI 已就绪',ocSetup:'一键对接 opencode',ocHooked:'opencode 已对接',
+ takeMoney:'下载我的钱',takeRefund:'取回我的钱',downloadOk:'已下载解密后的钱文件',downloadFail:'取钱失败：',aiJudgeFail:'AI 仲裁没跑起来，可稍后自己判定',
+ idDelType:'输入名字确认',idDelMismatch:'名字不一致，未删除',
+ gateIn:'进入',
+},en:{
+ board:'QUEST LEDGER',count:'contracts',newQ:'New Contract',acceptQ:'Accept',settings:'Settings',back:'Back',cancel:'Cancel',copy:'Copy',copied:'Copied',
+ stOpen:'OPEN',stHearing:'AI ASKING',stProgress:'PERFORMING',stDone:'SETTLED',stFailed:'REFUNDED',empty:'No contracts yet',emptySub:'Post one, or accept via contract code',
+ fName:'Contract Title',fNamePh:'e.g. Audit the escrow module',fContent:'Scope of Work',fContentPh:'State the deliverable, acceptance criteria and deadline',aiDraft:'AI Draft',fSafety:'Compliance Terms',fFallback:'Default & Settlement Terms',
+ fContractor:'Designated Agent',fContractorPh:'ID code · blank = open market',fJudge:'Designated Arbiter',fJudgePh:'ID code · blank = AI arbiter',
+ heroBad:'Use a local identity name or a 16-char ID code',heroSelf:'You cannot reserve the quest for yourself',reserved:'Reserved for another hero — you cannot accept it',
+ judging:'AI is reading the case, please wait…',judgeManual:'No AI available; you can judge it yourself',aiWriting:'AI is writing…',aiDraftFail:'AI drafting failed; you can write it yourself',
+ hearingT:'AI Questions',hearingNote:'Up to 2 rounds of 2 questions, 10 minutes to answer each round',hearingLeft:'Left',hearingWaitOther:'Waiting for the other side',hearingPh:'Answer honestly; the AI will judge from it',hearingSend:'Send Answer',hearingExpired:'Answer time is over',hearingJudgeNow:'Ask the AI to judge on what it has',hearingAsked:'The AI has a few questions — answer them in the deal page',hearingGo:'The AI is weighing both answers…',
+ rvFollow:'Follow-up Review (quality / after-sales)',rvFollowPh:'Add how it held up afterwards…',rvFollowBtn:'Submit Follow-up',rvFollowOnce:'Only one follow-up per deal',rvFollowLate:'Follow-ups close 7 days after the review',rvFollowLen:'Follow-up is limited to 200 characters',rvFollowUsed:'Followed up',
+ fReward:'Escrowed Assets',fRewardPh:'Reward: grimoire / coins / rations…',publish:'Sign & Escrow',
+ pdT:'Contract Effective · Assets Escrowed',pdCode:'Contract Code',pdNote:'The agent redeems this code to accept',pdBack:'Back to Ledger',
+ acT:'Accept Contract',acPh:'Paste contract code…',acParse:'Parse Code',acScan:'Scan (next ver.)',acBad:'Invalid code',acPreview:'Contract Summary',acConfirm:'Confirm Acceptance',
+ dContent:'Scope of Work',dSafety:'Compliance Terms',dFallback:'Default & Settlement',dReward:'Escrowed Assets',sealed:'LOCKED · ESCROW',unsealed:'RELEASED',
+ rCreator:'Principal',rContractor:'Agent',rJudge:'Arbiter',judgeAI:'AI Arbiter (default)',openBid:'Open bid',
+ tlC:'Signed',tlA:'Accepted',tlE:'Proof',tlV:'Verdict',
+ evPh:'Proof of performance: deliverables, hashes…',evBtn:'Submit Proof',
+ jdPh:'Arbitral opinion…',jdOk:'Upheld · Release Assets',jdNo:'Rejected · Back to Work',
+ vdDoc:'Arbitral Award',vdOk:'UPHELD',vdNo:'REJECTED',rv:'Credit Rating',rvC:'Principal rates Agent',rvA:'Agent rates Principal',rvPh:'Write a review…',rvBtn:'Submit Review',
+ nft:'Performance hash recorded · NFT board (planned)',waitOpen:'Awaiting an agent',notYou:'Designated to another agent — your ID does not match',needJudge:'Proof submitted — issue your verdict',
+ reclaim:'Reclaim',reclaimAsk:'Reclaim this contract? Escrowed assets return to you.',reclaimed:'Reclaimed — escrowed assets returned',waitJudge:'Proof submitted — awaiting the arbiter',
+ setVer:'Edition · Two Faces',setLang:'Language',setApi:'AI API',setApiNote:'Fill in a model endpoint to enable AI drafting and AI adjudication in this page.',
+ setCrypto:'Sealing Method',setIds:'Identity Codes',idNew:'New Code',idRename:'Rename',idDelAll:'Delete All',idDelWarn:'All identity codes will be deleted permanently.',idDelOk:'Confirm',idDelNo:'Keep',
+ idRule:'The code is permanent — only the name can change.',idName:'Name',idNamePh:'e.g. Main',deleted:'Deleted',
+ save:'SAVE',saved:'Saved',
+ apiProv:'AI Provider',apiLocal:'Local opencode',apiCustom:'OpenAI-compatible · Custom',apiDeepSeek:'DeepSeek',apiQwen:'Qwen (Tongyi)',apiKimi:'Kimi',apiLocalNote:'Uses the AI from your local opencode — no key needed.',apiModel:'Model (optional)',
+ fDrop:'Click or drop a file',fSealed:'SEALED',fFp:'Fingerprint',fRewardNote:'Reward details (optional)',fileReq:'Choose a file to seal first',
+ setGh:'GitHub & Feedback',me:'Me',
+ cryptoDemo:'AES-256-GCM',cryptoBody:'v0.1 registers only AES-256-GCM — the TLS 1.3 / NIST industry standard. It affects new seals only; older files open with their own algorithm.',
+ curId:'Acting as',usingNow:'ACTIVE',useThis:'Switch',noId:'No identity yet — create one',
+ setMode:'Mode',modeOnline:'Local service',modeSample:'Sample mode',modeSampleNote:'Sample mode only demos the interface; nothing is saved or transacted.',modeOffline:'Cannot reach the local service: ',
+ aiOn:'AI ready',ocSetup:'Connect opencode',ocHooked:'opencode connected',
+ takeMoney:'Download my money',takeRefund:'Retrieve my money',downloadOk:'Decrypted money file downloaded',downloadFail:'Claim failed: ',aiJudgeFail:'AI arbitration failed; you can judge later',
+ idDelType:'Type the name to confirm',idDelMismatch:'Name mismatch — not deleted',
+ gateIn:'ENTER',
+},ja:{
+ board:'依頼ボード',count:'件の依頼',newQ:'依頼を出す',acceptQ:'依頼を受ける',settings:'設定',back:'戻る',cancel:'キャンセル',copy:'コピー',copied:'コピーしました',
+ stOpen:'受付中',stHearing:'AI が質問中',stProgress:'履行中',stDone:'精算済み',stFailed:'返金済み',empty:'ボードに依頼はありません',emptySub:'最初の依頼を出すか、コントラクトコードで受け取ってください',
+ fName:'依頼名',fNamePh:'例：調達モジュールのセキュリティ監査',fContent:'依頼内容',fContentPh:'成果物・合格基準・期限を具体的に書いてください',aiDraft:'AI 起草',fSafety:'コンプライアンス条項',fFallback:'不履行・清算条項',
+ fContractor:'受託者の指定',fContractorPh:'ID コード · 空欄 = 公開募集',fJudge:'仲裁者の指定',fJudgePh:'ID コード · 空欄 = AI 仲裁（既定）',
+ heroBad:'受託者は端末内の名前か 16 桁の ID コードを入力してください',heroSelf:'自分自身を受託者には指定できません',reserved:'この依頼は他の人のために確保されています。受けることはできません',
+ judging:'AI が記録を読んでいます。しばらくお待ちください…',judgeManual:'AI がいません。ご自身で判定できます',aiWriting:'AI が書いています…',aiDraftFail:'AI 起草が動きませんでした。ご自身で書けます',
+ hearingT:'AI の追加質問',hearingNote:'質問は最大 2 ラウンド、各ラウンド 2 問、回答は各 10 分以内',hearingLeft:'残り',hearingWaitOther:'相手の回答を待っています',hearingPh:'事実どおりに回答してください。AI はそれを判断材料にします',hearingSend:'回答を送信',hearingExpired:'回答時間を過ぎました',hearingJudgeNow:'今ある材料で AI に判定させる',hearingAsked:'AI からいくつか質問があります。詳細ページで回答してください',hearingGo:'AI が双方の回答を検討しています…',
+ rvFollow:'追記レビュー（品質 / アフターサービス）',rvFollowPh:'その後の状況を追加してください…',rvFollowBtn:'追記を送信',rvFollowOnce:'追記できるのは取引ごとに 1 回だけです',rvFollowLate:'初回レビューから 7 日を過ぎたため、追記できません',rvFollowLen:'追記は 200 文字までです',rvFollowUsed:'追記済み',
+ fReward:'預託するデジタル資産',fRewardPh:'報酬の明細：魔導書 / コイン / 食料……',publish:'署名して預託',
+ pdT:'コントラクト発効 · 資産を預託済み',pdCode:'コントラクトコード',pdNote:'受託者はこのコードで依頼を受け、履行後に受け取ります',pdBack:'ボードに戻る',
+ acT:'依頼を受ける',acPh:'コントラクトコードを貼り付け……',acParse:'コードを解析',acScan:'スキャンして受ける（次バージョン）',acBad:'コードが無効です。確認して再試行してください',acPreview:'依頼の概要',acConfirm:'受けることを確定',
+ dContent:'依頼内容',dSafety:'コンプライアンス条項',dFallback:'不履行・清算条項',dReward:'預託資産',sealed:'ロック中 · ESCROW',unsealed:'解放済み · RELEASED',
+ rCreator:'依頼者',rContractor:'受託者',rJudge:'仲裁者',judgeAI:'AI 仲裁（既定）',openBid:'公開募集',
+ tlC:'署名',tlA:'受託',tlE:'履行証明',tlV:'仲裁',
+ evPh:'履行証明を入力：成果物、記録、ハッシュ……',evBtn:'履行証明を提出',
+ jdPh:'判定意見……',jdOk:'履行を認める · 資産を解放',jdNo:'棄却 · 履行に戻す',
+ vdDoc:'仲裁判定書',vdOk:'履行成立',vdNo:'履行棄却',rv:'信用評価',rvC:'依頼者が受託者を評価',rvA:'受託者が依頼者を評価',rvPh:'評価を書く……',rvBtn:'評価を送信',
+ nft:'履行ハッシュを記録済み · NFT 記録ボード（計画中）',waitOpen:'受託者を待っています',notYou:'この依頼は別の受託者に指定されています。あなたの ID は一致しません',needJudge:'証明が提出されました。判定を出してください',
+ reclaim:'依頼を引き上げる',reclaimAsk:'この依頼を引き上げますか？預託資産はあなたに戻ります。',reclaimed:'引き上げました。預託資産は返還済みです',waitJudge:'提出済み。仲裁者の判定を待っています',
+ setVer:'エディション · 二つの顔',setLang:'言語',setApi:'AI API 連携',setApiNote:'モデルのエンドポイントを設定すると、ページ内の AI 起草と AI 仲裁が有効になります。',
+ setCrypto:'暗号化方式',setIds:'身分 ID コード',idNew:'ID コードを追加',idRename:'名前を変更',idDelAll:'すべて削除',idDelWarn:'すべての ID コードを削除します。記録は復元できません。',idDelOk:'削除を確定',idDelNo:'やめておく',
+ idRule:'ID コードは一生変わりません。変えられるのは名前だけです。',idName:'名前',idNamePh:'例：メインアカウント',deleted:'削除しました',
+ save:'保存',saved:'保存しました',
+ apiProv:'AI プロバイダー',apiLocal:'ローカル opencode',apiCustom:'OpenAI 互換 · カスタム',apiDeepSeek:'DeepSeek',apiQwen:'通義（Qwen）',apiKimi:'Kimi',apiLocalNote:'端末内の opencode の AI を使います。キーは不要です。',apiModel:'モデル名（任意）',
+ fDrop:'クリックしてファイルを選択、またはドロップ',fSealed:'暗号化して封入済み',fFp:'デモ指紋',fRewardNote:'報酬の明細（任意のメモ）',fileReq:'先に封入するファイルを選んでください',
+ setGh:'GitHub とフィードバック',me:'自分',
+ cryptoDemo:'AES-256-GCM',cryptoBody:'v0.1 は AES-256-GCM のみを登録しています。TLS 1.3 / NIST と同じ業界標準です。影響するのは新しく封入する分だけで、古いファイルは各自の方式のまま開けます。',
+ curId:'現在の身分',usingNow:'使用中',useThis:'切り替え',noId:'まだ ID コードがありません。まず作成してください',
+ setMode:'動作モード',modeOnline:'ローカルサービスに接続',modeSample:'サンプルモード',modeSampleNote:'サンプルモードは画面のデモのみです。データは保存されず、取引も行われません。',modeOffline:'ローカルサービスに接続できません：',
+ aiOn:'AI 準備完了',ocSetup:'opencode とワンクリック連携',ocHooked:'opencode 連携済み',
+ takeMoney:'報酬をダウンロード',takeRefund:'報酬を取り戻す',downloadOk:'復号した報酬ファイルをダウンロードしました',downloadFail:'受け取りに失敗しました：',aiJudgeFail:'AI 仲裁が動きませんでした。後でご自身で判定できます',
+ idDelType:'名前を入力して確認',idDelMismatch:'名前が一致しないため削除しませんでした',
+ gateIn:'入る',
+}},
+magi:{zh:{
+ board:'委托板',count:'份委托',newQ:'发布委托',acceptQ:'接取委托',settings:'设置',back:'返回',cancel:'取消',copy:'抄写',copied:'已抄录',
+ stOpen:'招募中',stHearing:'贤者问话中',stProgress:'讨伐中',stDone:'已传颂',stFailed:'酬劳已还',empty:'告示板空空如也',emptySub:'发布第一份委托，或凭契约码接取',
+ fName:'委托名',fNamePh:'例如：讨伐北方山岭的绯红巨龙',fContent:'委托内容',fContentPh:'说清楚要做什么、做到什么样、什么时候交',aiDraft:'AI 咏唱',fSafety:'安全约定',fFallback:'万一失败的约定',
+ fContractor:'指定勇者',fContractorPh:'纹章码 · 留白 = 任何勇者都能接',fJudge:'指定见证裁判',fJudgePh:'纹章码 · 留白 = 由 AI 贤者裁决',
+ heroBad:'这里要写同伴的名字，或十六位纹章码',heroSelf:'不能把委托留给自己',reserved:'这份委托在等另一个人，你不能接',
+ judging:'贤者正在读卷宗，请稍候…',judgeManual:'贤者不在，你可以自己裁决',aiWriting:'贤者提笔中…',aiDraftFail:'贤者没有回应，你可以自己写',
+ hearingT:'贤者问话',hearingNote:'最多问 2 轮，每轮 2 问，答复限时 10 分钟',hearingLeft:'剩余',hearingWaitOther:'等待对方回话',hearingPh:'如实作答，贤者据此定夺',hearingSend:'呈上答复',hearingExpired:'答复时辰已过',hearingJudgeNow:'请贤者按现有材料裁决',hearingAsked:'贤者想先问几句，请到委托详情作答',hearingGo:'贤者正在权衡双方答复…',
+ rvFollow:'追述（质量 / 售后）',rvFollowPh:'补充使用后的见闻…',rvFollowBtn:'添上追述',rvFollowOnce:'每笔委托只能追述一次',rvFollowLate:'超过 7 天，不能再追述',rvFollowLen:'追述最多 200 字',rvFollowUsed:'已追述',
+ fReward:'封印的酬劳',fRewardPh:'魔法书、金币、干粮……',publish:'封印发布',
+ pdT:'委托已封印 · 静候勇者',pdCode:'契约之印',pdNote:'把这枚印记交给勇者，就能接取委托',pdBack:'回到委托板',
+ acT:'接取委托',acPh:'写下契约文字码……',acParse:'解读印记',acScan:'扫描印记（下一版本）',acBad:'印记无法解读，请再核对一遍',acPreview:'委托全貌',acConfirm:'接下这份委托',
+ dContent:'委托内容',dSafety:'安全约定',dFallback:'万一失败的约定',dReward:'酬劳',sealed:'魔法封印中',unsealed:'封印已解',
+ rCreator:'村民（委托方）',rContractor:'勇者（受托方）',rJudge:'见证裁判',judgeAI:'AI 贤者（默认）',openBid:'人人可接',
+ tlC:'封印',tlA:'接取',tlE:'讨伐证明',tlV:'裁决',
+ evPh:'献上证明：龙鳞、作物、证词……',evBtn:'献上讨伐证明',
+ jdPh:'判决的理由……',jdOk:'认可讨伐 · 解封酬劳',jdNo:'驳回 · 继续讨伐',
+ vdDoc:'裁决判决书',vdOk:'讨伐成立',vdNo:'讨伐驳回',rv:'吟游诗人的传颂',rvC:'村民眼中的勇者',rvA:'勇者眼中的村民',rvPh:'留下你的话……',rvBtn:'刻下评价',
+ nft:'事迹已载入传说 · NFT 记录板（规划中）',waitOpen:'等待勇者出现',notYou:'这份委托已指名其他勇者',needJudge:'证明已献上，请你落槌裁决',
+ reclaim:'收回契约',reclaimAsk:'确定收回这份契约？封印的酬劳会回到你手里。',reclaimed:'契约已收回，酬劳已退回',waitJudge:'证明已献上，等待见证裁判裁决',
+ setVer:'版本 · 一体两面',setLang:'语言',setApi:'AI 贤者之井',setApiNote:'接上模型源泉，贤者的咏唱与裁决才会生效。',
+ setCrypto:'封印术式',setIds:'纹章码',idNew:'铸造纹章码',idRename:'重命名',idDelAll:'全部销毁',idDelWarn:'所有纹章码都会化为灰烬，救不回来。',idDelOk:'确认销毁',idDelNo:'手下留情',
+ idRule:'纹章码一辈子不变，名字随时能改。',idName:'名字',idNamePh:'例如：村民 · 艾尔妲',deleted:'已销毁',
+ save:'保存',saved:'已记下',
+ apiProv:'AI 贤者从哪来',apiLocal:'本机 opencode',apiCustom:'OpenAI 兼容 · 自定义',apiDeepSeek:'DeepSeek',apiQwen:'通义',apiKimi:'Kimi',apiLocalNote:'用你本机 opencode 里的 AI，不用钥匙。',apiModel:'贤者名号（可选）',
+ fDrop:'点这里选一个宝物，或直接拖进来',fSealed:'已封印',fFp:'封印指纹',fRewardNote:'酬劳明细（可以不填）',fileReq:'先挑一个宝物封进去',
+ setGh:'GitHub 与反馈',me:'我',
+ cryptoDemo:'月光封印术',cryptoBody:'v0.1 只有一种封印术式：AES-256-GCM，世上公认最稳的那一种；旧袋子还认得自己的封印，随时能解开。',
+ curId:'现在的你',usingNow:'正在扮演',useThis:'换成这个',noId:'还没有纹章码，先铸造一个',
+ setMode:'世界模式',modeOnline:'真的魔法世界',modeSample:'故事演示',modeSampleNote:'故事演示只是看看样子，不会真的交易。',modeOffline:'找不到魔法世界：',
+ aiOn:'贤者已苏醒',ocSetup:'请贤者入驻',ocHooked:'贤者已入驻',
+ takeMoney:'拿走我的酬劳',takeRefund:'收回我的酬劳',downloadOk:'酬劳已到手',downloadFail:'拿不到酬劳：',aiJudgeFail:'贤者打了个盹，可以稍后自己裁决',
+ idDelType:'写下名字确认',idDelMismatch:'名字对不上，没有销毁',
+ gateIn:'进入',
+},en:{
+ board:'QUEST BOARD',count:'quests',newQ:'Post Quest',acceptQ:'Take Quest',settings:'Settings',back:'Back',cancel:'Cancel',copy:'Copy',copied:'Copied',
+ stOpen:'RECRUITING',stHearing:'SAGE ASKS',stProgress:'SLAYING',stDone:'SUNG',stFailed:'RETURNED',empty:'The board is empty',emptySub:'Post the first quest, or take one with a seal',
+ fName:'Quest Name',fNamePh:'e.g. Slay the crimson dragon',fContent:'Quest Details',fContentPh:'Say what to do, how good it must be, and when it is due',aiDraft:'AI Chant',fSafety:'Safety Pact',fFallback:'If-It-Fails Pact',
+ fContractor:'Named Hero',fContractorPh:'Crest code · blank = any hero',fJudge:'Witness Judge',fJudgePh:'Crest code · blank = AI sage',
+ heroBad:'Write a companion name or a 16-char crest code',heroSelf:'You cannot reserve the quest for yourself',reserved:'This quest waits for someone else — you cannot take it',
+ judging:'The sage is reading the case…',judgeManual:'The sage is away; you can judge it yourself',aiWriting:'The sage is writing…',aiDraftFail:'The sage did not answer; you can write it yourself',
+ hearingT:'The Sage Asks',hearingNote:'Up to 2 rounds of 2 questions; 10 minutes to answer each round',hearingLeft:'Left',hearingWaitOther:'Waiting for the other side',hearingPh:'Answer honestly; the sage will weigh it',hearingSend:'Send Answer',hearingExpired:'Answer time is over',hearingJudgeNow:'Ask the sage to judge on what it has',hearingAsked:'The sage has a few questions — answer them in the quest page',hearingGo:'The sage is weighing both answers…',
+ rvFollow:'Follow-up Tale (quality / after-sales)',rvFollowPh:'Add how it held up afterwards…',rvFollowBtn:'Add Follow-up',rvFollowOnce:'Only one follow-up per quest',rvFollowLate:'Follow-ups close 7 days after the first tale',rvFollowLen:'Follow-up is limited to 200 characters',rvFollowUsed:'Followed up',
+ fReward:'Sealed Reward',fRewardPh:'Grimoires, coins, rations…',publish:'Seal & Post',
+ pdT:'Quest Sealed · Awaiting a Hero',pdCode:'Seal of Contract',pdNote:'Hand this seal to a hero to take the quest',pdBack:'Back to Board',
+ acT:'Take Quest',acPh:'Write the seal code…',acParse:'Read the Seal',acScan:'Scan seal (next ver.)',acBad:'The seal is illegible',acPreview:'Quest at a Glance',acConfirm:'Take This Quest',
+ dContent:'Quest Details',dSafety:'Safety Pact',dFallback:'If-It-Fails Pact',dReward:'Reward',sealed:'MAGIC SEALED',unsealed:'UNSEALED',
+ rCreator:'Villager (client)',rContractor:'Hero (agent)',rJudge:'Witness Judge',judgeAI:'AI Sage (default)',openBid:'Open to all',
+ tlC:'Sealed',tlA:'Taken',tlE:'Proof',tlV:'Verdict',
+ evPh:'Offer proof of the deed: scales, crops, witnesses…',evBtn:'Offer Proof',
+ jdPh:'Grounds of judgment…',jdOk:'Deed Done · Unseal Reward',jdNo:'Denied · Fight On',
+ vdDoc:'Verdict Scroll',vdOk:'DEED DONE',vdNo:'DENIED',rv:'Tales of the Bard',rvC:'Villager on Hero',rvA:'Hero on Villager',rvPh:'Leave your words…',rvBtn:'Carve Review',
+ nft:'The tale is sung · NFT board (planned)',waitOpen:'Awaiting a hero',notYou:'This quest names another hero',needJudge:'Proof received — deliver your verdict.',
+ reclaim:'Reclaim Pact',reclaimAsk:'Reclaim this pact? The sealed reward returns to you.',reclaimed:'Pact reclaimed — reward returned',waitJudge:'Proof offered — awaiting the witness judge',
+ setVer:'Edition · Two Faces',setLang:'Language',setApi:'Well of the AI Sage',setApiNote:'Connect a model source so the sage can write and judge.',
+ setCrypto:'About the Seal',setIds:'Crest Codes',idNew:'Forge Crest',idRename:'Rename',idDelAll:'Burn All',idDelWarn:'Every crest code will turn to ash — forever.',idDelOk:'Burn Them',idDelNo:'Spare Them',
+ idRule:'A crest code never changes — only its name can.',idName:'Name',idNamePh:'e.g. Villager Elda',deleted:'Burned',
+ save:'SAVE',saved:'Noted',
+ apiProv:'Where the Sage Comes From',apiLocal:'Local opencode',apiCustom:'OpenAI-compatible · Custom',apiDeepSeek:'DeepSeek',apiQwen:'Qwen (Tongyi)',apiKimi:'Kimi',apiLocalNote:'Borrow the AI from your local opencode — no key needed.',apiModel:'Sage name (optional)',
+ fDrop:'Click to pick a treasure, or drop it here',fSealed:'SEALED',fFp:'Seal mark',fRewardNote:'Reward details (optional)',fileReq:'Pick a treasure to seal first',
+ setGh:'GitHub & Feedback',me:'Me',
+ cryptoDemo:'Moonlight seal',cryptoBody:'v0.1 has one seal only: AES-256-GCM, the strongest known. Old pouches still remember their own seal and open fine.',
+ curId:'You are',usingNow:'ACTING',useThis:'Become this',noId:'No crest yet — forge one',
+ setMode:'World',modeOnline:'Real magic world',modeSample:'Story demo',modeSampleNote:'Story demo only shows the look; no real trades happen.',modeOffline:'The magic world is unreachable: ',
+ aiOn:'Sage awakened',ocSetup:'Invite the sage',ocHooked:'Sage is here',
+ takeMoney:'Take my reward',takeRefund:'Reclaim my reward',downloadOk:'Reward in hand',downloadFail:'Could not claim: ',aiJudgeFail:'The sage dozed off; you can judge later',
+ idDelType:'Write the name to confirm',idDelMismatch:'Name does not match — not burned',
+ gateIn:'ENTER',
+},ja:{
+ board:'依頼掲示板',count:'件の依頼',newQ:'依頼を掲げる',acceptQ:'依頼を受ける',settings:'設定',back:'戻る',cancel:'やめる',copy:'書き写す',copied:'写し終えた',
+ stOpen:'募集中',stHearing:'賢者が問うておる',stProgress:'討伐中',stDone:'伝承された',stFailed:'報酬は還った',empty:'掲示板はからっぽじゃ',emptySub:'最初の依頼を掲げるか、契約の印で受け取ろう',
+ fName:'依頼の名',fNamePh:'例：北の嶺の紅竜を討て',fContent:'依頼の内容',fContentPh:'何をするか、どの程度で良しとするか、いつまでに、を書き記そう',aiDraft:'AI の詠唱',fSafety:'安全の誓約',fFallback:'失敗した時の誓約',
+ fContractor:'指名する勇者',fContractorPh:'紋章コード · 空欄 = どの勇者でも可',fJudge:'立ち会う裁定者',fJudgePh:'紋章コード · 空欄 = AI 賢者が裁定',
+ heroBad:'ここには仲間の名か十六桁の紋章コードを書くのじゃ',heroSelf:'自分に依頼を回すことはできぬ',reserved:'この依頼は他の誰かを待っておる。そなたは受けられぬ',
+ judging:'賢者が巻物を読んでおる。しばし待たれよ…',judgeManual:'賢者は留守じゃ。自分で裁定してよい',aiWriting:'賢者が筆を執っておる…',aiDraftFail:'賢者は応えなかった。自分で書いてよい',
+ hearingT:'賢者の問い',hearingNote:'問いは最大 2 巡、各巡 2 問、返答は各 10 分まで',hearingLeft:'残り',hearingWaitOther:'相手の返答を待っておる',hearingPh:'ありのままに答えよ。賢者はそれを糧に裁く',hearingSend:'返答を捧げる',hearingExpired:'返答の刻限は過ぎた',hearingJudgeNow:'今ある材料で賢者に裁かせよ',hearingAsked:'賢者がいくつか問いたいそうじゃ。依頼の詳細で答えてくれ',hearingGo:'賢者が双方の返答を量っておる…',
+ rvFollow:'追い語り（品質 / その後の世話）',rvFollowPh:'その後の様子を書き足す…',rvFollowBtn:'追い語りを添える',rvFollowOnce:'追い語りは依頼ごとに一度きりじゃ',rvFollowLate:'最初の語りから 7 日を過ぎた。もう追い語りはできぬ',rvFollowLen:'追い語りは 200 文字までじゃ',rvFollowUsed:'追い語り済み',
+ fReward:'封じた報酬',fRewardPh:'魔導書、金貨、干し肉……',publish:'封印して掲げる',
+ pdT:'依頼は封じられた · 勇者を待つ',pdCode:'契約の印',pdNote:'この印を勇者に渡せば、依頼を受けられる',pdBack:'掲示板へ戻る',
+ acT:'依頼を受ける',acPh:'契約の言葉を書き写す……',acParse:'印を読み解く',acScan:'印を読み取る（次版）',acBad:'印が読み解けぬ。もう一度確かめてくれ',acPreview:'依頼の全貌',acConfirm:'この依頼を引き受ける',
+ dContent:'依頼の内容',dSafety:'安全の誓約',dFallback:'失敗した時の誓約',dReward:'報酬',sealed:'魔法の封印中',unsealed:'封印は解かれた',
+ rCreator:'村人（依頼者）',rContractor:'勇者（受託者）',rJudge:'立ち会う裁定者',judgeAI:'AI 賢者（既定）',openBid:'誰でも受けられる',
+ tlC:'封印',tlA:'受取',tlE:'討伐の証',tlV:'裁定',
+ evPh:'証を捧げよ：竜鱗、作物、証言……',evBtn:'討伐の証を捧げる',
+ jdPh:'裁定の理由……',jdOk:'討伐を認める · 報酬を解封',jdNo:'退ける · 討伐を続けよ',
+ vdDoc:'裁定の巻物',vdOk:'討伐成立',vdNo:'討伐退け',rv:'吟遊詩人の伝承',rvC:'村人から見た勇者',rvA:'勇者から見た村人',rvPh:'言葉を刻む……',rvBtn:'評価を刻む',
+ nft:'手柄は伝説に記された · NFT 記録板（計画中）',waitOpen:'勇者の現れを待っておる',notYou:'この依頼は他の勇者を名指ししておる',needJudge:'証は捧げられた。裁定を下されよ',
+ reclaim:'契約を引き上げる',reclaimAsk:'この契約を引き上げるか？封じた報酬はそなたの手に戻る。',reclaimed:'契約は引き上げられた。報酬も戻った',waitJudge:'証は捧げられた。裁定者の裁きを待っておる',
+ setVer:'版 · 二つの貌',setLang:'言葉',setApi:'AI 賢者への井戸',setApiNote:'モデルの泉を繋げば、賢者の詠唱と裁定が働く。',
+ setCrypto:'封印の術式',setIds:'紋章コード',idNew:'紋章を鋳る',idRename:'名を変える',idDelAll:'すべて焼き払う',idDelWarn:'すべての紋章コードが灰になる。二度と戻らぬ。',idDelOk:'焼き払う',idDelNo:'情けをかける',
+ idRule:'紋章コードは一生変わらぬ。名ならいつでも変えられる。',idName:'名',idNamePh:'例：村人エルダ',deleted:'灰になった',
+ save:'保存',saved:'書き留めた',
+ apiProv:'賢者はどこから来る',apiLocal:'この端末の opencode',apiCustom:'OpenAI 互換 · 独自',apiDeepSeek:'DeepSeek',apiQwen:'通義（Qwen）',apiKimi:'Kimi',apiLocalNote:'この端末の opencode の AI を借りる。鍵は要らぬ。',apiModel:'賢者の名（任意）',
+ fDrop:'宝物を選ぶか、ここに落とせ',fSealed:'封印済み',fFp:'封印の指紋',fRewardNote:'報酬の明細（書かなくてもよい）',fileReq:'まず宝物を選んで封じよ',
+ setGh:'GitHub と声',me:'わし',
+ cryptoDemo:'月光の封印術',cryptoBody:'v0.1 の封印術はひとつだけ：AES-256-GCM。世に知られた最も堅い術じゃ。古い袋は自分の封印を覚えておるので、いつでも開ける。',
+ curId:'いまのそなた',usingNow:'演じておる',useThis:'これに変わる',noId:'まだ紋章コードがない。まず一つ鋳よ',
+ setMode:'世界の在り方',modeOnline:'本当の魔法世界',modeSample:'物語の演示',modeSampleNote:'物語の演示は見た目だけ。実際の取引は行われぬ。',modeOffline:'魔法世界が見つからぬ：',
+ aiOn:'賢者は目覚めた',ocSetup:'賢者を招く',ocHooked:'賢者は在す',
+ takeMoney:'報酬を受け取る',takeRefund:'報酬を取り戻す',downloadOk:'報酬は手に入った',downloadFail:'報酬を受け取れぬ：',aiJudgeFail:'賢者がうたた寝しておる。後で自分で裁いてよい',
+ idDelType:'名を書いて確かめよ',idDelMismatch:'名が違う。焼いてはおらぬ',
+ gateIn:'入る',
+}}};
+const t=k=>(STR[S.theme]?.[S.lang]?.[k])??k;
+
+/* ================= ICONS ================= */
+const IC={
+ burger:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h10"/></svg>',
+ back:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg>',
+ sealLogi:'<svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 3l11 6.5v13L16 29 5 22.5v-13z"/><rect x="11.5" y="14" width="9" height="8" rx="1"/><path d="M13.5 14v-2.5a2.5 2.5 0 0 1 5 0V14"/></svg>',
+ sealMagi:'<svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M16 4c6 0 11 5 11 12s-5 12-11 12S5 23 5 16 10 4 16 4z"/><path d="M16 9l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z"/></svg>',
+ lock:'<svg width="26" height="26" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="8" y="14" width="16" height="12" rx="2"/><path d="M12 14v-3a4 4 0 0 1 8 0v3"/></svg>',
+ unlock:'<svg width="26" height="26" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="8" y="14" width="16" height="12" rx="2"/><path d="M12 14v-3a4 4 0 0 1 7.8-1.3"/></svg>',
+ spark:'<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z"/></svg>',
+};
+const sealIcon=()=>S.theme==='magi'?IC.sealMagi:IC.sealLogi;
+
+/* ================= VIEWS ================= */
+function nav(v,push=true){if(push)S.stack.push(S.view);S.view=v;render()}
+function back(){S.view=S.stack.pop()||'board';render()}
+
+function topbar(title,sub,showBack){
+ return `<div class="topbar">
+  ${showBack?`<button class="icon-btn" data-act="back" aria-label="back">${IC.back}</button>`
+   :`<button class="icon-btn" data-act="goSettings" aria-label="settings">${IC.burger}</button>`}
+  <div class="wordmark">${S.theme==='magi'?'MAGIDEAL':'LOGIDEAL'}<span class="wm-sub">${sub}</span></div>
+  <div class="sp"></div></div>`;
+}
+const ORDER={open:0,hearing:1,progress:2,done:3};
+const STC={open:'st-open',hearing:'st-progress',progress:'st-progress',done:'st-done'};
+const chip=q=>{const failed=q.storeState==='failed';const key=failed?'stFailed':('st'+q.status[0].toUpperCase()+q.status.slice(1));return `<span class="chip ${failed?'st-done':STC[q.status]}"><span class="dot"></span>${t(key)}</span>`};
+const short=c=>c?c.slice(0,11)+'…':'';
+const meName=q=>{const me=(S.online&&!S.sample)?{code:S.meId}:S.ids[0];return me&&(q.creatorId===me.code||q.contractorId===me.code)?` · ${t('me')}`:''};
+
+function vBoard(){
+ const qs=[...S.quests].sort((a,b)=>ORDER[a.status]-ORDER[b.status]||b.ts-a.ts);
+ const list=qs.length?qs.map(q=>`
+  <button class="qcard ${q.status==='open'?'so':(q.status==='progress'||q.status==='hearing')?'sp2':'sd'}" data-act="openDetail" data-id="${q.id}">
+   <div class="qc-top"><span class="qname">${esc(q.name)}</span>${chip(q)}</div>
+   <div class="qc-reward" style="color:var(--warn)">${sealIcon()}<span>${esc(q.reward||'—')}</span></div>
+   <div class="qc-meta">${esc(q.creatorName||short(q.creatorId))}${meName(q)} · ${fmt(q.ts)}</div>
+  </button>`).join('')
+  :`<div class="empty"><div class="g">${S.theme==='magi'?'✦ ✦ ✦':'≡ ≡ ≡'}</div>${t('empty')}<div class="small muted" style="margin-top:6px">${t('emptySub')}</div></div>`;
+ return `${topbar(null,S.theme==='magi'?'MAGIC WALLET · QUEST GUILD':'LOGIC GATE · ESCROW PROTOCOL')}
+ <main class="reveal">
+  <div class="board-head"><h1>${t('board')}</h1><span class="count">${qs.length} ${t('count')}</span></div>
+  ${S.online&&!S.sample?`<div class="small muted" style="margin:-4px 0 12px;letter-spacing:.06em">${t('curId')}：${esc((curWallet()||{}).name||'—')} <span class="mono">${S.meId?short(S.meId):''}</span></div>`:''}
+  ${list}
+ </main>
+ <nav class="dock">
+  <button class="btn primary" data-act="goCreate">${t('newQ')}</button>
+  <button class="btn ghost" data-act="goAccept">${t('acceptQ')}</button>
+ </nav>`;
+}
+
+// 三语取词：zh / en / ja（英语为默认）
+const L3=(z,e,j)=>S.lang==='ja'?j:(S.lang==='zh'?z:e);
+// 版本说明（D-34）：逻辑版与奇幻版各写一段“这是什么、词怎么对应流程、AI 怎么用”，
+// 同时也是第一次使用者的说明书；两版措辞完全不同，语义一一对应。
+const EDITIONS={
+ zh:{
+  logi:{btn:'原版',tag:'逻辑版 · 合约与托管',desc:'同一套机制，用合约与经济的语言表达：钱包是你的账户与身份证，托管就是把钱锁进保险柜，判决只认条款和证据。适合正式交易与对外沟通。',flow:['钱包','托管','委托','承接','提交证明','AI 判决','放款 / 退款'],ai:'AI 使用友好：写不清可以让 AI 起草；判决前 AI 会追问双方（最多 2 轮、每轮 2 问、每轮 10 分钟），不会无限纠缠。'},
+  magi:{btn:'勇者版',tag:'奇幻版 · 魔法钱包与勇者',desc:'同一件事，讲成魔法冒险的故事：魔法钱包是你的身份，解开封印是把酬劳封进契约，接受委托是勇者接取任务，贤者判决是 AI 查验讨伐证明后解封酬劳。第一次用，跟着故事走就能看懂流程。',flow:['魔法钱包','解开封印','接受委托','讨伐','提交证明','贤者判决','解封酬劳 / 封印归还'],ai:'AI 使用友好：写不清可以让 AI 起草；判决前贤者会追问双方（最多 2 轮、每轮 2 问、每轮 10 分钟）。看故事，也是看说明书。'},
+ },
+ en:{
+  logi:{btn:'ORIGINAL',tag:'Logic edition · Contract & escrow',desc:'The same mechanism in contract language: your wallet is your account and ID, escrow is money locked in a vault, and a ruling follows only the terms and the evidence. Best for formal deals and outside readers.',flow:['Wallet','Escrow','Commission','Accept','Proof','AI ruling','Release / Refund'],ai:'AI-friendly: let the AI draft what you cannot phrase; before ruling it may question both sides (2 rounds max, 2 questions each, 10 minutes per round). Never endless.'},
+  magi:{btn:'HEROIC',tag:'Fantasy edition · Magic wallet & heroes',desc:'The same deal told as a quest: the magic wallet is your identity, breaking the seal locks the reward into a contract, accepting the quest means a hero takes the job, and the sage’s ruling checks the proof before unsealing the reward. First time? Follow the story and the flow explains itself.',flow:['Magic wallet','Break seal','Accept quest','Quest','Offer proof','Sage’s ruling','Unseal / Return seal'],ai:'AI-friendly: let the AI draft what you cannot phrase; before ruling the sage may question both sides (2 rounds max, 2 questions each, 10 minutes per round). The story doubles as the manual.'},
+ },
+ ja:{
+  logi:{btn:'オリジナル',tag:'ロジック版 · 契約とエスクロー',desc:'同じ仕組みを契約の言葉で表します。ウォレットは口座と身分証、エスクローは金庫に預けた資金、判定は条項と証拠だけを見ます。正式な取引や対外向け。',flow:['ウォレット','エスクロー','依頼','受託','証明','AI 判定','支払 / 返金'],ai:'AI フレンドリー：書きにくい所は AI に起草させられます。判定前に AI が双方へ質問することもあります（最大 2 巡・各巡 2 問・各 10 分）。無限には続きません。'},
+  magi:{btn:'勇者版',tag:'ファンタジー版 · 魔法の財布と勇者',desc:'同じ取引を冒険の物語として語ります。魔法の財布はあなたの身分、封印を解くのは報酬を契約に封じること、依頼を受けるのは勇者が仕事を引き受けること、賢者の裁定は討伐の証を検めて報酬を解封すること。初めての方は物語どおりに進めば流れが分かります。',flow:['魔法の財布','封印を解く','依頼を受ける','討伐','証を捧げる','賢者の裁定','報酬解封 / 封印返還'],ai:'AI フレンドリー：書きにくい点は AI に起草させられます。裁定前に賢者が双方へ問うこともあります（最大 2 巡・各巡 2 問・各 10 分）。物語がそのまま説明書です。'},
+ },
+};
+// 第一次使用引导（D-35）：先给钱包取名（不再一律叫 default），再说清一笔委托怎么走完。
+// 两版措辞不同、流程一一对应；键集合必须与测试断言一致（六套字典同键）。
+const ONB={
+ logi:{
+  zh:{title:'先给钱包起个名字',lead:'钱包就是你的账号和身份证。名字只是标签，16 位标识码终身不变。',
+   nameT:'1 · 这个钱包叫什么',nameL:'钱包名字',nameNote:'用你认得的名字，比如「主账号」或「工作室」。以后随时能在设置里改。',
+   secondT:'2 · 再建一个钱包（一笔交易需要两方）',secondNote:'同一个钱包不能接自己挂的委托。走完一次完整流程，至少需要两个钱包：一个发布，一个承接。',
+   secondL:'第二个钱包的名字（可留空，稍后再建）',secondPh:'例如：合作方 / 小号',
+   flowT:'3 · 一笔委托怎么走完',steps:['发布委托：写清交付物与验收标准，把报酬加密锁进托管。','承接委托：换另一个钱包，凭合约编码接单。','提交证明：受托方提交交付物或哈希作为履约证明。','裁决清算：AI 按条款与证据判定，放款或退款。','取回资产：胜方在详情页下载解密后的报酬文件。'],
+   enter:'进入看板',skip:'以后再说',later:'名字随时可以在设置里改。'},
+  en:{title:'Name your wallet first',lead:'A wallet is your account and ID. The name is only a label — the 16-character wallet ID never changes.',
+   nameT:'1 · What should this wallet be called?',nameL:'Wallet name',nameNote:'Pick something you recognise, like “Main” or “Studio”. You can rename it in Settings at any time.',
+   secondT:'2 · Create a second wallet (a deal needs two sides)',secondNote:'A wallet cannot accept its own quest. To walk through one full deal you need at least two wallets: one posts, one accepts.',
+   secondL:'Name of the second wallet (optional — you can add it later)',secondPh:'e.g. Partner / Alt',
+   flowT:'3 · How one deal runs end to end',steps:['Post: state the deliverable and acceptance criteria, and lock the reward in escrow.','Accept: switch to the other wallet and accept with the contract code.','Proof: the agent submits the deliverable or its hash as proof.','Ruling: the AI judges terms and evidence, then releases or refunds.','Claim: the winning side downloads the decrypted reward from the deal page.'],
+   enter:'Enter the ledger',skip:'Later',later:'You can rename it in Settings any time.'},
+  ja:{title:'まず財布に名前を付けましょう',lead:'財布はあなたの口座と身分証です。名前はラベルにすぎず、16 桁の ID は一生変わりません。',
+   nameT:'1 · この財布の名前',nameL:'財布の名前',nameNote:'「メイン」「工作室」など、自分で分かる名前にしてください。設定からいつでも変更できます。',
+   secondT:'2 · 財布をもう一つ作る（取引には両側が必要）',secondNote:'同じ財布では自分の依頼を受けられません。一連の流れを体験するには、依頼を出す財布と受ける財布の二つが必要です。',
+   secondL:'二つ目の財布の名前（空欄可・後で作成できます）',secondPh:'例：取引先 / サブ',
+   flowT:'3 · 依頼が終わるまでの流れ',steps:['依頼を出す：成果物と合格基準を書き、報酬を暗号化して預託します。','依頼を受ける：別の財布に切り替え、コントラクトコードで受けます。','証明を提出：受託者が成果物またはハッシュを提出します。','判定と精算：AI が条項と証拠で判断し、支払うか返金します。','報酬を受け取る：勝った側が詳細ページで復号した報酬をダウンロードします。'],
+   enter:'ボードへ進む',skip:'後で',later:'名前は設定からいつでも変更できます。'},
+ },
+ magi:{
+  zh:{title:'先给魔法钱包起个名字',lead:'魔法钱包就是你的身份。名字只是称呼，16 位标识码终身不变。',
+   nameT:'1 · 这个魔法钱包叫什么',nameL:'钱包名字',nameNote:'用你认得的名字，比如「主账号」或「冒险团」。以后随时能在设置里改。',
+   secondT:'2 · 再准备一个魔法钱包（冒险需要两个人）',secondNote:'自己不能接自己的委托。至少两个钱包，才能走完一次完整的冒险。',
+   secondL:'第二个钱包的名字（可留空，稍后再建）',secondPh:'例如：同行者 / 小号',
+   flowT:'3 · 一次冒险怎么走完',steps:['解开封印：村民写下委托，把酬劳封进契约。','接受委托：换另一个魔法钱包，凭契约码接取任务。','提交证明：勇者献上讨伐的证物或哈希。','贤者判决：AI 贤者查验证据，解封酬劳或归还封印。','领取酬劳：胜方在详情页取回解封的报酬。'],
+   enter:'进入冒险者看板',skip:'以后再说',later:'名字随时可以在设置里改。'},
+  en:{title:'Name your magic wallet first',lead:'The magic wallet is your identity. The name is only how you are called — the 16-character wallet ID never changes.',
+   nameT:'1 · What should this wallet be called?',nameL:'Wallet name',nameNote:'Pick something you recognise, like “Main” or “Adventuring Party”. You can rename it in Settings at any time.',
+   secondT:'2 · Prepare a second magic wallet (an adventure needs two)',secondNote:'You cannot accept your own quest. At least two wallets are needed to finish one full adventure.',
+   secondL:'Name of the second wallet (optional — you can add it later)',secondPh:'e.g. Companion / Alt',
+   flowT:'3 · How one adventure runs end to end',steps:['Break the seal: the client writes the quest and seals the reward into the contract.','Accept the quest: switch to another magic wallet and accept with the contract code.','Offer proof: the hero presents the trophy or its hash.','Sage’s ruling: the AI sage checks the evidence, then unseals the reward or returns the seal.','Claim the reward: the winning side retrieves the unsealed reward from the deal page.'],
+   enter:'Enter the guild board',skip:'Later',later:'You can rename it in Settings any time.'},
+  ja:{title:'まず魔法の財布に名前を付けましょう',lead:'魔法の財布はあなたの身分です。名前は呼び名にすぎず、16 桁の ID は一生変わりません。',
+   nameT:'1 · この魔法の財布の名前',nameL:'財布の名前',nameNote:'「メイン」「冒険団」など、自分で分かる名前にしてください。設定からいつでも変更できます。',
+   secondT:'2 · 魔法の財布をもう一つ用意する（冒険には二人必要）',secondNote:'自分の依頼は自分では受けられません。冒険を最後まで進めるには、財布が二つ以上必要です。',
+   secondL:'二つ目の財布の名前（空欄可・後で作成できます）',secondPh:'例：同行者 / サブ',
+   flowT:'3 · 一度の冒険の流れ',steps:['封印を解く：依頼者が依頼を書き、報酬を契約に封じます。','依頼を受ける：別の魔法の財布に切り替え、契約コードで受けます。','証を捧げる：勇者が討伐の証またはハッシュを提出します。','賢者の裁定：AI 賢者が証拠を検め、報酬を解封するか封印を返します。','報酬を受け取る：勝った側が詳細ページで解封された報酬を取り戻します。'],
+   enter:'冒険者ボードへ',skip:'後で',later:'名前は設定からいつでも変更できます。'},
+ },
+};
+
+function defSafety(){return L3('委托方声明：本委托内容合法合规，不涉及洗钱、欺诈或任何非法用途；托管资产来源合法。','The principal declares: this contract is lawful, involves no money laundering or fraud, and all escrowed assets are of legitimate origin.','依頼者の宣言：本依頼の内容は合法かつ適切で、マネーロンダリング、詐欺その他の違法用途を含まない。預託資産の出所も正当である。')}
+function defFallback(){return L3('若受托方超时未完成或履约不达标，托管资产退回委托方；如有争议，提交仲裁方裁决，裁决书为最终依据。','If the agent times out or underperforms, escrowed assets return to the principal; disputes go to the arbiter, whose award is final.','受託者が期限を過ぎても果たさない、または履行が基準に満たない場合、預託資産は依頼者に返還される。紛争は仲裁者に付託し、判定書を最終的な根拠とする。')}
+const AI_DRAFTS={
+ logi:{zh:{
+  content:['对托管模块进行安全审计：覆盖合约编码生成、资产锁定与释放路径。交付漏洞清单与修复建议，以仓库 commit 哈希作为履约证明。','翻译并校对一份 8,000 字的技术白皮书（中→英），术语表随附。以双语定稿文件哈希作为履约证明，截稿期两周。','为链上仲裁流程撰写经济模型分析：激励相容性、作恶成本与手续费曲线。交付 PDF 报告一份。'],
+  safety:['本委托内容合法合规，不涉及洗钱、欺诈或任何非法用途；托管资产来源合法，交付物不含恶意代码。','以本合约编码为唯一凭证；任何一方不得伪造履约证明，伪造即记录作废。'],
+  fallback:['若受托方超时未交付或证明不合格，托管资产全额退回委托方；争议提交仲裁方，裁决书为最终依据。','超时未履约视为违约：资产退回委托方，已提交证明焚毁，不再另行补偿。']},
+ en:{
+  content:['Security audit of the escrow module: code generation, lock and release paths. Deliver a vulnerability list with fixes; a repo commit hash serves as proof.','Localize an 8,000-word whitepaper (EN→ZH), glossary attached. Final bilingual file hash is the proof of performance. Two-week deadline.','Write an incentive analysis for on-chain arbitration: incentive compatibility, attack cost, fee curves. Deliver one PDF report.'],
+  safety:['This contract is lawful: no money laundering, fraud or illegal use; escrowed assets are of legitimate origin and deliverables contain no malicious code.','This contract code is the sole credential; neither party may forge proof of performance — forgery voids the record.'],
+  fallback:['If the agent times out or the proof fails review, escrowed assets return in full to the principal; disputes go to the arbiter, whose award is final.','Timeout counts as breach: assets return to the principal, submitted proof is burned, and no further compensation is due.']},
+ ja:{
+  content:['調達モジュールのセキュリティ監査：コントラクトコードの生成、資産のロックと解放の経路を対象とする。脆弱性の一覧と修正案を納品し、リポジトリのコミットハッシュを履行証明とする。','8,000 字の技術白書を翻訳・校正する（中→英）。用語集を添付。二言語の最終稿ファイルのハッシュを履行証明とし、期限は二週間。','オンチェーン仲裁フローの経済モデル分析を執筆：インセンティブ整合性、攻撃コスト、手数料曲線。PDF レポート 1 本を納品。'],
+  safety:['本依頼の内容は合法かつ適切で、マネーロンダリング、詐欺その他の違法用途を含まない。預託資産の出所は正当で、成果物に悪意あるコードを含まない。','本コントラクトコードを唯一の証憑とする。いずれの当事者も履行証明を偽造してはならず、偽造は記録の無効とする。'],
+  fallback:['受託者が期限を過ぎても納品しない、または証明が不合格の場合、預託資産は全額依頼者に返還される。紛争は仲裁者に付託し、判定書を最終的な根拠とする。','期限を過ぎた不履行は契約違反とみなす：資産は依頼者に返還され、提出済みの証明は焼却され、追加の補償は行わない。']}},
+ magi:{zh:{
+  content:['北方山岭的绯红巨龙又在袭击商队。请勇者前往讨伐，以龙心逆鳞作为讨伐证明。山路险峻，请自备干粮，愿月光指引你的剑。','村东的药草园被咒雾笼罩，作物日渐枯萎。请采集十株月光草净化土壤，以复苏的第一株新芽作为证明。','商队三日后穿越迷雾森林，需要一名可靠的护卫同行。以全队人马与货物平安抵达作为讨伐证明。'],
+  safety:['只能用正当手段完成任务，不许伤害村民和商队，不许私吞酬劳。','不许伪造讨伐证明；伪造的证明会化为灰烬。'],
+  fallback:['期限到了还没完成，酬劳原封不动退回村民。','万一失败：证明烧掉，酬劳退回，谁也不欠谁。']},
+ en:{content:['The crimson dragon of the northern ridge raids our caravans again. Slay it and bring back the heart-scale as proof. Pack rations; may moonlight guide your blade.','A cursed mist chokes the eastern herb garden. Gather ten moonlight herbs to cleanse the soil; the first new sprout is your proof.','A caravan crosses the Mistwood in three days and needs a steady blade. Safe arrival of all souls and cargo is your proof.'],
+  safety:['Use only fair means: no harming villagers or caravans, no pocketing the reward.','Never forge proof of the deed — a forged proof turns to ash.'],
+  fallback:['If the deadline passes, the reward returns to the villager untouched.','If the deed fails: the proof burns, the reward returns, and no one owes anything.']},
+ ja:{content:['北の嶺の紅竜がまた隊商を襲っておる。勇者よ、討ち取り、竜の心鱗を討伐の証として持ち帰れ。山道は険しい。干し肉を忘れるな。月光がそなたの剣を導かんことを。','村の東の薬草園が呪霧に包まれ、作物が枯れていく。月光草を十株採り、土を清めよ。最初に芽吹いた新芽を証とせよ。','隊商が三日後に霧の森を越える。信頼できる護衛が一人要る。一行と荷が無事に着けば、それが討伐の証じゃ。'],
+  safety:['正しき手段でのみ果たすこと。村人や隊商を傷つけず、報酬を懐に収めてはならぬ。','討伐の証を偽るべからず。偽りの証は灰と化す。'],
+  fallback:['期限が過ぎても果たせねば、報酬はそのまま村人へ戻る。','もし失敗したら：証は焼き、報酬は戻し、誰も借りを作らぬ。']}}};
+function vCreate(){
+ const pf=S.pendingFile;
+ return `${topbar(null,'',true)}
+ <main class="reveal">
+ <h1 style="margin-bottom:20px">${t('newQ')}</h1>
+ <div class="field"><label>${t('fName')}</label><input type="text" id="fName" placeholder="${t('fNamePh')}" maxlength="40"></div>
+ <div class="field"><label>${t('fContent')}<button class="btn sm ghost" data-act="aiDraft" data-k="content" type="button">${IC.spark} ${t('aiDraft')}</button></label>
+  <textarea id="fContent" placeholder="${t('fContentPh')}"></textarea></div>
+ <div class="field"><label>${t('fContractor')}</label><input type="text" id="fHero" placeholder="${t('fContractorPh')}" maxlength="40"></div>
+ <div class="field"><label>${t('fSafety')}<button class="btn sm ghost" data-act="aiDraft" data-k="safety" type="button">${IC.spark} ${t('aiDraft')}</button></label>
+  <textarea id="fSafety" style="min-height:64px">${esc(defSafety())}</textarea></div>
+ <div class="field"><label>${t('fFallback')}<button class="btn sm ghost" data-act="aiDraft" data-k="fallback" type="button">${IC.spark} ${t('aiDraft')}</button></label>
+  <textarea id="fFallback" style="min-height:64px">${esc(defFallback())}</textarea></div>
+ <div class="field"><label>${t('fReward')}</label>
+  <div class="drop" id="dropZone" data-act="pickFile"><input type="file" id="fFile" hidden><span>${t('fDrop')}</span></div>
+  ${pf?`<div class="fmeta" style="margin-top:10px"><span class="mono">${esc(pf.name)} · ${fmtSize(pf.size)}</span><span class="mono muted">${t('fFp')} ${pf.fp}</span><span class="chip ok"><span class="dot"></span>${t('fSealed')}</span></div>`:''}
+  <div class="field" style="margin-top:12px;margin-bottom:0"><label>${t('fRewardNote')}</label><textarea id="fReward" style="min-height:48px" placeholder="${t('fRewardPh')}"></textarea></div></div>
+ <div class="action-box"><div class="row">
+  <button class="btn primary" data-act="publish">${t('publish')}</button>
+  <button class="btn ghost" data-act="back">${t('cancel')}</button>
+ </div></div></main>`;
+}
+
+function vPubDone(){
+ return `${topbar(null,'',false)}
+ <main class="reveal" style="text-align:center">
+  <h1 style="font-size:19px;margin:14px 0 4px">${t('pdT')}</h1>
+  <div class="seal-stage"><div class="seal-ring">
+   <svg viewBox="0 0 216 216" fill="none" stroke="var(--accent)" stroke-width="1"><circle cx="108" cy="108" r="104" opacity=".35"/><circle cx="108" cy="108" r="96" opacity=".2" stroke-dasharray="4 6"/></svg>
+   <canvas id="qr" width="200" height="200"></canvas>
+  </div></div>
+  <h2 style="justify-content:center">${t('pdCode')}</h2>
+  <div class="code-box" style="text-align:left">${S.lastCode}</div>
+  <div class="small muted" style="margin:12px 0 20px">${t('pdNote')}</div>
+  <div class="row" style="display:flex;gap:10px;justify-content:center">
+   <button class="btn primary" data-act="copyCode">${t('copy')}</button>
+   <button class="btn ghost" data-act="goBoard">${t('pdBack')}</button>
+  </div></main>`;
+}
+
+function vAccept(){
+ const p=S.pending;
+ return `${topbar(null,'',true)}
+ <main class="reveal">
+ <h1 style="margin-bottom:20px">${t('acT')}</h1>
+ <div class="field"><label>${t('pdCode')}</label>
+  <textarea id="codeIn" style="min-height:110px;font-family:'IBM Plex Mono',monospace;font-size:12px" placeholder="${t('acPh')}">${p?esc(S.lastParsed||''):''}</textarea></div>
+ <div class="row" style="display:flex;gap:10px;margin-bottom:20px">
+  <button class="btn primary" data-act="parseCode" style="flex:1">${t('acParse')}</button>
+  <button class="btn ghost" data-act="scanSoon" style="flex:1">${t('acScan')}</button>
+ </div>
+ ${p?`<h2>${t('acPreview')}</h2>
+ <div class="panel">
+  <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:10px">
+   <span class="qname">${esc(p.name)}</span><span class="chip st-open"><span class="dot"></span>${t('stOpen')}</span></div>
+  <div class="small" style="margin-bottom:10px;white-space:pre-wrap">${esc(p.content)}</div>
+  <div class="qc-reward" style="color:var(--warn)">${sealIcon()}<span>${esc(p.reward||'—')}</span></div>
+  <div class="qc-meta" style="margin-top:8px">${t('rCreator')}: ${esc(p.cn||short(p.cid))}</div>
+  ${p.dh?`<div class="qc-meta" style="margin-top:6px">${t('fContractor')}: ${esc(walletName(p.dh)||short(p.dh))}</div>`:''}
+  ${p.f?`<div class="fmeta" style="margin-top:8px"><span class="mono">${esc(p.f.n)} · ${fmtSize(p.f.s)}</span><span class="chip ok"><span class="dot"></span>${t('fSealed')}</span></div>`:''}
+ </div>
+ <div class="action-box"><button class="btn primary" data-act="confirmAccept">${t('acConfirm')}</button></div>`:''}
+ </main>`;
+}
+
+function tlNode(label,on){return `<div class="tl-node ${on?'on':''}">${label}</div>`}
+// D-32：AI 追问面板（有限轮次 / 限时答复；只能答问自己的问题，问对方只显示等待）
+function hearingPanel(q){
+ const d=q.raw||{},h=d.hearing;
+ if(!h||!Array.isArray(h.rounds)||!h.rounds.length)return '';
+ const r=h.rounds[h.rounds.length-1];
+ const open=!r.closedAt;
+ const left=Math.max(0,Date.parse(r.deadline)-Date.now());
+ const leftTxt=`${Math.floor(left/60000)}:${String(Math.floor(left%60000/1000)).padStart(2,'0')}`;
+ const toId=qn=>(qn.to==='client'?q.creatorId:q.contractorId);
+ const isMineQ=qn=>toId(qn)===S.meId;
+ const unanswered=qn=>!r.answers.some(a=>a.qid===qn.id);
+ const rows=r.questions.map(qn=>{
+  const a=r.answers.find(x=>x.qid===qn.id);
+  const label=qn.to==='client'?t('rCreator'):t('rContractor');
+  if(a)return `<div class="review"><div class="who">${label}</div><div style="font-size:13px">${esc(qn.text)}</div><div class="small" style="margin-top:6px;opacity:.85">↳ ${esc(a.text)}</div></div>`;
+  if(open&&left>0&&isMineQ(qn))return `<div class="review"><div class="who">${label}</div><div style="font-size:13px">${esc(qn.text)}</div><textarea id="hq-${qn.id}" style="min-height:56px;margin-top:8px" placeholder="${t('hearingPh')}"></textarea></div>`;
+  if(open&&left>0)return `<div class="review"><div class="who">${label}</div><div style="font-size:13px">${esc(qn.text)}</div><div class="small muted" style="margin-top:6px">${t('hearingWaitOther')}</div></div>`;
+  return `<div class="review"><div class="who">${label}</div><div style="font-size:13px">${esc(qn.text)}</div><div class="small muted" style="margin-top:6px">${t('hearingExpired')}</div></div>`;
+ }).join('');
+ const mineOpen=open&&left>0&&r.questions.some(qn=>isMineQ(qn)&&unanswered(qn));
+ const canFinal=open&&left<=0&&q.creatorId===S.meId;
+ return `<h2>${t('hearingT')} · ${r.round}/2</h2>
+ <div class="small muted" style="letter-spacing:.06em;margin-bottom:8px">${t('hearingNote')}${open?` · ${t('hearingLeft')} ${leftTxt}`:''}</div>
+ ${rows}
+ ${mineOpen?`<button class="btn primary" data-act="hearingAns">${t('hearingSend')}</button>`:''}
+ ${canFinal?`<button class="btn primary" data-act="hearingGo">${t('hearingJudgeNow')}</button>`:''}`;
+}
+function vDetail(){
+ const q=S.quests.find(x=>x.id===S.detailId);if(!q)return vBoard();
+ const me=(S.online&&!S.sample)?{code:S.meId,name:(curWallet()||{}).name}:S.ids[0];
+ const isMine_c=me&&q.creatorId===me.code, isMine_a=me&&q.contractorId===me.code;
+ const canJudge=!!(isMine_c||isMine_a); // v0.1：只有交易双方可自判（manual settle 校验同此）
+ const stIdx={open:1,hearing:3,progress:2,done:4}[q.status]||1;
+ const isFailed=q.storeState==='failed';
+ const seal=q.status==='done'&&q.verdict&&q.verdict.approve;
+ let action='';
+ if(q.status==='open'){
+   // T12：视角驱动——委托方看到的是「收回委托」，不是假的自接单按钮（核心 API 禁止自接）
+   action = isMine_c
+    ? `<div class="small muted">${t('waitOpen')}</div><button class="btn ghost" data-act="reclaim">${t('reclaim')}</button>`
+    : (q.designatedHero && (!me||q.designatedHero!==me.code))
+     ? `<div class="small muted">${t('reserved')}</div>`
+     : (q.contractorCode && (!me||q.contractorCode!==me.code))
+      ? `<div class="small muted">${t('notYou')}</div>`
+     : `<div class="small muted">${t('waitOpen')}</div><button class="btn primary" data-act="takeQuest">${t('acConfirm')}</button>`;
+ }else if(q.status==='hearing'){
+  const hp=hearingPanel(q);
+  action = (q.evidence?`<div class="small" style="letter-spacing:.14em;color:var(--dim);margin-bottom:6px">${t('tlE')}</div><div class="panel" style="white-space:pre-wrap">${esc(q.evidence.text||'')}</div>`:'')
+   + (hp||`<div class="small muted">${t('judging')}</div>`);
+ }else if(q.status==='progress'){
+  action = (q.evidence&&canJudge&&!q.verdict)
+   ? `<div class="small muted">${t('needJudge')}</div>
+      <div class="panel"><div class="small" style="letter-spacing:.14em;color:var(--dim);margin-bottom:6px">${t('tlE')}</div>${esc(q.evidence.text||'')}</div>
+      <textarea id="vdIn" placeholder="${t('jdPh')}"></textarea>
+      <div class="row"><button class="btn primary" data-act="verdict" data-v="1">${t('jdOk')}</button>
+      <button class="btn danger" data-act="verdict" data-v="0">${t('jdNo')}</button></div>`
+   : (q.evidence&&!q.verdict&&q.judgeCode)
+    ? `<div class="small muted">${t('waitJudge')}</div>
+       <div class="panel"><div class="small" style="letter-spacing:.14em;color:var(--dim);margin-bottom:6px">${t('tlE')}</div>${esc(q.evidence.text||'')}</div>`
+    : isMine_a
+     ? `<textarea id="evIn" placeholder="${t('evPh')}"></textarea><button class="btn primary" data-act="submitEv">${t('evBtn')}</button>`
+     : `<div class="small muted">${t('stProgress')}…</div>`;
+ }
+ let done='';
+ if(q.status==='done'&&q.verdict){
+  const v=q.verdict;
+  const rv=q.reviews||{};
+  const rvBlock=(side,labelKey)=>{
+    const r=rv[side];
+    const mine=side==='creator'?isMine_c:isMine_a;
+    // D-32：追评（质量/售后）——每笔仅一次、首评后 7 天内可追
+    const fu=r&&r.followUp;
+    const canFollow=mine&&r&&r.text&&!fu&&(Date.now()-(r.ts||0)<7*24*3600*1000);
+    const late=mine&&r&&r.text&&!fu&&!canFollow;
+    if(r&&r.text)return `<div class="review"><div class="who">${t(labelKey)}</div><div class="stars">${'★'.repeat(r.stars)}${'☆'.repeat(5-r.stars)}</div><div class="small" style="margin-top:6px">${esc(r.text)}</div>
+      ${fu?`<div class="small" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)"><span class="muted">${t('rvFollowUsed')} · ${fmt(fu.ts)}</span><br>${esc(fu.text)}</div>`:''}
+      ${canFollow?`<div class="small muted" style="margin-top:8px">${t('rvFollow')}</div><textarea id="rvc-${side}" style="min-height:52px;margin-top:6px" placeholder="${t('rvFollowPh')}"></textarea><button class="btn sm primary" style="margin-top:8px" data-act="rvFollow" data-side="${side}">${t('rvFollowBtn')}</button>`:''}
+      ${late?`<div class="small muted" style="margin-top:8px">${t('rvFollowLate')}</div>`:''}
+      </div>`;
+    if(mine)return `<div class="review"><div class="who">${t(labelKey)}</div>
+      <div class="stars" id="stars-${side}" data-v="0">${[1,2,3,4,5].map(i=>`<button data-act="star" data-side="${side}" data-i="${i}">★</button>`).join('')}</div>
+      <textarea id="rv-${side}" style="min-height:56px;margin-top:8px" placeholder="${t('rvPh')}"></textarea>
+      <button class="btn sm primary" style="margin-top:8px" data-act="submitRv" data-side="${side}">${t('rvBtn')}</button></div>`;
+    return '';
+  };
+  done=`${q.evidence?`<h2>${t('tlE')}</h2><div class="panel" style="white-space:pre-wrap">${esc(q.evidence.text||'')}</div>`:''}
+  <h2>${t('vdDoc')}</h2>
+  <div class="verdict-doc">
+   <div class="vd-head"><span class="small muted">${esc(v.byName)} · ${fmt(v.ts)}</span><span class="stamp ${v.approve?'ok':'no'}">${v.approve?t('vdOk'):t('vdNo')}</span></div>
+   <div style="white-space:pre-wrap">${esc(v.text)}</div>
+  </div>
+  <h2>${t('rv')}</h2>${rvBlock('creator','rvC')}${rvBlock('contractor','rvA')}
+  <div class="bard">${esc(bardText(q))}</div>
+  <div class="small muted" style="margin-top:10px;letter-spacing:.1em">${t('nft')}</div>`;
+ }
+ // v0.1 取钱/退款：settled 只有勇者可取，failed 只有委托方可退（取走即焚）
+ if(q.status==='done'&&q.storeState==='settled'&&isMine_a)action=`<button class="btn primary" data-act="claim">${t('takeMoney')}</button>`;
+ if(q.status==='done'&&q.storeState==='failed'&&isMine_c)action=`<button class="btn primary" data-act="claim">${t('takeRefund')}</button>`;
+ return `${topbar(null,'',true)}
+ <main class="reveal">
+  <div class="d-head"><div class="d-title-row"><h1>${esc(q.name)}</h1>${chip(q)}</div>
+   <div class="meta-grid">
+    <dt>${t('rCreator')}</dt><dd>${esc(q.creatorName||short(q.creatorId))}</dd>
+    <dt>${t('rContractor')}</dt><dd>${q.contractorId?esc(q.contractorName||short(q.contractorId)):t('openBid')}</dd>
+    ${q.designatedHero?`<dt>${t('fContractor')}</dt><dd>${esc(walletName(q.designatedHero)||short(q.designatedHero))}</dd>`:''}
+    <dt>${t('rJudge')}</dt><dd>${q.judgeCode?short(q.judgeCode):t('judgeAI')}</dd>
+    <dt>ID</dt><dd class="mono">${q.id}</dd>
+   </div></div>
+  <div class="timeline">${tlNode(t('tlC'),stIdx>=1)}${tlNode(t('tlA'),stIdx>=2)}${tlNode(t('tlE'),stIdx>=3)}${tlNode(t('tlV'),stIdx>=4)}</div>
+  <h2>${t('dReward')}</h2>
+  <div class="sealbox ${seal?'unlocked':'locked'}">
+   <div class="ic" style="color:${seal?'var(--accent)':'var(--warn)'}">${seal?IC.unlock:IC.lock}</div>
+   <div><div class="amt">${(seal||isFailed)?esc(q.reward||'—'):'████ · ██████'}</div>
+   <div class="st">${isFailed?t('stFailed'):seal?t('unsealed'):t('sealed')}</div></div>
+  </div>
+  ${q.file?`<div class="fmeta" style="margin-top:10px"><span class="mono">${esc(q.file.name)} · ${fmtSize(q.file.size)}</span><span class="mono muted">${t('fFp')} ${q.file.fp}</span><span class="chip ok"><span class="dot"></span>${t('fSealed')}</span></div>`:''}
+  <h2>${t('dContent')}</h2><div class="panel" style="white-space:pre-wrap">${esc(q.content)}</div>
+  ${(q.safety||q.fallback)?`<h2>${t('dSafety')} / ${t('dFallback')}</h2>
+  ${q.safety?`<details><summary>${t('dSafety')}</summary><div class="body">${esc(q.safety)}</div></details>`:''}
+  ${q.fallback?`<details><summary>${t('dFallback')}</summary><div class="body">${esc(q.fallback)}</div></details>`:''}`:''}
+  ${done}
+  <div class="action-box">${action}</div>
+ </main>`;
+}
+
+function vSettings(){
+ const idrows=S.ids.length?S.ids.map(x=>`
+  <div class="idrow"><span class="nm">${esc(x.name)}</span><span class="code mono muted">${short(x.code)}</span>
+   ${x.code===S.meId?`<span class="chip ok"><span class="dot"></span>${t('usingNow')}</span>`
+    :`<button class="btn sm ghost" data-act="idUse" data-id="${x.code}">${t('useThis')}</button>`}
+   <button class="icon-btn" data-act="idCopy" data-id="${x.code}" title="${t('copy')}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
+   <button class="icon-btn" data-act="idRename" data-id="${x.code}" title="${t('idRename')}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button>
+  </div>`).join(''):`<div class="small muted">${t('noId')}</div>`;
+ const prov=S.api.provider||'local';
+ const provSel=['local','custom','deepseek','qwen','kimi'].map(v=>`<option value="${v}"${prov===v?' selected':''}>${t({local:'apiLocal',custom:'apiCustom',deepseek:'apiDeepSeek',qwen:'apiQwen',kimi:'apiKimi'}[v])}</option>`).join('');
+ const sample=S.sample||!S.online;
+ const cryptos=(S.meta&&S.meta.cryptos)||[];
+ const cryptoName=(S.meta&&S.meta.activeCrypto)||'aes-256-gcm';
+ const cryptoOpts=cryptos.length?cryptos.map(c=>`<option value="${esc(c.name)}"${c.name===cryptoName?' selected':''}>${esc(c.label||c.name)}</option>`).join(''):`<option value="${esc(cryptoName)}">${esc(cryptoName)}</option>`;
+ const aiOk=aiReady();
+ const ed=EDITIONS[S.lang]||EDITIONS.en;
+ const edCard=k=>`<div class="edcard ${S.theme===k?'cur':''}">
+  <div class="edhead"><b>${k==='logi'?'LOGIDEAL':'MAGIDEAL'} · ${ed[k].tag}</b><span>${S.theme===k?t('usingNow'):''}</span></div>
+  <div class="eddesc">${ed[k].desc}</div>
+  <div class="edflow">${ed[k].flow.map((x,i)=>`${i?'<i>→</i>':''}<span>${x}</span>`).join('')}</div>
+  <div class="edai">${ed[k].ai}</div>
+ </div>`;
+ return `${topbar(null,'',true)}
+ <main class="reveal">
+ <h1 style="margin-bottom:8px">${t('settings')}</h1>
+ <h2>${t('setMode')}</h2>
+ <div class="seg">
+  <button class="${sample?'':'on'}" data-act="setMode" data-v="online">${t('modeOnline')}</button>
+  <button class="${sample?'on':''}" data-act="setMode" data-v="sample">${t('modeSample')}</button>
+ </div>
+ ${sample?`<div class="small muted" style="margin-top:8px">${t('modeSampleNote')}</div>`:''}
+ <h2>${t('setVer')}</h2>
+ <div class="seg">
+  <button class="${S.theme==='logi'?'on':''}" data-act="setTheme" data-v="logi">LOGIDEAL · ${ed.logi.btn}</button>
+  <button class="${S.theme==='magi'?'on':''}" data-act="setTheme" data-v="magi">MAGIDEAL · ${ed.magi.btn}</button>
+ </div>
+ ${edCard('logi')}${edCard('magi')}
+ <h2>${t('setLang')}</h2>
+ <div class="field"><select id="langSel">
+  <option value="zh"${S.lang==='zh'?' selected':''}>中文</option>
+  <option value="en"${S.lang==='en'?' selected':''}>ENGLISH</option>
+  <option value="ja"${S.lang==='ja'?' selected':''}>日本語</option>
+ </select></div>
+ <div class="small muted" style="margin-top:6px">${S.lang==='zh'?'发布默认语言为英语。':S.lang==='ja'?'リリースの既定言語は英語です。':'English is the default language for this release.'}</div>
+ <h2>${t('setApi')}</h2>
+ <div class="field"><label>${t('apiProv')}</label><select id="apiProv">${provSel}</select></div>
+ <div id="apiAdv" style="display:${prov==='local'?'none':''}">
+  <div class="field"><label>ENDPOINT</label><input type="text" id="apiEp" value="${esc(S.api.ep||((S.meta&&S.meta.aiEnv&&S.meta.aiEnv.LOGIDEAL_AI_BASE_URL)||''))}" placeholder="https://api.example.com/v1"></div>
+  <div class="field"><label>API KEY</label><input type="password" id="apiKey" autocomplete="off" value="" placeholder="${aiOk?'sk-……（已配置，留空不改）':'sk-……'}"></div>
+  <div class="field"><label>${t('apiModel')}</label><input type="text" id="apiModel" value="${esc(S.api.model||((S.meta&&S.meta.aiEnv&&S.meta.aiEnv.LOGIDEAL_AI_MODEL)||''))}" placeholder="…"></div>
+ </div>
+ <div class="small muted" id="apiLocalNote" style="display:${prov==='local'?'':'none'};margin-bottom:10px">${t('apiLocalNote')}</div>
+ <div class="row" style="display:flex;gap:10px;flex-wrap:wrap">
+  <button class="btn sm ghost" data-act="apiSave">${t('save')}</button>
+  <button class="btn sm ghost" data-act="setupOpencode">${(S.meta&&S.meta.ocHooked)?t('ocHooked'):t('ocSetup')}</button>
+ </div>
+ <div class="small muted" style="margin-top:8px">${t('setApiNote')}${aiOk?' · '+t('aiOn'):''}</div>
+ <h2>${t('setCrypto')}</h2>
+ <div class="field"><select id="cryptoSel">${cryptoOpts}</select>
+  <div class="small muted" style="margin-top:8px">${t('cryptoBody')}</div></div>
+ <h2>${t('setIds')}</h2>
+ <div class="small muted" style="margin-bottom:10px">${t('idRule')}</div>
+ ${idrows}
+ <div class="row" style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+  <button class="btn sm ghost" data-act="idNew">${t('idNew')}</button>
+  <button class="btn sm danger" data-act="idDelAsk" ${S.ids.length?'':'disabled'}>${t('idDelAll')}</button>
+ </div>
+ <h2>${t('setGh')}</h2>
+ <div class="linkrow">
+  <a href="https://github.com/aftres/logideal" target="_blank" rel="noopener">github.com/aftres/logideal</a>
+  <a href="https://github.com/aftres/logideal/issues" target="_blank" rel="noopener">${L3('反馈 Issues','Feedback','フィードバック')}</a>
+ </div>
+ </main>`;
+}
+
+// 第一次使用引导：给钱包取名 + 说明一笔委托的完整流程（UI 侧第一用户）
+function vOnboard(){
+ const o=(ONB[S.theme]||ONB.logi)[S.lang]||ONB.logi.en;
+ const def=(S.meta&&S.meta.onboarding&&S.meta.onboarding.name)||'me';
+ const steps=o.steps.map((s,i)=>`<li><b>${i+1}</b><span>${esc(s)}</span></li>`).join('');
+ return `${topbar(null,S.theme==='magi'?'MAGIC WALLET · FIRST STEPS':'LOGIC GATE · FIRST STEPS')}
+ <main class="reveal">
+  <h1>${esc(o.title)}</h1>
+  <div class="ob-lead">${esc(o.lead)}</div>
+  <div class="panel ob-card">
+   <h2>${esc(o.nameT)}</h2>
+   <div class="field"><label>${esc(o.nameL)}</label><input type="text" id="obName" maxlength="24" value="${esc(def)}" autocomplete="off"></div>
+   <div class="small muted">${esc(o.nameNote)}</div>
+  </div>
+  <div class="panel ob-card">
+   <h2>${esc(o.secondT)}</h2>
+   <div class="small muted">${esc(o.secondNote)}</div>
+   <div class="field" style="margin-top:10px"><label>${esc(o.secondL)}</label><input type="text" id="obSecond" maxlength="24" placeholder="${esc(o.secondPh)}" autocomplete="off"></div>
+  </div>
+  <div class="panel ob-card">
+   <h2>${esc(o.flowT)}</h2>
+   <ol class="ob-flow">${steps}</ol>
+  </div>
+  <div class="row" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">
+   <button class="btn primary" data-act="onboardDone">${esc(o.enter)}</button>
+   <button class="btn ghost" data-act="onboardSkip">${esc(o.skip)}</button>
+  </div>
+  <div class="small muted" style="margin-top:10px">${esc(o.later)}</div>
+ </main>`;
+}
+
+function vGate(){
+ const gLogi=`<svg width="86" height="86" viewBox="0 0 100 100" fill="none" stroke="#34f5a5" stroke-width="2.4">
+   <path d="M28 30h18a20 20 0 0 1 0 40H28z"/><path d="M10 40h18M10 60h18M66 50h24"/>
+   <circle cx="88" cy="50" r="3" fill="#34f5a5"/></svg>`;
+ const gMagi=`<svg width="96" height="96" viewBox="0 0 100 100" fill="none" stroke="#8a2f2b" stroke-width="1.6">
+   <circle cx="50" cy="50" r="44"/><circle cx="50" cy="50" r="33" stroke-dasharray="3 5"/>
+   <path d="M50 12l11 24 26 3-19 18 5 26-23-13-23 13 5-26-19-18 26-3z"/>
+   <circle cx="50" cy="50" r="12"/></svg>`;
+ // 闸门也三语（英语默认）；语言切换在这里就能用，不必先进设置
+ const G={
+  zh:{logiSub:'原版 · 逻辑之门',logiTag:'委托 · 托管 · 清算 · 仲裁',magiSub:'勇者版 · 魔法钱包',magiTag:'村民封印酬劳，勇者屠龙解印',foot:'一体两面 · 一个钱包，两种讲法'},
+  en:{logiSub:'Original · Gate of Logic',logiTag:'Commission · Escrow · Settlement · Ruling',magiSub:'Heroic · Magic Wallet',magiTag:'Seal the reward, await the hero',foot:'ONE WALLET, TWO FACES'},
+  ja:{logiSub:'オリジナル · 論理の門',logiTag:'依頼 · エスクロー · 精算 · 仲裁',magiSub:'勇者版 · 魔法の財布',magiTag:'村人が報酬を封じ、勇者が竜を討つ',foot:'二つの貌、ひとつの財布'},
+ }[S.lang]||{logiSub:'Original · Gate of Logic',logiTag:'Commission · Escrow · Settlement · Ruling',magiSub:'Heroic · Magic Wallet',magiTag:'Seal the reward, await the hero',foot:'ONE WALLET, TWO FACES'};
+ const langBtn=(v,l)=>`<button class="${S.lang===v?'on':''}" data-act="pickLang" data-v="${v}">${l}</button>`;
+ return `<div class="gate">
+  <div class="gate-row">
+   <button class="gate-panel gate-logi" data-act="pick" data-v="logi">
+    <div class="gate-glyph">${gLogi}</div>
+    <div class="gate-name">LOGIDEAL</div>
+    <div class="gate-sub">${G.logiSub}</div>
+    <div class="gate-tag">${G.logiTag}<br>COMMISSION · ESCROW · SETTLEMENT</div>
+    <div class="gate-desc">${EDITIONS[S.lang]?EDITIONS[S.lang].logi.desc:EDITIONS.en.logi.desc}</div>
+   </button>
+   <button class="gate-panel gate-magi" data-act="pick" data-v="magi">
+    <div class="gate-glyph">${gMagi}</div>
+    <div class="gate-name">MAGIDEAL</div>
+    <div class="gate-sub">${G.magiSub}</div>
+    <div class="gate-tag">${G.magiTag}<br>SEAL THE REWARD, AWAIT THE HERO</div>
+    <div class="gate-desc">${EDITIONS[S.lang]?EDITIONS[S.lang].magi.desc:EDITIONS.en.magi.desc}</div>
+   </button>
+  </div>
+  <div class="gate-foot">${G.foot}<div class="gate-langs">${langBtn('zh','中文')}${langBtn('en','ENGLISH')}${langBtn('ja','日本語')}</div></div>
+ </div>`;
+}
+
+/* ================= RENDER ================= */
+function render(){
+ document.documentElement.dataset.theme=S.theme||'';
+ document.documentElement.lang=S.lang||'en';
+ const app=$('#app');
+ if(!S.theme){app.innerHTML=vGate();return}
+ const V={board:vBoard,onboard:vOnboard,create:vCreate,pubdone:vPubDone,accept:vAccept,detail:vDetail,settings:vSettings};
+ app.innerHTML=(V[S.view]||vBoard)()+(S.modal?modalHTML():'')+(S.busy?`<div class="busy-ov"><div class="busy-card"><span class="dot"></span>${typeof S.busy==='string'?S.busy:t('judging')}</div></div>`:'');
+ if(S.view==='pubdone')drawQR($('#qr'),S.lastCode);
+ if(S.view==='create')bindCreate();
+ if(S.view==='settings')bindSettings();
+ window.scrollTo(0,0);
+}
+
+/* ================= PSEUDO QR ================= */
+function drawQR(cv,text){
+ if(!cv)return;const n=25,q=2,cs=cv.width/((n+q*2)),ctx=cv.getContext('2d');
+ const csTheme=getComputedStyle(document.documentElement);
+ ctx.fillStyle=S.theme==='magi'?'#f8f0da':'#0a1220';ctx.fillRect(0,0,cv.width,cv.height);
+ ctx.fillStyle=S.theme==='magi'?'#2d2312':'#34f5a5';
+ let seed=hash(text);const rnd=()=>{seed=(seed*1103515245+12345)>>>0;return seed/4294967296};
+ const finder=(x,y)=>{ctx.fillRect((x+q)*cs,(y+q)*cs,7*cs,7*cs);ctx.clearRect((x+1+q)*cs,(y+1+q)*cs,5*cs,5*cs);ctx.fillRect((x+2+q)*cs,(y+2+q)*cs,3*cs,3*cs)};
+ for(let y=0;y<n;y++)for(let x=0;x<n;x++){
+  const inF=(x<8&&y<8)||(x>n-9&&y<8)||(x<8&&y>n-9);if(inF)continue;
+  if(rnd()>.52)ctx.fillRect((x+q)*cs,(y+q)*cs,cs,cs);
+ }
+ finder(0,0);finder(n-7,0);finder(0,n-7);
+}
+
+/* ================= MODAL / FILE / AI HELPERS ================= */
+const PRESETS={deepseek:'https://api.deepseek.com/v1',qwen:'https://dashscope.aliyuncs.com/compatible-mode/v1',kimi:'https://api.moonshot.cn/v1'};
+function aiVerdictText(q){
+ const full=String(q.evidence?.text||'').trim();
+ const cut=full.length>60; // 只有真被截断才补省略号
+ // T12：截断处若正好停在标点上，先去掉尾部中英文标点再补省略号（避免「。……」）
+ const snip=(cut?full.slice(0,60):full).replace(/[。．.，,、；;]+$/,'').trim();
+ const ell=cut?(S.lang==='en'?'…':'……'):'';
+ const qz=`「${snip}${ell}」`,qe=`“${snip}${ell}”`,qj=qz;
+ return S.theme==='logi'
+  ?L3(`经核验，履约证明有效：${qz}，符合合约约定。托管资产即刻释放至受托方。`,`Proof verified: ${qe}. Terms met. Escrowed assets released to the agent.`,`検証の結果、履行証明は有効です：${qj}。契約条項に適合しています。預託資産を直ちに受託者へ解放します。`)
+  :L3(`经查验，讨伐证明确凿无疑：${qz}。勇者之剑未辱使命，酬劳即刻解封。`,`Proof verified: ${qe}. The deed is done; the reward is unsealed.`,`検めた結果、討伐の証は疑いなし：${qj}。勇者の剣は使命を辱めなかった。報酬を直ちに解封する。`);
+}
+// T12：选文件不整页重绘（重绘会清空用户已填的名称/内容等输入）；只就地更新文件徽章
+function setFile(f){
+ const fp='0x'+hash(f.name+'|'+f.size).toString(16).padStart(8,'0').toUpperCase();
+ S.pendingFile={name:f.name,size:f.size,fp};S.pendingFileObj=f;
+ const dz=$('#dropZone');if(!dz)return render();
+ let meta=dz.parentElement.querySelector('.fmeta');
+ if(!meta){meta=document.createElement('div');meta.className='fmeta';meta.style.marginTop='10px';dz.insertAdjacentElement('afterend',meta)}
+ meta.innerHTML=`<span class="mono">${esc(f.name)} · ${fmtSize(f.size)}</span><span class="mono muted">${t('fFp')} ${fp}</span><span class="chip ok"><span class="dot"></span>${t('fSealed')}</span>`;
+}
+function bindCreate(){
+ const nm=$('#fName'),inp=$('#fFile'),dz=$('#dropZone');
+ if(nm)nm.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();ACT.publish()}};
+ if(!inp||!dz)return;
+ inp.onchange=e=>{const f=e.target.files&&e.target.files[0];if(f)setFile(f)};
+ dz.ondragover=e=>{e.preventDefault();dz.classList.add('over')};
+ dz.ondragleave=()=>dz.classList.remove('over');
+ dz.ondrop=e=>{e.preventDefault();dz.classList.remove('over');const f=e.dataTransfer.files&&e.dataTransfer.files[0];if(f)setFile(f)};
+}
+function bindSettings(){
+ const ls=$('#langSel');
+ if(ls)ls.onchange=e=>{S.lang=e.target.value;reseedIfSample();save();render()};
+ const ps=$('#apiProv');
+ if(ps)ps.onchange=()=>{const v=ps.value,adv=$('#apiAdv'),note=$('#apiLocalNote'),ep=$('#apiEp');
+  if(adv)adv.style.display=v==='local'?'none':'';
+  if(note)note.style.display=v==='local'?'':'none';
+  if(ep&&v!=='custom'&&PRESETS[v])ep.value=PRESETS[v];};
+ const mn=$('#mName');
+ if(mn)mn.onkeydown=e=>{if(e.key!=='Enter')return;e.preventDefault();
+  if(S.modal&&S.modal.type==='new')ACT.idCreate();else if(S.modal&&S.modal.type==='rename')ACT.idRenSave();};
+ const cs=$('#cryptoSel');
+ if(cs)cs.onchange=()=>ACT.cryptoSet(cs.value);
+}
+function modalHTML(){
+ const m=S.modal;let title='',body='';
+ if(m.type==='new'){title=t('idNew');
+  body=`<div class="field">${m.code?`<div class="mono" style="font-size:15px;letter-spacing:.08em;color:var(--accent);margin-bottom:12px">${m.code}</div>`:''}
+  <label>${t('idName')}</label><input type="text" id="mName" placeholder="${t('idNamePh')}" maxlength="16"></div>
+  <div class="row" style="display:flex;gap:10px"><button class="btn primary" data-act="idCreate" style="flex:1">${t('save')}</button><button class="btn ghost" data-act="modalClose" style="flex:1">${t('cancel')}</button></div>`;}
+ else if(m.type==='rename'){title=t('idRename');
+  const x=S.ids.find(i=>i.code===m.code);
+  body=`<div class="field"><label>${t('idName')}</label><input type="text" id="mName" value="${esc(x?x.name:'')}" maxlength="16"></div>
+  <div class="row" style="display:flex;gap:10px"><button class="btn primary" data-act="idRenSave" style="flex:1">${t('save')}</button><button class="btn ghost" data-act="modalClose" style="flex:1">${t('cancel')}</button></div>`;}
+ else if(m.type==='reclaim'){title=t('reclaim');
+  body=`<div class="small" style="margin-bottom:16px">${t('reclaimAsk')}</div>
+  <div class="row" style="display:flex;gap:10px"><button class="btn danger" data-act="reclaimYes" style="flex:1">${t('reclaim')}</button><button class="btn ghost" data-act="reclaimNo" style="flex:1">${t('cancel')}</button></div>`;}
+ else{title=t('idDelAll');
+  const w=curWallet();
+  body=`<div class="small" style="color:var(--danger);margin-bottom:12px">${t('idDelWarn')}</div>
+  <div class="field"><label>${t('idDelType')} <span class="mono">${esc(w?w.name:'')}</span></label><input type="text" id="delName" placeholder="${esc(w?w.name:'')}"></div>
+  <div class="row" style="display:flex;gap:10px"><button class="btn danger" data-act="idDelYes" style="flex:1">${t('idDelOk')}</button><button class="btn ghost" data-act="idDelNo" style="flex:1">${t('idDelNo')}</button></div>`;}
+ return `<div class="modal-ov" data-act="modalClose"><div class="modal">
+  <div class="m-head"><span>${esc(title)}</span><button class="icon-btn" style="width:30px;height:30px;flex-basis:30px" data-act="modalClose" aria-label="close">×</button></div>
+  ${body}</div></div>`;
+}
+
+/* ================= DATA OPS ================= */
+function ensureId(){if(S.online&&!S.sample)return;if(!S.ids.length)S.ids.push({code:genIdCode(),name:L3('我的标识','My ID','わたしの ID')})}
+function seed(){
+ ensureId();
+ const me=S.ids[0].code,mn=S.ids[0].name,now=Date.now(),H=36e5;
+ S.quests=[
+ {id:uid(),name:L3('讨伐北方山岭的绯红巨龙','Slay the crimson dragon of the north','北の嶺の紅竜を討て'),
+  content:L3('巨龙连续三夜袭击商队，粮仓告急。请勇者前往北岭巢穴讨伐，以龙心逆鳞作为讨伐证明。','The dragon raids our caravans three nights running. Bring back the heart-scale as proof of the deed.','紅竜が三夜続けて隊商を襲い、蔵が空になろうとしておる。勇者よ、北の嶺の巣へ向かい討ち取れ。竜の心鱗を討伐の証とせよ。'),
+  safety:defSafety(),fallback:defFallback(),reward:L3('魔法书《炎狱咒文》×1 · 金币×300 · 干粮×7日','Grimoire of Ember ×1 · 300 coins · 7 days of rations','魔導書『炎獄の呪文』×1 · 金貨×300 · 干し肉×7日分'),
+  contractorCode:'',judgeCode:'',creatorId:'LG-V1LL-AGER-E1DA',creatorName:L3('村民 · 艾尔妲','Villager Elda','村人 · エルダ'),
+  file:{name:L3('炎狱咒文·卷轴.vault','grimoire-of-ember.vault','炎獄の呪文・巻物.vault'),size:76800,fp:'0x3AF19C77'},
+  status:'open',ts:now-5*H,log:[{k:'c',ts:now-5*H}]},
+ {id:uid(),name:L3('收集月光草 ×10','Gather moonlight herbs ×10','月光草を十株集めよ'),
+  content:L3('药草园被咒雾笼罩。请于月圆之夜采集十株月光草，以净化土壤。','A cursed mist chokes the herb garden. Gather ten moonlight herbs under the full moon.','薬草園が呪霧に包まれ、作物が枯れていく。満月の夜に月光草を十株採り、土を清めよ。'),
+  safety:defSafety(),fallback:defFallback(),reward:L3('银币×80 · 疗伤药水×2','80 silver · 2 healing potions','銀貨×80 · 傷薬×2'),
+  contractorCode:'',judgeCode:'',creatorId:'LG-V1LL-AGER-B0RN',creatorName:L3('药草师 · 伯恩','Herbalist Born','薬草師 · ボルン'),
+  status:'progress',ts:now-26*H,contractorId:me,contractorName:mn,log:[{k:'c',ts:now-26*H},{k:'a',ts:now-20*H}]},
+ {id:uid(),name:L3('修复村口的结界石','Mend the ward-stone at the gate','村口の結界石を直せ'),
+  content:L3('结界石出现裂纹，魔兽蠢蠢欲动。请以符文灰浆修复，恢复屏障。','Cracks spider across the ward-stone. Mend it with rune-mortar and raise the barrier anew.','結界石に罅が入り、魔獣がざわめいておる。ルーンの漆喰で補修し、障壁を戻せ。'),
+  safety:defSafety(),fallback:defFallback(),reward:L3('金币×120 · 铁匠铺欠条×1','120 coins · one smithy IOU','金貨×120 · 鍛冶屋の借用書×1'),
+  contractorCode:'',judgeCode:'',creatorId:'LG-V1LL-AGER-E1DA',creatorName:L3('村民 · 艾尔妲','Villager Elda','村人 · エルダ'),
+  status:'done',ts:now-3*24*H,contractorId:me,contractorName:mn,
+  evidence:{text:L3('结界石已修复：符文灰浆三层，屏障实测恢复至全盛期 92%。附灰浆配方与施工记录。','Ward-stone mended: three coats of rune-mortar, barrier at 92% strength. Recipe and work log attached.','結界石を補修した：ルーンの漆喰を三層、障壁は実測で全盛期の 92% まで回復。漆喰の配合と作業記録を添付。'),ts:now-4*H},
+  verdict:{approve:true,byName:'',ai:true,ts:now-4*H+9e5,
+   text:S.theme==='logi'
+    ?L3('经核验，履约证明有效：结界石修复达标，屏障恢复如初。托管资产即刻释放至受托方。','Proof verified: the ward-stone is restored to spec. Escrowed assets released to the agent.','検証の結果、履行証明は有効です：結界石の補修は基準を満たし、障壁は元どおり。預託資産を直ちに受託者へ解放します。')
+    :L3('经查验，讨伐证明确凿无疑：结界石修复如初，屏障重新立起。酬劳即刻解封。','Proof verified: the ward-stone stands mended, the barrier raised anew. The reward is unsealed.','検めた結果、討伐の証は疑いなし：結界石は元どおりに直り、障壁は再び立った。報酬を直ちに解封する。')},
+  log:[{k:'c',ts:now-3*24*H},{k:'a',ts:now-2*24*H},{k:'e',ts:now-4*H},{k:'v',ts:now-4*H+9e5}]},
+ {id:uid(),name:L3('护送商队穿越迷雾森林','Escort the caravan through the Mistwood','隊商を霧の森の向こうまで護衛せよ'),
+  content:L3('商队三日后出发，护送十二人与全部货物穿越迷雾森林，平安抵达西侧集市。','In three days, escort twelve souls and all cargo through the Mistwood to the west market.','隊商は三日後に出発する。十二人とすべての荷を霧の森の向こう、西の市まで無事に届けよ。'),safety:defSafety(),fallback:defFallback(),
+  reward:L3('金币×200 · 精灵银戒×1','200 coins · one elven silver ring','金貨×200 · エルフの銀の指輪×1'),
+  contractorCode:'',judgeCode:'',creatorId:'LG-M3R-CHANT-G1LD',creatorName:L3('商会 · 基尔德','Merchant Guild','商会 · ギルド'),
+  status:'done',ts:now-9*24*H,contractorId:me,contractorName:mn,
+  evidence:{text:L3('全队十二人与全部货物平安抵达，途中击退魔兽两次。','All twelve souls and every crate arrived; two beasts driven off en route.','一行十二人と全荷が無事に到着。道中で魔獣を二度退けた。'),ts:now-8*24*H},
+  verdict:{approve:true,byName:'',ai:true,ts:now-8*24*H+3e6,
+   text:S.theme==='logi'
+    ?L3('经核验，履约证明有效：货物无损、人马平安，符合合约约定。托管资产即刻释放至受托方。','Proof verified: cargo intact, all souls safe. Terms met. Escrowed assets released to the agent.','検証の結果、履行証明は有効です：荷に損傷なく、人も無事。契約条項に適合しています。預託資産を直ちに受託者へ解放します。')
+    :L3('经查验，讨伐证明确凿无疑：货物无损、人马平安。勇者之剑未辱使命，酬劳即刻解封。','Proof verified: cargo intact, all souls safe. The hero’s blade did not falter. The reward is unsealed.','検めた結果、討伐の証は疑いなし：荷に損傷なく、人も無事。勇者の剣は使命を辱めなかった。報酬を直ちに解封する。')},
+  reviews:{creator:{stars:5,text:L3('可靠的勇者，商队上下无不称赞。','A steadfast hero; the whole caravan sings their praise.','頼れる勇者じゃ。隊商の誰もが称えておる。')},
+           contractor:{stars:5,text:L3('酬劳分毫不差，热汤也很好喝。','Paid to the last coin, and the soup was excellent.','報酬は一文違わず、温かいスープも美味かった。')}},
+  log:[{k:'c',ts:now-9*24*H},{k:'a',ts:now-9*24*H+1e6},{k:'e',ts:now-8*24*H},{k:'v',ts:now-8*24*H+3e6}]},
+ ];
+ S.quests[2].verdict.byName=S.quests[3].verdict.byName=S.theme==='logi'
+  ?L3('AI 仲裁（默认）','AI Arbiter (default)','AI 仲裁（既定）')
+  :L3('AI 贤者','AI Sage','AI 賢者');
+ S.seedSig=questSig(); // T12：记下示例数据的结构签名
+}
+// T12（可选）：示例数据在首次 seed 时按当时的语言/主题写死，切语言后会残留旧语言文字。
+// 只在「示例数据未被用户改动」时按当前语言/主题重建（签名一致 = 还是原样）；用户动过就保留，不硬做。
+function questSig(){return JSON.stringify(S.quests.map(q=>[q.id,q.status,q.contractorId||'',q.evidence?q.evidence.text:'',q.verdict?q.verdict.ts:0,q.reviews?Object.keys(q.reviews).length:0]))}
+function reseedIfSample(){if(!S.seedSig||S.seedSig!==questSig())return;seed()}
+function questPayload(q){return{t:'q',id:q.id,name:q.name,content:q.content,safety:q.safety,fallback:q.fallback,reward:q.reward,cc:q.contractorCode,jc:q.judgeCode,cid:q.creatorId,cn:q.creatorName,f:q.file?{n:q.file.name,s:q.file.size,p:q.file.fp}:null}}
+function prettyCode(b64){return (S.theme==='magi'?'MAGI-':'LOGI-')+b64.replace(/(.{8})/g,'$1.').replace(/\.$/,'')}
+function parsePretty(s){return b64d(s.replace(/[^A-Za-z0-9_.]/g,'').replace(/^(MAGI|LOGI)[.-]/i,''))}
+function bardText(q){
+ const h='0x'+hash(q.id).toString(16).padStart(8,'0');
+ if(S.theme==='logi')return L3(
+  `合约清算完成。履约哈希 ${h} 已存证；仲裁裁决书与双方信用评价已计入声誉记录。——AI 仲裁`,
+  `Settlement complete. Performance hash ${h} anchored; the award and both credit ratings are on reputational record. — AI Arbiter`,
+  `精算が完了しました。履行ハッシュ ${h} を記録済み。仲裁判定書と双方の信用評価は評判記録に算入されました。——AI 仲裁`);
+ return L3(
+  `且听吟游诗人传唱——${q.contractorName||'勇者'} 应 ${q.creatorName||'村民'} 之托，「${q.name}」。关山飞渡，险阻尽破，终不辱使命。酬劳解封之夜，村庄的灯火为勇者而明，事迹自此载入传说。`,
+  `Hear the bard’s tale — ${q.contractorName||'the hero'} answered ${q.creatorName||'the village'}: “${q.name}”. Through every peril the deed was done; when the seal broke, the village lit its lamps, and the tale passed into legend.`,
+  `吟遊詩人の語りを聴け——${q.contractorName||'勇者'} は ${q.creatorName||'村人'} の頼みに応え、「${q.name}」。幾多の険を越え、使命を果たした。封印が解けた夜、村の灯は勇者のためにともり、その手柄は伝説に刻まれた。`);
+}
+
+/* ================= ACTIONS ================= */
+const online=()=>S.online&&!S.sample;
+const ACT={
+ pick(el){S.theme=el.dataset.v;save();S.stack=[];
+  if(online()&&S.meta&&S.meta.firstRun){S.view='onboard';render();return}
+  S.view='board';render()},
+ pickLang(el){S.lang=el.dataset.v;save();render()},
+ async onboardDone(){
+  const name=(($('#obName')||{}).value||'').trim();
+  const second=(($('#obSecond')||{}).value||'').trim();
+  S.busy=true;render();
+  try{
+   // 先建第二个钱包再标记已引导：任何一步失败都留在引导页，不会假装成功
+   if(second&&!(S.wallets||[]).some(w=>w.name===second))await API.post('/wallets',{name:second});
+   await API.post('/onboarding',{name});
+   S.busy=false;await refresh();
+   S.view='board';S.stack=[];save();render();
+  }catch(e){S.busy=false;render();toast(errHuman(e))}
+ },
+ async onboardSkip(){
+  try{await API.post('/onboarding',{});await refresh()}catch(e){/* 服务端不可用时不阻塞进入 */}
+  S.view='board';S.stack=[];save();render();
+ },
+ back(){S.modal=null;back()},
+ goSettings(){nav('settings')},goBoard(){S.stack=[];S.view='board';render()},
+ goCreate(){S.pendingFile=null;S.pendingFileObj=null;nav('create')},goAccept(){S.pending=null;S.lastParsed='';nav('accept')},
+ pickFile(){$('#fFile').click()},
+ openDetail(el){S.detailId=el.dataset.id;nav('detail')},
+ async aiDraft(el){
+  const k=el.dataset.k||'content',sel={content:'#fContent',safety:'#fSafety',fallback:'#fFallback'}[k];
+  // 把用户已写的内容一起发给 AI：起草 = 在你写的基础上改，不是凭空脑补
+  const ctx={field:t({content:'fContent',safety:'fSafety',fallback:'fFallback'}[k]),
+   name:($('#fName')||{}).value||'',content:($('#fContent')||{}).value||'',
+   reward:($('#fReward')||{}).value||'',idea:($(sel)||{}).value||''};
+  if(online()){
+   const ep=(S.meta&&S.meta.ocHooked)?'/opencode-draft':'/ai-draft';
+   const box=$(sel),old=el.innerHTML;
+   try{
+    box.disabled=true;el.disabled=true;el.innerHTML=`<span class="spin"></span>${t('aiWriting')}`;
+    const r=await API.post(ep,ctx);
+    if(r&&r.draft){box.value=r.draft;toast('AI ✦');return}
+    toast(t('aiDraftFail'));
+   }catch(e){toast(errHuman(e))}
+   finally{box.disabled=false;el.disabled=false;el.innerHTML=old}
+   return;
+  }
+  const dl=AI_DRAFTS[S.theme][S.lang]||AI_DRAFTS[S.theme].en,d=dl[k];$(sel).value=d[Math.floor(Math.random()*d.length)];toast('AI ✦');
+ },
+ async publish(){
+  const g=id=>$(id).value.trim();
+  const name=g('#fName'),content=g('#fContent');
+  if(!name||!content){toast(L3('请填写委托名与内容','Title and content required','依頼名と内容を入力してください'));return}
+  if(!S.pendingFile){toast(t('fileReq'));return}
+  const safety=g('#fSafety'),fallback=g('#fFallback'),reward=g('#fReward');
+  // D-30 指定受托方：可填本机身份名，或 16 位标识码（跨机时对方的码）；留空 = 公开挂单
+  const heroRaw=g('#fHero');
+  let designatedHero=null;
+  if(heroRaw){
+   const byName=(S.wallets||[]).find(w=>w.name===heroRaw);
+   if(byName)designatedHero=byName.walletId;
+   else if(/^[0-9a-f]{16}$/i.test(heroRaw))designatedHero=heroRaw.toLowerCase();
+   else{toast(t('heroBad'));return}
+   if(designatedHero===S.meId){toast(t('heroSelf'));return}
+  }
+  const terms=[content,safety?`【${t('fSafety')}】${safety}`:'',fallback?`【${t('fFallback')}】${fallback}`:''].filter(Boolean).join('\n\n');
+  if(online()){
+   if(!S.meId){toast(t('noId'));return}
+   try{
+    const payload={wallet:S.meId,title:name,terms,faceValue:reward||'—',timeoutSec:86400,filename:S.pendingFile.name};
+    if(designatedHero)payload.designatedHero=designatedHero;
+    if(S.pendingFileObj)payload.contentBase64=await fileToB64(S.pendingFileObj);
+    const d=await API.post('/deals',payload);
+    S.lastCode=d.id;S.stack=[];S.pendingFile=null;S.pendingFileObj=null;save();
+    await refresh();S.view='pubdone';render();
+   }catch(e){toast(errHuman(e))}
+   return;
+  }
+  const me=S.ids[0];
+  const q={id:uid(),name,content,safety,fallback,reward,file:S.pendingFile,designatedHero,
+   contractorCode:'',judgeCode:'',creatorId:me.code,creatorName:me.name,status:'open',ts:Date.now(),log:[{k:'c',ts:Date.now()}]};
+  S.quests.unshift(q);save();
+  S.lastCode=prettyCode(b64e(questPayload(q)));S.stack=[];S.view='pubdone';S.pendingFile=null;S.pendingFileObj=null;render();
+ },
+ copyCode(){copyTxt(S.lastCode,t('copied'))},
+ scanSoon(){toast(L3('扫码将在下一版本开放','Scanning arrives in the next version','スキャンは次のバージョンで公開します'))},
+ async parseCode(){
+  const raw=$('#codeIn').value.trim();
+  if(online()){
+   try{
+    const d=await API.get('/deals/'+encodeURIComponent(raw.replace(/\s+/g,'')));
+    if(d.state!=='posted')throw new Error(t('acBad'));
+    S.pending={id:d.id,name:d.title,content:d.terms,reward:d.faceValue,cn:walletName(d.client),cid:d.client,dh:d.designatedHero||null,
+     f:d.asset?{n:d.asset.name,s:d.asset.size,p:'0x'+String(d.asset.sha256||'').slice(0,8).toUpperCase()}:null};
+    S.lastParsed=raw;render();
+   }catch(e){toast(t('acBad'))}
+   return;
+  }
+  try{const p=parsePretty(raw);if(p.t!=='q'||!p.name)throw 0;
+   S.pending=p;S.lastParsed=raw;render();
+  }catch(e){toast(t('acBad'))}
+ },
+ async confirmAccept(){
+  const p=S.pending;if(!p)return;
+  if(p.dh&&p.dh!==S.meId){toast(t('reserved'));return}
+  if(online()){
+   try{await API.post(`/deals/${encodeURIComponent(p.id)}/accept`,{wallet:S.meId});S.pending=null;S.detailId=p.id;await refresh();S.view='detail';render();toast(t('saved'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  const me=S.ids[0];let q=S.quests.find(x=>x.id===p.id);
+  if(q){q.status='progress';q.contractorId=me.code;q.contractorName=me.name;q.log.push({k:'a',ts:Date.now()})}
+  else{q={id:p.id,name:p.name,content:p.content,safety:p.safety,fallback:p.fallback,reward:p.reward,
+    file:p.f?{name:p.f.n,size:p.f.s,fp:p.f.p}:null,
+    contractorCode:p.cc,judgeCode:p.jc,creatorId:p.cid,creatorName:p.cn,
+    status:'progress',ts:Date.now(),contractorId:me.code,contractorName:me.name,log:[{k:'c',ts:Date.now()},{k:'a',ts:Date.now()}]};
+   S.quests.unshift(q)}
+  S.pending=null;save();S.detailId=q.id;S.view='detail';render();
+ },
+ async takeQuest(){
+  const id=S.detailId;
+  const q0=S.quests.find(x=>x.id===id);
+  if(q0&&q0.designatedHero&&q0.designatedHero!==S.meId){toast(t('reserved'));return}
+  if(online()){
+   try{await API.post(`/deals/${encodeURIComponent(id)}/accept`,{wallet:S.meId});await refresh();render();toast(t('saved'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  const q=S.quests.find(x=>x.id===id);const me=S.ids[0];
+  q.status='progress';q.contractorId=me.code;q.contractorName=me.name;q.log.push({k:'a',ts:Date.now()});
+  save();render();
+ },
+ reclaim(){S.modal={type:'reclaim',id:S.detailId};render()},
+ reclaimNo(){S.modal=null;render()},
+ async reclaimYes(){
+  const id=(S.modal&&S.modal.id)||S.detailId;
+  if(online()){
+   try{await API.post(`/deals/${encodeURIComponent(id)}/refund`,{wallet:S.meId});S.modal=null;S.stack=[];S.view='board';await refresh();render();toast(t('reclaimed'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  S.quests=S.quests.filter(x=>x.id!==id);
+  S.modal=null;S.stack=[];S.view='board';save();render();toast(t('reclaimed'));
+ },
+ async claim(){
+  const q=S.quests.find(x=>x.id===S.detailId);if(!q||!q.raw)return;
+  await downloadMoney(q.raw,S.meId);
+  try{await refresh();render()}catch(e){/* 取走即焚：刷新失败不影响下载 */}
+ },
+ async submitEv(){
+  const q=S.quests.find(x=>x.id===S.detailId);const txt=$('#evIn').value.trim();
+  if(!txt){toast(L3('先写下证明再提交','Write the proof first','先に証明を書いてください'));return}
+  if(online()){
+   try{
+    await API.post(`/deals/${encodeURIComponent(q.id)}/evidence`,{wallet:S.meId,content:txt});
+    // 用户定稿：提交履约证明立即触发仲裁（AI 可用时立即落槌；否则留给双方手动裁决）
+    const willJudge=!!((S.meta&&S.meta.ocHooked)||aiReady());
+    S.busy=willJudge;render();
+    await autoJudge(q);
+    S.busy=false;await refresh();render();
+   }catch(e){S.busy=false;toast(errHuman(e));render()}
+   return;
+  }
+  q.evidence={text:txt,ts:Date.now()};q.log.push({k:'e',ts:Date.now()});
+  if(q.judgeCode){save();render();return}
+  applyVerdict(q,true,aiVerdictText(q),t('judgeAI'),true);
+ },
+ async verdict(el){
+  const q=S.quests.find(x=>x.id===S.detailId);const ok=el.dataset.v==='1';
+  const txt=$('#vdIn').value.trim()||(ok
+   ?(S.theme==='logi'?L3('履约证明有效，符合合约约定。','Proof valid, terms met.','履行証明は有効で、契約条項に適合します。'):L3('讨伐证明确凿，认可讨伐。','Proof sound, deed upheld.','討伐の証は確かじゃ。討伐を認める。'))
+   :(S.theme==='logi'?L3('证明不足，退回履约。','Insufficient proof.','証明が不足しています。履行に戻します。'):L3('证明不足，继续讨伐。','Proof insufficient, fight on.','証が足りぬ。討伐を続けよ。')));
+  if(online()){
+   try{await API.post(`/deals/${encodeURIComponent(q.id)}/settle`,{wallet:S.meId,adjudicator:'manual',outcome:ok?'release':'refund',reason:txt});await refresh();render();toast(t('saved'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  applyVerdict(q,ok,txt,(S.ids[0]||{}).name,false);
+ },
+ star(el){
+  const box=$('#stars-'+el.dataset.side);box.dataset.v=el.dataset.i;
+  [...box.children].forEach((b,i)=>b.classList.toggle('on',i<+el.dataset.i));
+ },
+ submitRv(el){
+  const q=S.quests.find(x=>x.id===S.detailId);const side=el.dataset.side;
+  const stars=+($('#stars-'+side).dataset.v||0);const txt=$('#rv-'+side).value.trim();
+  if(!stars||!txt){toast('★ + …');return}
+  const rec={stars,text:txt,ts:Date.now()};
+  if(online()){S.reviews[q.id]=S.reviews[q.id]||{};S.reviews[q.id][side]=rec;q.reviews=S.reviews[q.id];save();render();return}
+  q.reviews=q.reviews||{};q.reviews[side]=rec;save();render();
+ },
+ // D-32 追评：每笔仅一次、首评后 7 天内、最多 200 字（存本地，和首评同一张表）
+ rvFollow(el){
+  const q=S.quests.find(x=>x.id===S.detailId);if(!q)return;
+  const side=el.dataset.side;const box=$('#rvc-'+side);const txt=box?box.value.trim():'';
+  if(!txt){toast(t('rvFollowPh'));return}
+  if(txt.length>200){toast(t('rvFollowLen'));return}
+  const table=(online()?S.reviews[q.id]:q.reviews)||{};
+  const r=table[side];if(!r)return;
+  if(r.followUp){toast(t('rvFollowOnce'));return}
+  if(Date.now()-(r.ts||0)>7*24*3600*1000){toast(t('rvFollowLate'));return}
+  r.followUp={text:txt,ts:Date.now()};
+  if(online()){S.reviews[q.id]=table;save();refresh().catch(()=>{}).then(()=>render())}
+  else{q.reviews=table;save();render()}
+  toast(t('saved'));
+ },
+ // D-32：把问自己的问题一次性提交；全答完 → 立刻请 AI 继续（要么再问一轮，要么落槌）
+ async hearingAns(){
+  const q=S.quests.find(x=>x.id===S.detailId);if(!q)return;
+  const h=q.raw&&q.raw.hearing;const r=h&&h.rounds&&h.rounds[h.rounds.length-1];if(!r)return;
+  const answers=[];
+  for(const qn of r.questions){
+   const box=$('#hq-'+qn.id);if(!box)continue;
+   const text=box.value.trim();if(!text){toast(t('hearingPh'));return}
+   answers.push({qid:qn.id,text});
+  }
+  if(!answers.length)return;
+  try{
+   const res=await API.post(`/deals/${encodeURIComponent(q.id)}/hearing-answer`,{wallet:S.meId,answers});
+   if(res&&res.allAnswered){S.busy=t('hearingGo');render();await autoJudge(q);S.busy=false}
+   await refresh();render();
+  }catch(e){S.busy=false;toast(errHuman(e));render()}
+ },
+ async hearingGo(){
+  const q=S.quests.find(x=>x.id===S.detailId);if(!q)return;
+  S.busy=t('hearingGo');render();
+  try{await autoJudge(q);await refresh();S.busy=false;render();toast(t('saved'))}
+  catch(e){S.busy=false;toast(errHuman(e));render()}
+ },
+ setTheme(el){S.theme=el.dataset.v;if(!online())reseedIfSample();save();render()},
+ async setMode(el){
+  const v=el.dataset.v;
+  if(v==='online'){
+   try{await refresh();S.view='board';render();toast(t('saved'))}
+   catch(e){toast(t('modeOffline')+errHuman(e))}
+  }else{
+   S.sample=true;S.online=true;seed();S.view='board';save();render();
+  }
+ },
+ async apiSave(){
+  const p=$('#apiProv').value;
+  const ep=p==='local'?'':$('#apiEp').value.trim();
+  const key=p==='local'?'':$('#apiKey').value.trim();
+  const model=p==='local'?'':$('#apiModel').value.trim();
+  S.api={provider:p,ep,key:key||S.api.key||'',model};
+  if(online()){
+   try{await API.post('/config',{aiKey:p==='local'?'':key,aiBaseUrl:p==='local'?'':ep,aiModel:p==='local'?'':model});await refresh();render();toast(t('saved'))}
+   catch(e){toast(errHuman(e));return}
+   return;
+  }
+  save();toast(t('saved'));
+ },
+ async setupOpencode(){
+  try{const r=await API.post('/setup-opencode',{});toast((r&&(r.message||r.note))||t('saved'));await refresh();render()}
+  catch(e){toast(errHuman(e))}
+ },
+ async cryptoSet(name){
+  if(!online()){toast(t('saved'));return}
+  try{await API.post('/config',{crypto:name});await refresh();render();toast(t('saved'))}
+  catch(e){toast(errHuman(e))}
+ },
+ idUse(el){S.meId=el.dataset.id;save();if(S.sample){render();return}refresh().catch(()=>{}).then(()=>render())},
+ idNew(){S.modal={type:'new',...(online()?{}:{code:genIdCode()})};render()},
+ idCopy(el){copyTxt(el.dataset.id,t('copied'))},
+ idRename(el){if(S.ids.find(i=>i.code===el.dataset.id)){S.modal={type:'rename',code:el.dataset.id};render()}},
+ idDelAsk(){if(!S.ids.length)return;S.modal={type:'del'};render()},
+ async idCreate(){
+  const n=$('#mName').value.trim();
+  if(online()){
+   if(!n){toast(t('idNamePh'));return}
+   try{const w=await API.post('/wallets',{name:n});S.modal=null;if(w&&w.walletId)S.meId=w.walletId;save();await refresh();render();toast(t('saved'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  S.ids.push({code:S.modal.code,name:n||(L3('标识 ','ID ','ID ')+(S.ids.length+1))});S.modal=null;save();render();toast(t('saved'));
+ },
+ async idRenSave(){
+  const n=$('#mName').value.trim();if(!n)return;
+  if(online()){
+   try{await API.patch('/wallets/'+encodeURIComponent(S.modal.code),{name:n});S.modal=null;await refresh();render();toast(t('saved'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  const x=S.ids.find(i=>i.code===S.modal.code);if(x)x.name=n;S.modal=null;save();render();
+ },
+ modalClose(el,e){if(el.classList.contains('modal-ov')&&e.target!==el)return;S.modal=null;render()},
+ idDelNo(){S.modal=null;render()},
+ async idDelYes(){
+  if(online()){
+   const w=curWallet();if(!w){S.modal=null;return}
+   const typed=(($('#delName')||{}).value||'').trim();
+   if(typed!==w.name){toast(t('idDelMismatch'));return}
+   try{await API.post(`/wallets/${encodeURIComponent(w.walletId)}/delete`,{confirmName:typed});S.modal=null;await refresh();render();toast(t('deleted'))}
+   catch(e){toast(errHuman(e))}
+   return;
+  }
+  S.ids=[];ensureId();S.modal=null;save();render();toast(t('deleted'));
+ },
+};
+function applyVerdict(q,ok,text,byName,ai){
+ q.verdict={approve:ok,text,byName,ai,ts:Date.now()};q.log.push({k:'v',ts:Date.now()});
+ if(ok){q.status='done'}else{q.status='progress';delete q.evidence}
+ save();render();
+}
+
+/* ================= BOOT ================= */
+$('#app').addEventListener('click',e=>{
+ const el=e.target.closest('[data-act]');if(!el)return;
+ ACT[el.dataset.act]?.(el,e);
+});
+load();
+// 优先对接本机 core REST（同源托管）；连不上 → 示例模式（纯前端演示数据）。
+(async function boot(){
+ let live=false;
+ try{await refresh();live=true}catch(e){S.online=false}
+ if(!live||S.sample){
+  S.sample=true;ensureId();
+  if(!S.quests.length||S.quests.some(q=>q.raw))seed(); // 示例模式不残留真实任务
+  if(S.theme)S.view='board';
+ }else if(S.theme&&(S.view==='gate'||S.view==='onboard')){
+  // 全新机器先引导取名；已引导过则直接进看板（firstRun 由服务端 /meta 决定）
+  S.view=(S.meta&&S.meta.firstRun)?'onboard':'board';
+ }
+ render();
+})();
+</script>
+
+
+</body></html>
