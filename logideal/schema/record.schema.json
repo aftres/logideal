@@ -1,0 +1,177 @@
+{
+  "$id": "logideal/record@0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "dealId": { "type": "string" },
+    "date": { "type": "string" },
+    "title": { "type": "string" },
+    "parties": {
+      "type": "array",
+      "items": [
+        { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        { "type": "string", "pattern": "^[0-9a-f]{16}$" }
+      ]
+    },
+    "asset": {
+      "type": ["object", "null"],
+      "description": "D-52: null for rails that do not escrow a file (e.g. on-chain coin rails).",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["file"] },
+        "name": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "size": { "type": "integer", "minimum": 0 },
+        "ref": { "type": "string" },
+        "crypto": { "type": "string" },
+        "mime": { "type": "string", "maxLength": 100 },
+        "mimeFrom": { "enum": ["magic", "structure", "text", "fallback"] },
+        "image": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } },
+              "required": ["width", "height"]
+            },
+            { "type": "null" }
+          ]
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mime": { "type": "string" },
+                "size": { "type": "integer", "minimum": 1 },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "sourceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 },
+                "derived": { "enum": [true] }
+              },
+              "required": ["mime", "size", "sha256", "sourceSha256", "width", "height", "derived"]
+            },
+            { "type": "null" }
+          ]
+        },
+        "claim": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string", "maxLength": 200 },
+                "category": { "type": "string", "maxLength": 40 }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": ["kind", "name", "sha256", "size"]
+    },
+    "coin": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "D-52 public coin summary frozen into the record body. No keys, no PSBTs, no tx hex.",
+          "properties": {
+            "v": { "type": "integer", "minimum": 1 },
+            "network": { "type": "string", "maxLength": 16 },
+            "address": { "anyOf": [{ "type": "string", "maxLength": 100 }, { "type": "null" }] },
+            "scriptHex": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]+$" }, { "type": "null" }] },
+            "clientPub": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{66}$|^[0-9a-f]{130}$" }, { "type": "null" }] },
+            "heroPub": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{66}$|^[0-9a-f]{130}$" }, { "type": "null" }] },
+            "target": { "type": "string", "pattern": "^[0-9]+$" },
+            "feeSats": { "type": "string", "pattern": "^[0-9]+$" },
+            "depositRequired": { "type": "string", "pattern": "^[0-9]+$" },
+            "minConf": { "type": "integer", "minimum": 0 },
+            "refundAfter": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "deposit": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "txid": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "vout": { "type": "integer", "minimum": 0 },
+                  "value": { "type": "string", "pattern": "^[0-9]+$" }
+                },
+                "required": ["txid", "vout", "value"]
+              }
+            },
+            "depositTotal": { "type": "string", "pattern": "^[0-9]+$" },
+            "payoutAddress": { "anyOf": [{ "type": "string", "maxLength": 100 }, { "type": "null" }] },
+            "refundAddress": { "anyOf": [{ "type": "string", "maxLength": 100 }, { "type": "null" }] }
+          },
+          "required": [
+            "v", "network", "address", "scriptHex", "clientPub", "heroPub",
+            "target", "feeSats", "depositRequired", "minConf", "refundAfter",
+            "deposit", "depositTotal", "payoutAddress", "refundAddress"
+          ]
+        },
+        { "type": "null" }
+      ]
+    },
+    "faceValue": { "type": "string" },
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "D-44 structured value (optional on records made before v0.2).",
+      "properties": {
+        "kind": { "enum": ["file", "coin", "token"] },
+        "amount": { "type": "string", "pattern": "^[0-9]+$" },
+        "unit": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 16 }, { "type": "null" }] },
+        "minConf": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+      },
+      "required": ["kind", "amount", "unit", "minConf"]
+    },
+    "payAmount": { "type": "string", "pattern": "^[0-9]+$", "description": "D-44: amount actually released (0 on refund), computed by the core from value x ratio." },
+    "outcome": { "enum": ["release", "refund"] },
+    "ratio": {
+      "anyOf": [
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "null" }
+      ]
+    },
+    "reason": { "type": "string" },
+    "rating": { "type": "null" },
+    "dispute": { "type": "null" },
+    "amlFlags": { "type": "array", "items": { "type": "string" } },
+    "amlPromptVersion": { "type": "string" },
+    "clientSig": {
+      "anyOf": [
+        { "type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+        { "type": "null" }
+      ]
+    },
+    "heroSig": {
+      "anyOf": [
+        { "type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+        { "type": "null" }
+      ]
+    },
+    "test": { "type": "boolean" },
+    "proto": { "type": "integer", "minimum": 1, "description": "D-45: protocol generation this record was produced under." },
+    "appVersion": { "type": "string", "description": "D-45: exact build version (records without it predate version alignment)." },
+    "settleConfirmedSig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "client": { "type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+        "hero": { "type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$" }
+      }
+    },
+    "real": { "type": "boolean" },
+    "realLabel": { "type": "string" }
+  },
+  "required": [
+    "dealId", "date", "title", "parties", "asset", "faceValue", "outcome",
+    "ratio", "reason", "rating", "dispute", "amlFlags", "amlPromptVersion",
+    "clientSig", "heroSig", "test", "settleConfirmedSig", "real", "realLabel"
+  ]
+}

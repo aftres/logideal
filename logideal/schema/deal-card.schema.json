@@ -1,0 +1,158 @@
+{
+  "$id": "logideal/deal-card@0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^deal_[a-z0-9_]+$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "client": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "designatedHero": {
+      "anyOf": [
+        { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        { "type": "null" }
+      ]
+    },
+    "terms": { "type": "string", "maxLength": 4000 },
+    "faceValue": { "type": "string", "maxLength": 200 },
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "D-44 structured value: what the machine can actually pay. Optional for older cards (treated as {kind:'file', amount:'1'}).",
+      "properties": {
+        "kind": { "enum": ["file", "coin", "token"] },
+        "amount": { "type": "string", "pattern": "^[0-9]+$" },
+        "unit": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 16 }, { "type": "null" }] },
+        "minConf": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+      },
+      "required": ["kind", "amount", "unit", "minConf"]
+    },
+    "timeoutSec": { "type": "integer", "minimum": 1 },
+    "asset": {
+      "type": ["object", "null"],
+      "description": "D-52: null for rails that do not escrow a file (e.g. on-chain coin rails).",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["file"] },
+        "name": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "size": { "type": "integer", "minimum": 0 },
+        "mime": { "type": "string", "maxLength": 100, "description": "D-46: sniffed from magic bytes, never from the extension." },
+        "mimeFrom": { "enum": ["magic", "structure", "text", "fallback"] },
+        "image": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } },
+              "required": ["width", "height"]
+            },
+            { "type": "null" }
+          ]
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mime": { "type": "string" },
+                "size": { "type": "integer", "minimum": 1 },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "sourceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 },
+                "derived": { "enum": [true] },
+                "dataB64": { "type": "string", "maxLength": 349528, "description": "D-46: embedded thumbnail bytes (base64). A derived preview, not the original." }
+              },
+              "required": ["mime", "size", "sha256", "sourceSha256", "width", "height", "derived"]
+            },
+            { "type": "null" }
+          ]
+        },
+        "claim": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string", "maxLength": 200 },
+                "category": { "type": "string", "maxLength": 40 }
+              }
+            },
+            { "type": "null" }
+          ],
+          "description": "D-46: declarer's words, not a verified fact."
+        }
+      },
+      "required": ["kind", "name", "sha256", "size"]
+    },
+    "coin": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "D-52 public coin summary. No private keys, no PSBTs, no tx hex.",
+          "properties": {
+            "v": { "type": "integer", "minimum": 1 },
+            "network": { "type": "string", "maxLength": 16 },
+            "address": { "anyOf": [{ "type": "string", "maxLength": 100 }, { "type": "null" }] },
+            "scriptHex": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]+$" }, { "type": "null" }] },
+            "clientPub": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{66}$|^[0-9a-f]{130}$" }, { "type": "null" }] },
+            "heroPub": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{66}$|^[0-9a-f]{130}$" }, { "type": "null" }] },
+            "target": { "type": "string", "pattern": "^[0-9]+$" },
+            "feeSats": { "type": "string", "pattern": "^[0-9]+$" },
+            "depositRequired": { "type": "string", "pattern": "^[0-9]+$" },
+            "minConf": { "type": "integer", "minimum": 0 },
+            "refundAfter": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "deposit": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "txid": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "vout": { "type": "integer", "minimum": 0 },
+                  "value": { "type": "string", "pattern": "^[0-9]+$" }
+                },
+                "required": ["txid", "vout", "value"]
+              }
+            },
+            "depositTotal": { "type": "string", "pattern": "^[0-9]+$" },
+            "payoutAddress": { "anyOf": [{ "type": "string", "maxLength": 100 }, { "type": "null" }] },
+            "refundAddress": { "anyOf": [{ "type": "string", "maxLength": 100 }, { "type": "null" }] }
+          },
+          "required": [
+            "v", "network", "address", "scriptHex", "clientPub", "heroPub",
+            "target", "feeSats", "depositRequired", "minConf", "refundAfter",
+            "deposit", "depositTotal", "payoutAddress", "refundAddress"
+          ]
+        },
+        { "type": "null" }
+      ]
+    },
+    "test": { "type": "boolean" },
+    "rail": { "type": "string", "minLength": 1, "maxLength": 40, "description": "D-40 asset rail (file/manual/plugin)" },
+    "connector": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "null" }
+      ]
+    },
+    "clientSig": {
+      "anyOf": [
+        { "type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+        { "type": "null" }
+      ],
+      "description": "The posting wallet's signature over the deal snapshot."
+    },
+    "createdAt": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    }
+  },
+  "required": [
+    "id", "title", "client", "designatedHero", "terms", "faceValue",
+    "timeoutSec", "asset", "test", "connector", "createdAt"
+  ]
+}

@@ -1,0 +1,590 @@
+// LogiDeal v0.2 期一 — 双机互证（文件兜底 / R-v1）
+// 目标：两台电脑零服务器、零共享目录，用「导出文本 → 微信/U盘 → 导入文本」把一单跑完，
+// 双方各自得到一份 recordHash 相同、双签齐全的记录（I-17 自演防线的第一步）。
+//
+// 三条铁律：
+//   1. 只收 peers.json 里登记过的钱包发来的卡片；发送方钱包必须与信封 from 一致，且用它自己的公钥验签。
+//   2. 导入永远不触发结算。结算只能由当事方在本机发起（settleQuest）。
+//   3. 跨机一律用 canonicalize 后再签（本地 sign() 依赖键顺序，跨机文本往返会变序）。
+//
+// 卡片一律套 envelope：{ schema, type, from, at, payload, sig }，sig = signCanonical(发送方钱包, payload)。
+import { createHash, createPublicKey, sign as ed25519Sign, verify as ed25519Verify } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { buildRecord } from './deal.js';
+import { normalizeValue, sameValue } from './value.js';
+import { checkReceipt, bindReceiptToBody } from './receipt.js';
+import {
+  railOnDealCardSync, railOnAcceptCardSync, railImportPresignSync, railSignRefundSync, railOnVerdictSync,
+} from './rail.js';
+import { AML_SYSTEM_PROMPT_SHA256 } from './adjudicator.js';
+import { canonicalize } from './canonical.js';
+import { identifyBuffer } from './identify.js';
+import { VERSION, PROTO_VERSION, ENVELOPE_SCHEMA } from './version.js';
+
+export const ENVELOPE_VERSION = ENVELOPE_SCHEMA;
+export const CARD_PROTO_VERSION = PROTO_VERSION;
+export const CARD_TYPES = ['pair-card', 'deal-card', 'accept-card', 'evidence-card', 'verdict-card', 'confirm-card', 'coin-presign-card'];
+
+const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+const nowIso = () => new Date().toISOString();
+const b64 = (buf) => Buffer.from(buf).toString('base64');
+const unb64 = (s) => Buffer.from(String(s), 'base64');
+
+// ===== 公钥 / walletId =====
+export function publicKeyB64(wallet) {
+  return b64(wallet.publicKey.export({ type: 'spki', format: 'der' }));
+}
+
+export function publicKeyFromB64(s) {
+  return createPublicKey({ key: unb64(s), format: 'der', type: 'spki' });
+}
+
+// walletId 定义与 wallet.js 一致：sha256(SPKI DER) 前 16 个 hex 字符
+export function walletIdOfPublicKeyB64(pubB64) {
+  return sha256(unb64(pubB64)).slice(0, 16);
+}
+
+// ===== 规范签名（跨机专用；不改 wallet.js 的旧 sign/verify，历史签名继续有效） =====
+export function signCanonical(wallet, payload) {
+  const digest = createHash('sha256').update(canonicalize(payload)).digest();
+  return b64(ed25519Sign(null, digest, wallet.privateKey));
+}
+
+export function verifyCanonical(pubB64OrKey, payload, sig) {
+  try {
+    const key = typeof pubB64OrKey === 'string' ? publicKeyFromB64(pubB64OrKey) : pubB64OrKey;
+    const digest = createHash('sha256').update(canonicalize(payload)).digest();
+    return ed25519Verify(null, digest, key, unb64(sig));
+  } catch {
+    return false;
+  }
+}
+
+// ===== peers.json（每钱包一份，放钱包目录内） =====
+const peersFile = (wallet) => join(wallet.dir, 'peers.json');
+
+export function readPeers(wallet) {
+  try {
+    if (!existsSync(peersFile(wallet))) return {};
+    const raw = JSON.parse(readFileSync(peersFile(wallet), 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePeers(wallet, peers) {
+  writeFileSync(peersFile(wallet), JSON.stringify(peers, null, 2));
+}
+
+export function listPeers(wallet) {
+  return Object.entries(readPeers(wallet)).map(([walletId, p]) => ({
+    walletId, name: p.name, addedAt: p.addedAt, publicKey: p.publicKey,
+    proto: p.proto ?? 0, core: p.core ?? null, // D-45：对面是什么版本，界面照实显示
+  }));
+}
+
+// ===== 信封 =====
+export function makeEnvelope(wallet, type, payload) {
+  if (!CARD_TYPES.includes(type)) throw new Error(`unknown card type: ${type}`);
+  return {
+    schema: ENVELOPE_VERSION,
+    proto: PROTO_VERSION, // D-45：协议版本进信封，旧版本机器一眼就能认出「不同代」
+    core: VERSION,        // 具体构建版本：两边必须完全一致才允许交易（强制对齐）
+    type,
+    from: wallet.walletId,
+    at: nowIso(),
+    payload,
+    sig: signCanonical(wallet, payload),
+  };
+}
+
+// D-45：版本不一致 = 拒绝交易，不是提示。原因：旧版本的行为无法从卡片上看出来，
+// 「尽量兼容」等于把旧 bug 带进新单子。要么升级到同一版本，要么别交易。
+function assertSameVersion(env) {
+  const schemaProto = Number(String(env.schema ?? '').match(/@(\d+)$/)?.[1]);
+  if (env.schema !== ENVELOPE_VERSION) {
+    if (!Number.isInteger(schemaProto) || schemaProto < PROTO_VERSION) {
+      throw new Error(
+        `这张卡来自旧版本（协议 ${Number.isInteger(schemaProto) ? schemaProto : '未知'}，当前协议 ${PROTO_VERSION}）。`
+        + ' 旧版本不允许交易：请双方都升级到同一版本，重新交换名片并重新导出卡片。',
+      );
+    }
+    throw new Error(
+      `这张卡来自更新的版本（协议 ${schemaProto}，本机协议 ${PROTO_VERSION}）。`
+      + ' 为了不拿旧规则去执行新规则下的单子，本机拒绝受理；请把本机也升级到同一版本。',
+    );
+  }
+  if (!Number.isInteger(env.proto) || env.proto !== PROTO_VERSION) {
+    throw new Error(`卡片的协议号 ${env.proto ?? '缺失'} 与本机 ${PROTO_VERSION} 不一致，拒绝交易。`);
+  }
+  if (typeof env.core !== 'string' || env.core !== VERSION) {
+    throw new Error(
+      `版本不一致：卡片来自 LogiDeal ${env.core ?? '（无版本号）'}，本机是 ${VERSION}。`
+      + ' 强制对齐：请双方使用同一个发行版（同一个压缩包 / 同一个 Release），否则不允许交易。',
+    );
+  }
+}
+
+function parseCard(card) {
+  const env = typeof card === 'string' ? JSON.parse(card) : card;
+  if (!env || typeof env !== 'object') throw new Error('card must be a JSON object or a JSON string');
+  assertSameVersion(env);
+  if (!CARD_TYPES.includes(env.type)) throw new Error(`unknown card type: ${env.type}`);
+  if (typeof env.from !== 'string') throw new Error('card has no sender');
+  if (typeof env.sig !== 'string') throw new Error('card is not signed');
+  if (!env.payload || typeof env.payload !== 'object') throw new Error('card has no payload');
+  return env;
+}
+
+// 卡片必须来自已互认的钱包，且由该钱包的私钥签名
+function requirePeer(wallet, env) {
+  const peers = readPeers(wallet);
+  const peer = peers[env.from];
+  if (!peer) {
+    throw new Error(`sender ${env.from} is not a recognised peer on this wallet. Exchange pair cards first (POST /peers).`);
+  }
+  if (!verifyCanonical(peer.publicKey, env.payload, env.sig)) {
+    throw new Error(`card from ${env.from} failed signature verification (tampered, or the sender's key changed).`);
+  }
+  return peer;
+}
+
+// ===== 1. 名片（pair-card） =====
+export function makePairCard(wallet) {
+  const payload = {
+    walletId: wallet.walletId,
+    name: wallet.name,
+    publicKey: publicKeyB64(wallet),
+    createdAt: wallet.createdAt || nowIso(),
+  };
+  return makeEnvelope(wallet, 'pair-card', payload);
+}
+
+// 名片是唯一不需要「已互认」就能收的卡片：先验自签，再验 walletId 是否真是公钥指纹
+export function addPeerFromCard(wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'pair-card') throw new Error(`expected a pair-card, got ${env.type}`);
+  const p = env.payload;
+  if (typeof p.publicKey !== 'string' || !p.publicKey) throw new Error('pair-card has no public key');
+  const derived = walletIdOfPublicKeyB64(p.publicKey);
+  if (derived !== p.walletId) throw new Error(`pair-card wallet id does not match its public key (claimed ${p.walletId}, derived ${derived})`);
+  if (env.from !== p.walletId) throw new Error('pair-card sender does not match the wallet id it claims');
+  if (!verifyCanonical(p.publicKey, p, env.sig)) throw new Error('pair-card self-signature is invalid');
+  const peers = readPeers(wallet);
+  const existing = peers[p.walletId];
+  if (existing && existing.publicKey !== p.publicKey) {
+    throw new Error(`peer ${p.walletId} already exists with a different key. Refusing to overwrite: re-pair manually if this is expected.`);
+  }
+  const isNew = !existing;
+  peers[p.walletId] = {
+    name: String(p.name ?? '').slice(0, 100) || p.walletId,
+    publicKey: p.publicKey,
+    addedAt: existing?.addedAt || nowIso(),
+    proto: env.proto,  // D-45：名片是版本的第一次对齐；不同代的名片直接进不来
+    core: env.core,
+  };
+  writePeers(wallet, peers);
+  return { walletId: p.walletId, name: peers[p.walletId].name, isNew };
+}
+
+// ===== 2. 任务卡片（deal-card） =====
+const cardAsset = (asset) => {
+  if (!asset) return null;
+  const out = { kind: asset.kind, name: asset.name, sha256: asset.sha256, size: asset.size };
+  // D-46：客观识别摘要随卡走（公开、可复算；不含任何明文字节）
+  for (const key of ['mime', 'mimeFrom', 'image', 'preview', 'claim']) {
+    if (asset[key] != null) out[key] = JSON.parse(JSON.stringify(asset[key]));
+  }
+  return out;
+};
+
+// 记录正文里只保留公开资产字段：受托方本机没有密文，若把 A 的 ref/crypto 带进记录，两边
+// buildRecord() 就会不一致 → recordHash 永远对不上。记录只证明「托管的是什么」，取钱另走 download。
+const bodyRecord = (deal) => {
+  const rec = buildRecord(deal);
+  rec.asset = rec.asset ? cardAsset(rec.asset) : null;
+  return rec;
+};
+
+export function makeDealCard(wallet, deal) {
+  const payload = {
+    id: deal.id,
+    title: deal.title,
+    client: deal.client,
+    designatedHero: deal.designatedHero ?? null,
+    terms: deal.terms ?? '',
+    faceValue: deal.faceValue,
+    value: deal.value ?? normalizeValue(null), // D-44：结构化面值（老单也补默认 file/1）
+    timeoutSec: deal.timeoutSec,
+    asset: cardAsset(deal.asset), // 只传哈希与名字：密文、ref、密钥永不出本机
+    coin: deal.coinSummary ?? null, // D-52：币类轨道的公开摘要（没有私钥）
+    test: !!deal.test,
+    rail: deal.rail ?? 'file', // D-40：受托方必须知道这单走哪条轨道（托管人是谁也要照实显示）
+    connector: deal.connector ?? null,
+    createdAt: deal.createdAt,
+    clientSig: deal.clientSig ?? null, // 原样带过去，保证两边记录里的 clientSig 一致
+  };
+  return makeEnvelope(wallet, 'deal-card', payload);
+}
+
+const sameCard = (a, b) => canonicalize(cardAsset(a)) === canonicalize(cardAsset(b));
+
+// D-46：卡片可以带缩略图字节（dataB64）。收到后必须当场复算：
+//   预览哈希、大小、原件绑定（sourceSha256）、真实格式与宽高，任何一项对不上就整卡拒收。
+// 只带元数据、不带图的老卡/轻卡仍然收——它只声明「有过这张预览」，不声称自己带了图。
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+function verifyPreview(asset) {
+  const p = asset?.preview;
+  if (!p) return asset;
+  if (p.derived !== true) throw new Error('preview must be marked as derived (it is not the original)');
+  if (p.sourceSha256 !== asset.sha256) throw new Error('preview is not bound to this asset (sourceSha256 mismatch)');
+  if (p.dataB64 == null) return asset; // 元数据卡：没有图可验，但绑定关系必须成立
+  if (typeof p.dataB64 !== 'string' || !B64_RE.test(p.dataB64)) {
+    throw new Error('preview.dataB64 is not valid base64');
+  }
+  const bytes = Buffer.from(p.dataB64, 'base64');
+  if (bytes.length !== p.size) throw new Error('preview bytes do not match the declared size');
+  if (createHash('sha256').update(bytes).digest('hex') !== p.sha256) {
+    throw new Error('preview bytes do not match preview.sha256 (tampered)');
+  }
+  const info = identifyBuffer(bytes);
+  if (info.mime !== p.mime) throw new Error('preview mime does not match its bytes');
+  if (!info.image || info.image.width !== p.width || info.image.height !== p.height) {
+    throw new Error('preview dimensions do not match its bytes');
+  }
+  return asset;
+}
+
+export function importDealCard(store, wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'deal-card') throw new Error(`expected a deal-card, got ${env.type}`);
+  requirePeer(wallet, env);
+  const p = env.payload;
+  if (p.client !== env.from) throw new Error('deal-card client must be the sender');
+  const incoming = p.asset ? verifyPreview(cardAsset(p.asset)) : null; // D-46：带图就当场验，验不过整卡拒收
+  const existing = store.deals[p.id];
+  if (existing) {
+    if (existing.title === p.title && existing.client === p.client && sameCard(existing.asset, incoming)
+      && sameValue(existing.value ?? null, p.value ?? null)) {
+      return { deal: existing, skipped: true };
+    }
+    throw new Error(`deal ${p.id} already exists here with different content. Refusing to overwrite (conflict).`);
+  }
+  const deal = {
+    id: p.id,
+    title: p.title,
+    client: p.client,
+    hero: null,
+    designatedHero: p.designatedHero ?? null,
+    // 受托方本机没有原件密文：ref 置空是事实，不是 bug。钱始终留在委托方本机（v0.1 语义）。
+    // 缩略图字节（若卡片带了）随 asset 保留，导入时已复算过哈希与绑定。
+    asset: incoming ? { ...incoming, ref: null } : null,
+    coinSummary: p.coin ?? null,
+    faceValue: p.faceValue,
+    value: normalizeValue(p.value ?? null), // D-44：结构化面值随卡到达；非法直接拒收
+    terms: p.terms ?? '',
+    timeoutSec: p.timeoutSec,
+    rail: p.rail || 'file', // 老卡没有 rail → 按 file（与 deal.js 的向后兼容规则一致）
+    connector: p.connector ?? null,
+    test: !!p.test,
+    state: 'posted',
+    evidence: [],
+    verdict: null,
+    createdAt: p.createdAt,
+    proto: env.proto,      // D-45：这单是在哪个协议下创建的，跟着单子走
+    appVersion: env.core,  // 具体构建版本（与本机不一致时，导入/交易都会被拒）
+    clientSig: p.clientSig ?? null,
+    peerCardSig: env.sig,
+    log: [{ at: nowIso(), event: 'imported', by: env.from, sig: env.sig }],
+  };
+  if (deal.rail !== 'file' && deal.rail !== 'manual') {
+    railOnDealCardSync(deal.rail, { deal, coin: p.coin ?? null, store });
+  }
+  store.deals[deal.id] = deal;
+  store.persist();
+  return { deal, skipped: false };
+}
+
+// ===== 3. 接单卡片（accept-card） =====
+export function makeAcceptCard(wallet, deal) {
+  return makeEnvelope(wallet, 'accept-card', {
+    dealId: deal.id,
+    hero: wallet.walletId,
+    heroSig: deal.heroSig ?? null,
+    coin: deal.coinSummary ?? null, // D-52：受托方的临时公钥 + 2-of-2 地址
+    at: nowIso(),
+  });
+}
+
+export function importAcceptCard(store, wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'accept-card') throw new Error(`expected an accept-card, got ${env.type}`);
+  requirePeer(wallet, env);
+  const p = env.payload;
+  if (p.hero !== env.from) throw new Error('accept-card hero must be the sender');
+  const d = store.get(p.dealId);
+  if (d.client !== wallet.walletId) throw new Error('only the client can import an accept card for this deal');
+  if (d.hero != null) {
+    if (d.hero === p.hero) return { deal: d, skipped: true };
+    throw new Error(`deal already accepted by ${d.hero}; refusing to replace the hero`);
+  }
+  if (d.state !== 'posted') throw new Error(`deal is ${d.state}, cannot accept`);
+  // 重放防线（D-41）：这单被重开过（有人放弃），则**重开之前**签发的接单卡一律作废。
+  // 卡片的 at 在签名载荷里，改不动；诚实方重新接单会生成更晚的新卡，自然通过。
+  // 时钟偏得离谱会误拒——宁可误拒（人再发一张），不可误收（旧卡把人绑回来）。
+  if (d.reopenedAt && !(typeof p.at === 'string' && p.at > d.reopenedAt)) {
+    throw new Error(`this accept card was issued before the deal was reopened (${d.reopenedAt}). Ask the hero to issue a new accept card.`);
+  }
+  const reserved = d.designatedHero ?? null;
+  if (reserved && reserved !== p.hero) throw new Error('deal was reserved for a different wallet');
+  d.hero = p.hero;
+  d.state = 'accepted';
+  // D-52：让轨道校验受托方的公钥/地址是否真由双方公钥派生；校验失败 = 整卡拒收。
+  try {
+    if (d.rail !== 'file' && d.rail !== 'manual') {
+      railOnAcceptCardSync(d.rail, { deal: d, coin: p.coin ?? null, store });
+    }
+  } catch (e) {
+    d.hero = null;
+    d.state = 'posted';
+    throw e;
+  }
+  d.heroSig = p.heroSig ?? null;
+  d.heroCardSig = env.sig;
+  d.log.push({ at: p.at || env.at, event: 'accepted', by: p.hero, sig: env.sig });
+  store.persist();
+  return { deal: d, skipped: false };
+}
+
+// ===== 3b. 币类预签卡片（coin-presign-card，D-52）=====
+// 委托方把「冻结的 UTXO + 退款 PSBT」交给受托方；受托方复算后签退款，回传同一张卡。
+// 放行 PSBT 不在这里走：它只在裁决卡里交给受托方，裁决前受托方拿不到，不能提前取钱。
+export function makeCoinPresignCard(wallet, deal) {
+  if (!deal.coin?.refundPsbt && !deal.coin?.deposit?.length) {
+    throw new Error('this deal has no coin refund PSBT to presign');
+  }
+  return makeEnvelope(wallet, 'coin-presign-card', {
+    dealId: deal.id,
+    by: wallet.walletId,
+    coin: deal.coinSummary,
+    refundPsbt: deal.coin.refundPsbt ?? null,
+    at: nowIso(),
+  });
+}
+
+export function importCoinPresignCard(store, wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'coin-presign-card') throw new Error(`expected a coin-presign-card, got ${env.type}`);
+  requirePeer(wallet, env);
+  const p = env.payload;
+  if (p.by !== env.from) throw new Error('coin-presign-card author must be the sender');
+  const d = store.get(p.dealId);
+  if (!d.coin?.address) throw new Error('this deal has no 2-of-2 coin address');
+  const railName = d.rail || 'file';
+  if (env.from === d.client) {
+    if (d.hero !== wallet.walletId) throw new Error('only the hero can sign this refund PSBT');
+    railSignRefundSync(railName, { deal: d, store, coin: p.coin ?? null, refundPsbt: p.refundPsbt });
+    d.log.push({ at: env.at, event: 'coin refund presigned (hero)', by: env.from });
+    store.persist();
+    return { deal: d, role: 'hero', card: makeCoinPresignCard(wallet, d) };
+  }
+  if (env.from === d.hero) {
+    if (d.client !== wallet.walletId) throw new Error('only the client can import the hero refund signature');
+    railImportPresignSync(railName, { deal: d, store, coin: p.coin ?? null, refundPsbt: p.refundPsbt });
+    d.log.push({ at: env.at, event: 'coin refund signature imported (client)', by: env.from });
+    store.persist();
+    return { deal: d, role: 'client', card: null };
+  }
+  throw new Error('coin-presign-card sender is neither the client nor the hero of this deal');
+}
+
+// ===== 4. 证明卡片（evidence-card） =====
+export function makeEvidenceCard(wallet, deal, content) {
+  return makeEnvelope(wallet, 'evidence-card', {
+    dealId: deal.id,
+    by: wallet.walletId,
+    at: nowIso(),
+    content: String(content ?? ''),
+  });
+}
+
+export function importEvidenceCard(store, wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'evidence-card') throw new Error(`expected an evidence-card, got ${env.type}`);
+  requirePeer(wallet, env);
+  const p = env.payload;
+  if (p.by !== env.from) throw new Error('evidence-card author must be the sender');
+  const d = store.get(p.dealId);
+  if (p.by !== d.client && p.by !== d.hero) throw new Error('only a deal party can submit evidence');
+  // 证据只在举证阶段收（D-41）：结算/失败之后记录已哈希锁定，再塞一条就等于让记录对不上。
+  if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) {
+    throw new Error(`deal is ${d.state}, evidence is closed (a settled or failed record cannot take new evidence)`);
+  }
+  const dup = (d.evidence || []).some((e) => e.by === p.by && e.content === p.content && e.at === p.at);
+  if (dup) return { deal: d, skipped: true };
+  d.evidence = d.evidence || [];
+  d.evidence.push({ by: p.by, at: p.at, content: p.content, cardSig: env.sig });
+  d.log.push({ at: p.at || env.at, event: 'evidence', by: p.by, sig: env.sig });
+  store.persist();
+  return { deal: d, skipped: false };
+}
+
+// ===== 5/6. 裁决卡片 + 回执卡片（verdict-card / confirm-card） =====
+// 为什么分两步：真实记录要双方各签一次。裁决方签「记录正文哈希」，受托方收到后对同一个哈希签，
+// 再把回执发回。两边用同一套输入算出完全相同的 record，recordHash 才会一致。
+export const bodyHash = (deal) => sha256(canonicalize(bodyRecord(deal)));
+const confPayload = (dealId, hash) => ({ dealId, bodySha256: hash });
+
+// 用两份确认签名组装最终记录（两机都调用这同一个函数 → 字节级一致）
+export function composeRecord(deal, conf = {}) {
+  const rec = bodyRecord(deal);
+  const sigs = {};
+  if (conf.client) sigs.client = conf.client;
+  if (conf.hero) sigs.hero = conf.hero;
+  rec.settleConfirmedSig = sigs;
+  rec.real = !rec.test && !!(conf.client && conf.hero);
+  rec.realLabel = rec.test ? '测试' : (rec.real ? '已核实' : '待对方核实');
+  deal.record = rec;
+  deal.recordHash = sha256(JSON.stringify({ record: rec, amlPromptSha256: AML_SYSTEM_PROMPT_SHA256 }));
+  return rec;
+}
+
+export function makeVerdictCard(wallet, deal) {
+  if (!deal.verdict) throw new Error('deal has no verdict yet (settle first)');
+  if (deal.state !== 'settled') {
+    // 退款单没有记录可签：只通报结果 + 轨道退款回执（收据必须跟结果一起走）
+    return makeEnvelope(wallet, 'verdict-card', {
+      dealId: deal.id, verdict: deal.verdict, record: null, refund: deal.refund ?? null,
+    });
+  }
+  const hash = bodyHash(deal);
+  const clientConf = signCanonical(wallet, confPayload(deal.id, hash));
+  composeRecord(deal, { client: clientConf }); // 自己的副本先落「待对方核实」
+  // D-51：放行回执绑到记录正文哈希（签名前后不变），随裁决卡一起交给受托方。
+  if (deal.release?.receipt) {
+    deal.release = { ...deal.release, receipt: bindReceiptToBody(deal.release.receipt, hash) };
+  }
+  return makeEnvelope(wallet, 'verdict-card', {
+    dealId: deal.id,
+    verdict: deal.verdict,
+    record: deal.record,
+    recordHash: deal.recordHash,
+    bodySha256: hash,
+    clientConf,
+    // D-40 / L3：放行回执随裁决走。轨道只在持有资产的那台机器上执行一次，
+    // 收款方拿到的就是这张签名回执——不让收款方自己再调一次轨道（将来接真钱会双付）。
+    release: deal.release ?? null,
+  });
+}
+
+export function importVerdictCard(store, wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'verdict-card') throw new Error(`expected a verdict-card, got ${env.type}`);
+  const peer = requirePeer(wallet, env);
+  const p = env.payload;
+  const d = store.get(p.dealId);
+  if (d.client !== env.from) throw new Error('only the client can issue a verdict card for this deal');
+  const dealRail = d.rail || 'file';
+  if (!p.record) {
+    // 退款：必须带回轨道退款回执；没有回执的旧卡直接拒（fail-closed）
+    if (!p.refund) throw new Error('verdict card carries no rail refund receipt (made by an older core). Ask the client to export a new one.');
+    if (p.refund.rail !== dealRail) throw new Error(`refund receipt is for rail ${p.refund.rail}, but this deal runs on ${dealRail}`);
+    const refundCheck = checkReceipt(p.refund.receipt, {
+      rail: dealRail,
+      phase: 'refund',
+      dealId: d.id,
+      amount: normalizeValue(d.value ?? null).amount,
+    });
+    if (!refundCheck.ok) throw new Error(`refund receipt is not valid: ${refundCheck.errors.join('; ')}`);
+    d.verdict = p.verdict;
+    d.refund = p.refund;
+    d.state = 'failed';
+    d.log.push({ at: env.at, event: 'verdict refund (peer)', by: env.from, rail: dealRail });
+    store.persist();
+    return { deal: d, needsConfirm: false };
+  }
+  const expected = sha256(canonicalize(bodyRecord({ ...d, verdict: p.verdict })));
+  if (p.bodySha256 !== expected) throw new Error('verdict card does not match this copy of the deal (body hash differs)');
+  if (!verifyCanonical(peer.publicKey, confPayload(p.dealId, p.bodySha256), p.clientConf)) {
+    throw new Error('client confirmation signature is invalid');
+  }
+  // 放行：回执必须随卡到达，且必须是本单轨道产生的、写的是本单受托方。
+  if (!p.release) throw new Error('verdict card carries no rail release receipt (made by an older core). Ask the client to export a new one.');
+  if (p.release.rail !== dealRail) throw new Error(`release receipt is for rail ${p.release.rail}, but this deal runs on ${dealRail}`);
+  const claimable = p.release.receipt?.claimableBy;
+  if (claimable && d.hero && claimable !== d.hero) throw new Error('release receipt names a different payee than this deal');
+  // D-51：回执必须绑定本单记录正文（bodySha256）、金额与轨道；否则一张别处的回执也能冒充本单的放行凭证。
+  const probe = { ...d, verdict: p.verdict };
+  composeRecord(probe, { client: p.clientConf });
+  const releaseCheck = checkReceipt(p.release.receipt, {
+    rail: dealRail,
+    phase: 'release',
+    dealId: d.id,
+    amount: probe.record.payAmount,
+    bodySha256: expected,
+  });
+  if (!releaseCheck.ok) throw new Error(`release receipt is not valid: ${releaseCheck.errors.join('; ')}`);
+  // D-52：受托方在收下裁决卡时补上自己那一半签名，得到可广播的 tx hex（仍然不广播）。
+  // 这一步失败 = 整卡拒收，deal 保持原状态，绝不留下“记录已结算、交易却没完成”的半成品。
+  // 重复导入同一张裁决卡（用户丢了结果再贴一次）是幂等的：已经完成过就保留原来的 tx hex，
+  // 不重复签名，也不把已产出的回执降级回 PSBT。
+  let release = p.release;
+  const alreadyFinalized = !!(d.coin?.releaseTxid && d.release?.receipt?.txHex);
+  if (dealRail !== 'file' && dealRail !== 'manual' && !alreadyFinalized) {
+    const out = railOnVerdictSync(dealRail, { deal: d, store, release: p.release });
+    if (out?.release) release = out.release;
+  } else if (alreadyFinalized) {
+    release = d.release;
+  }
+  d.verdict = p.verdict;
+  d.release = release;
+  d.state = 'settled';
+  d.peerClientConf = p.clientConf;
+  d.log.push({ at: env.at, event: 'verdict release (peer)', by: env.from });
+  composeRecord(d, { client: p.clientConf });
+  store.persist();
+  return { deal: d, needsConfirm: true, bodySha256: p.bodySha256 };
+}
+
+export function makeConfirmCard(wallet, deal) {
+  const hash = bodyHash(deal);
+  const heroConf = signCanonical(wallet, confPayload(deal.id, hash));
+  composeRecord(deal, { client: deal.peerClientConf, hero: heroConf });
+  return makeEnvelope(wallet, 'confirm-card', {
+    dealId: deal.id, bodySha256: hash, heroConf, recordHash: deal.recordHash,
+    // D-52：受托方补签后已经知道放行交易的 txid；随确认卡带回，委托方才能独立做只读核验。
+    coin: deal.coin?.releaseTxid ? { releaseTxid: deal.coin.releaseTxid } : null,
+  });
+}
+
+export function importConfirmCard(store, wallet, card) {
+  const env = parseCard(card);
+  if (env.type !== 'confirm-card') throw new Error(`expected a confirm-card, got ${env.type}`);
+  const peer = requirePeer(wallet, env);
+  const p = env.payload;
+  const d = store.get(p.dealId);
+  if (p.heroConf == null) throw new Error('confirm card has no hero confirmation');
+  if (d.client !== wallet.walletId) throw new Error('only the client can import a confirm card');
+  const hash = bodyHash(d);
+  if (p.bodySha256 !== hash) throw new Error('confirm card does not match this copy of the deal (body hash differs)');
+  if (!verifyCanonical(peer.publicKey, confPayload(p.dealId, hash), p.heroConf)) {
+    throw new Error('hero confirmation signature is invalid');
+  }
+  // D-52：受托方带回的放行 txid 只是“他声称广播/准备好的那笔”；真正是否上链仍由
+  // verify-execution 用只读观察者核对。这里只把它记下来，方便委托方发起核验。
+  if (p.coin?.releaseTxid != null) {
+    const txid = String(p.coin.releaseTxid).trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(txid)) throw new Error('confirm card carries an invalid release txid');
+    if (d.coin) d.coin = { ...d.coin, releaseTxid: txid };
+  }
+  const prevClient = d.record?.settleConfirmedSig?.client
+    ?? signCanonical(wallet, confPayload(d.id, hash)); // 本机裁决方补签，保证双方记录同构
+  composeRecord(d, { client: prevClient, hero: p.heroConf });
+  if (d.recordHash !== p.recordHash) throw new Error('record hash mismatch after combining confirmations (the two sides disagree)');
+  d.state = 'settled';
+  d.log.push({ at: env.at, event: 'confirmed by hero', by: env.from, sig: p.heroConf });
+  store.persist();
+  return { deal: d, recordHash: d.recordHash, real: d.record.real };
+}
