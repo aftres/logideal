@@ -1,0 +1,1348 @@
+// LogiDeal v0.1 — minimal HTTP API（极简 API，零依赖，node:http）
+// 面向 opencode/外部 AI Agent 的机读接口：全部 JSON，无需界面即可完成一笔委托
+// D-23 账户层：钱包 = 账号 = 身份证。startApi({root}) 下管理多钱包（data/wallets/<walletId>/）；
+// 请求可选参数 wallet（walletId 或名字）选择"以哪个钱包操作"，缺省 = config.json 里显式记住的默认钱包。
+// 任务版 = 本机全部钱包任务聚合；真实交易双方钱包各持副本并双签（deal.js 落地）。
+import { createServer } from 'node:http';
+import { postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, askHearing, answerHearing, expireHearing, hearingOpenRound, hearingRoundsUsed, HEARING_MAX_ROUNDS, HEARING_MAX_QUESTIONS, HEARING_ANSWER_MS } from './deal.js';
+import {
+  ensureAiAdjudicator, effectiveAiSettings, callOpenAICompatible, readLocalConfig,
+  DRAFT_SYSTEM_PROMPT, parseDraftRefusal,
+  JUDGE_SYSTEM_PROMPT_VERSION, DRAFT_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_VERSION,
+} from './adjudicator.js';
+import { escrow } from './escrow.js';
+import { listCryptos, activeCryptoName, setActiveCrypto } from './crypto.js';
+import { listRails, getRail } from './rail.js';
+import { listObservers, verifyPayment as verifyChainPayment, verifyAddressProof as verifyChainAddressProof, buildAddressChallenge as buildChainChallenge } from './observer.js';
+import { openWalletHost, walletIdShort, legacyStructureNotice, renameWallet } from './wallet.js';
+import {
+  makePairCard, addPeerFromCard, listPeers,
+  makeDealCard, importDealCard, makeAcceptCard, importAcceptCard,
+  makeEvidenceCard, importEvidenceCard, makeVerdictCard, importVerdictCard,
+  makeConfirmCard, importConfirmCard, makeCoinPresignCard, importCoinPresignCard,
+} from './peer.js';
+import { VERSION, PROTO_VERSION } from './version.js';
+import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join, dirname, relative, isAbsolute, extname, resolve as resolvePath } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+
+// T4.1：静态托管 ui/（仅 GET、仅本机；路径严格限定在 ui/ 目录内，防穿越）
+const UI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
+const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+};
+
+export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe } = {}) {
+  root ||= 'data'; // 缺省 root 兜底（相对当前工作目录）——不传 root 也能启动（双保险，防其他调用方）
+  const ocHome = String(home || process.env.USERPROFILE || process.env.HOME || '').trim(); // T11.7：全局 opencode 配置定位（opts.home 仅测试注入）
+  const runOpencodeFn = runOpencode || defaultRunOpencode; // T11.7：可注入执行器（测试假实现，不烧真实额度）
+  const probeFn = opencodeProbe; // T11.8：可注入版本探测（测试不真调 opencode CLI）；缺省 = 真实探测
+  const host = openWalletHost(root);
+  host.ensureDefault(); // 空机自动建第一个钱包（默认名 "me"；第一次进 UI 会引导改名）
+  ensureAiAdjudicator(root); // T9.3：env > config.json 合并后注册 'ai'（有 key 才注册）
+  const isFirstRun = () => host.list().length === 0 || (!readLocalConfig(root).onboarded && host.list().length <= 1);
+
+  // 发起方优先定位：caller 的副本优先（先写发起方、再写对方），否则退回挂单方副本
+  function locateForCaller(id, callerWalletId) {
+    const copies = host.locate(id);
+    const primary = copies.find((c) => c.session.wallet.walletId === callerWalletId)
+      || copies.find((c) => c.isHome)
+      || copies[0];
+    const mirrors = copies.filter((c) => c !== primary).map((c) => c.session.store);
+    return { primary, mirrors, deal: primary.deal };
+  }
+
+  // 双方钱包会话（结算双签需要双方密钥）。**跨机时必须容忍对方不在本机**：
+  // 委托方在自己机器上放行时，本机没有受托方钱包；受托方在自己机器上退款时，本机没有委托方钱包。
+  // 缺哪一方，就把哪一方的签名留空，由之后的裁决卡/回执卡补齐（record.real 此时为 false）。
+  function partySessions(d) {
+    const find = (id) => { try { return id ? host.resolve(id) : null; } catch { return null; } };
+    return { client: find(d.client), hero: find(d.hero) };
+  }
+
+  // ===== D-32 AI 追问：卷宗 + 追问记录 → 给 AI 的同一份事实（opencode 与模型端点共用） =====
+  function hearingCaseText(d) {
+    const rounds = d.hearing && Array.isArray(d.hearing.rounds) ? d.hearing.rounds : [];
+    const ev = (d.evidence || []).filter((e) => e && e.content);
+    const lines = [
+      `任务：${d.title}`,
+      `委托方：${d.client}`,
+      `受托方：${d.hero || '(未承接)'}`,
+      `面值：${d.faceValue}`,
+      `条款：${d.terms || '(无)'}`,
+      '双方提交的证明：',
+      ...(ev.length
+        ? ev.map((e) => `- ${e.by === d.client ? '委托方' : '受托方'}（${e.by}）：${String(e.content).slice(0, 1500)}`)
+        : ['- 暂无']),
+      '追问记录：',
+    ];
+    if (!rounds.length) lines.push('无');
+    for (const r of rounds) {
+      lines.push(`第 ${r.round} 轮（${r.timedOut ? '答复超时' : r.closedAt ? '已答复' : '等待答复'}）`);
+      for (const q of r.questions) {
+        const a = r.answers.find((x) => x.qid === q.id);
+        lines.push(`  问${q.to === 'client' ? '委托方' : '受托方'}：${q.text}`);
+        lines.push(`  答：${a ? a.text : '（未答复）'}`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  function hearingPromptHeader(d) {
+    const used = hearingRoundsUsed(d);
+    return [
+      `已追问 ${used}/${HEARING_MAX_ROUNDS} 轮；每轮最多 ${HEARING_MAX_QUESTIONS} 问，每问只能问一方。`,
+      used >= HEARING_MAX_ROUNDS
+        ? '追问次数已用完：必须直接裁定，禁止再输出 LOGIDEAL_ASK。'
+        : '只有在关键事实确实缺失、且问了才能判断时才追问；能判断就直接裁定。',
+    ].join('\n');
+  }
+
+  function parseHearingOutput(stdout) {
+    const text = String(stdout).replace(/\u001b\[[0-9;]*m/g, '');
+    const verdicts = [...text.matchAll(/LOGIDEAL_VERDICT:\s*(release|refund)/g)];
+    const reasons = [...text.matchAll(/LOGIDEAL_REASON:\s*(.+)/g)];
+    const asks = [...text.matchAll(/LOGIDEAL_ASK:\s*(client|hero)\s*[:：]\s*(.+)/g)]
+      .map((m) => ({ to: m[1], text: m[2].trim().slice(0, 200) }))
+      .slice(0, HEARING_MAX_QUESTIONS);
+    return {
+      verdict: verdicts.length ? verdicts[verdicts.length - 1][1] : null,
+      reason: reasons.length ? reasons[reasons.length - 1][1].trim().slice(0, 200) : '',
+      asks,
+    };
+  }
+
+  const HEARING_FORMAT = [
+    '如果信息足够，最后严格输出两行：',
+    'LOGIDEAL_VERDICT: release 或 LOGIDEAL_VERDICT: refund',
+    'LOGIDEAL_REASON: <不超过200字的理由>',
+    '如果确实必须补充关键事实，只输出 1~2 行（不要同时输出判定）：',
+    'LOGIDEAL_ASK: client: <问委托方的问题>',
+    'LOGIDEAL_ASK: hero: <问受托方的问题>',
+  ].join('\n');
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, `http://localhost:${port}`);
+    const parts = url.pathname.split('/').filter(Boolean); // ['deals', id?, action?]
+    res.setHeader('Content-Type', 'application/json; charset=utf-8'); // T4.1：统一 utf-8（中文页面）
+    try {
+      // T4.1 静态托管：GET / → ui/index.html；GET /ui/* → ui 目录静态文件
+      if (req.method === 'GET' && (url.pathname === '/' || parts[0] === 'ui')) {
+        return await serveStatic(res, url.pathname === '/' ? 'index.html' : parts.slice(1).join('/'));
+      }
+      // ===== D-40 资产轨道清单：界面照实显示"是不是真托管、托管人是谁" =====
+      if (req.method === 'GET' && url.pathname === '/rails') {
+        return ok(res, { ok: true, rails: listRails() });
+      }
+      // ===== §10 第 3 步：只读观察者（链上看得见什么；不签名、不搬钱）=====
+      if (req.method === 'GET' && url.pathname === '/observers') {
+        return ok(res, { ok: true, observers: listObservers() });
+      }
+      if (req.method === 'POST' && url.pathname === '/verify/payment') {
+        const body = await readBody(req);
+        const observer = String(body.observer || 'btc-mainnet').trim();
+        const result = await verifyChainPayment(observer, {
+          address: body.address,
+          txid: body.txid,
+          vout: body.vout,
+          amount: body.amount,
+          minConf: body.minConf,
+        });
+        return ok(res, { observer, ...result });
+      }
+      // 地址归属证明（只读）：证明「公钥控制该地址」，不证明「地址属于谁」
+      if (req.method === 'POST' && url.pathname === '/verify/address/challenge') {
+        const body = await readBody(req);
+        const observer = String(body.observer || 'btc-mainnet').trim();
+        const challenge = buildChainChallenge(observer, {
+          dealId: body.dealId,
+          address: body.address,
+          nonce: body.nonce,
+        });
+        return ok(res, { ok: true, observer, challenge });
+      }
+      if (req.method === 'POST' && url.pathname === '/verify/address') {
+        const body = await readBody(req);
+        const observer = String(body.observer || 'btc-mainnet').trim();
+        const result = await verifyChainAddressProof(observer, {
+          address: body.address,
+          pubkey: body.pubkey,
+          signature: body.signature,
+          challenge: body.challenge,
+        });
+        return ok(res, { observer, ...result });
+      }
+      // ===== D-23 账号端点（新增；既有 9 端点路径不变）=====
+      if (req.method === 'GET' && url.pathname === '/wallets') {
+        const def = host.default();
+        return ok(res, host.list().map((w) => ({
+          walletId: w.walletId,
+          short: walletIdShort(w.walletId),
+          name: w.name,
+          createdAt: w.createdAt,
+          default: w.walletId === def.walletId,
+        })));
+      }
+      if (req.method === 'POST' && parts[0] === 'wallets' && !parts[1]) {
+        const body = await readBody(req);
+        return ok(res, profileOf(host.create(body.name)));
+      }
+      if (req.method === 'POST' && parts[0] === 'wallets' && parts[1] && parts[2] === 'delete') {
+        const body = await readBody(req);
+        return ok(res, host.remove(parts[1], body.confirmName)); // 确认词 = 钱包名，错则拒绝（防误删）
+      }
+      // 显式切换默认身份（AI/MCP 不传 wallet 时就用它）；不会因新建钱包而漂移
+      if (req.method === 'POST' && parts[0] === 'wallets' && parts[1] && parts[2] === 'default') {
+        const w = host.setDefault(parts[1]);
+        return ok(res, profileOf(host.resolve(w.walletId)));
+      }
+      // T9.1 改名：PATCH /wallets/:id {name}——名字只是标签，walletId 与全部签名不受影响
+      if (req.method === 'PATCH' && parts[0] === 'wallets' && parts[1] && !parts[2]) {
+        const body = await readBody(req);
+        return ok(res, profileOf(host.rename(parts[1], body.name)));
+      }
+      // 首次使用引导：给第一个钱包起名（可选），并标记已引导（此后不再弹）。
+      // 零钱包（用户删光后）时这里负责创建第一个，避免 UI 卡在“无身份”死路。
+      if (req.method === 'POST' && url.pathname === '/onboarding') {
+        const body = await readBody(req);
+        const name = String(body.name ?? '').trim();
+        let w;
+        if (!host.list().length) {
+          if (!name) throw new Error('name is required when no wallet exists');
+          w = host.create(name).wallet;
+        } else {
+          const def = host.default();
+          if (name && name !== def.name) host.rename(def.walletId, name);
+          w = host.resolve(def.walletId).wallet;
+        }
+        const cfg = readLocalConfig(root);
+        await writeFile(join(root, 'config.json'), JSON.stringify({ ...cfg, onboarded: true }, null, 2));
+        return ok(res, { ok: true, wallet: { walletId: w.walletId, name: w.name }, firstRun: false });
+      }
+      if (req.method === 'GET' && parts[0] === 'deals' && !parts[1]) {
+        // 任务版 = 本机全部钱包任务聚合（每单标注挂单钱包）
+        // D-31：?wallet=<walletId> = 只返回该身份相关（委托方或受托方）的单——每个身份一个独立看板；
+        // 别人的单不靠聚合泄露，必须凭合约码（GET /deals/:id）才看得到。
+        const scopedRaw = String(url.searchParams.get('wallet') || '').trim();
+        let scoped = scopedRaw;
+        if (scopedRaw) { try { scoped = host.resolve(scopedRaw).wallet.walletId; } catch { /* keep raw → empty result */ } }
+        const all = host.aggregate();
+        return ok(res, scoped ? all.filter((d) => d.client === scoped || d.hero === scoped) : all);
+      }
+      if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && !parts[2]) {
+        return ok(res, annotateCopy(host.locate(parts[1])[0])); // 挂单方（home）副本优先
+      }
+      if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && parts[2] === 'verify') {
+        // T4.1 只读辅助端点：任何一方可验证托管密文解密后与公示哈希一致（escrow 在挂单方钱包目录；
+        // T9.9 定位 = asset.ref 本笔密文优先，旧数据回退 sha256 扫描——同 sha256 多封印不串号）
+        return ok(res, escrow.verify(homeWalletDir(host, parts[1]), host.locate(parts[1])[0].deal.asset));
+      }
+      if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && parts[2] === 'download') {
+        // D-20 取钱端点（D-23：party = 钱包 walletId）：settled 且下载者为 hero 钱包 → 解密的钱文件；
+        // failed 且为 client 钱包 → 解密退还；其他情况 403 一句话。解密到内存，明文不落盘；取走即焚。
+        const d = host.locate(parts[1])[0].deal;
+        let party = String(url.searchParams.get('party') ?? '').trim();
+        if (!party) {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({ error: 'forbidden: party query param required (?party=<wallet id or name>)' }));
+        }
+        // party 也接受钱包名（AI 常拿名字调用；与 wallet 参数一致）
+        try { party = host.resolve(party).wallet.walletId; } catch { /* 保留原值 → 下面按 403 处理 */ }
+        const claimable = (d.state === 'settled' && party === d.hero) || (d.state === 'failed' && party === d.client);
+        if (!claimable) {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({
+            error: d.state === 'settled'
+              ? 'forbidden: only the hero wallet may download the money after settled'
+              : d.state === 'failed'
+                ? 'forbidden: only the client wallet may retrieve the refund after failed'
+                : 'forbidden: money is downloadable only after settle (hero) or fail (client)',
+          }));
+        }
+        let buf;
+        try {
+          buf = escrow.decryptToBuffer(homeWalletDir(host, parts[1]), d.asset);
+        } catch {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({ error: 'forbidden: money already retrieved (ciphertext burned after claim)' }));
+        }
+        try { escrow.burn(homeWalletDir(host, parts[1]), d.asset); } catch { /* 取走为主，删除失败不阻塞交付 */ }
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(d.asset.name)}"`);
+        res.statusCode = 200;
+        return res.end(buf);
+      }
+      if (req.method === 'POST' && parts[0] === 'connectors' && !parts[1]) {
+        const body = await readBody(req); // 复审修复：原引用未定义的 body → ReferenceError 必 400
+        return ok(res, host.resolve(body.wallet).registry.register(body));
+      }
+      if (req.method === 'POST' && parts[0] === 'connectors' && parts[1] && parts[2] === 'deny') {
+        const body = await readBody(req); // 复审修复：同上
+        host.resolve(body.wallet).registry.deny(parts[1], body.reason);
+        return ok(res, { denied: parts[1] });
+      }
+      if (req.method === 'POST' && parts[0] === 'connectors' && parts[1] && parts[2] === 'quarantine-scan') {
+        const s = host.resolve(url.searchParams.get('wallet'));
+        return ok(res, { newlyQuarantined: s.registry.autoQuarantine(s.store) });
+      }
+      // ===== R-v1 双机互证（文件兜底，v0.2 期一）：名片 → 任务卡 → 接单卡 → 证明卡 → 裁决卡 → 回执卡 =====
+      // 全部是文本 JSON：用微信/U 盘把字符串搬过去即可，服务端不联网、不知道对方存在。
+      if (req.method === 'GET' && parts[0] === 'peers' && parts[1] === 'card') {
+        const w = host.resolve(url.searchParams.get('wallet') || undefined);
+        return ok(res, { ok: true, wallet: w.wallet.walletId, card: JSON.stringify(makePairCard(w.wallet)) });
+      }
+      if (req.method === 'GET' && parts[0] === 'peers' && !parts[1]) {
+        const w = host.resolve(url.searchParams.get('wallet') || undefined);
+        return ok(res, { ok: true, wallet: w.wallet.walletId, peers: listPeers(w.wallet) });
+      }
+      if (req.method === 'POST' && parts[0] === 'peers') {
+        const body = await readBody(req);
+        const w = host.resolve(body.wallet);
+        return ok(res, { ok: true, ...addPeerFromCard(w.wallet, body.card) });
+      }
+      if (req.method === 'POST' && parts[0] === 'deals' && parts[1] === 'import') {
+        const body = await readBody(req);
+        const w = host.resolve(body.wallet);
+        const env = typeof body.card === 'string' ? JSON.parse(body.card) : body.card;
+        switch (env && env.type) {
+          case 'pair-card':
+            return ok(res, { ok: true, type: 'pair-card', ...addPeerFromCard(w.wallet, env) });
+          case 'deal-card': {
+            const r = importDealCard(w.store, w.wallet, env);
+            return ok(res, { ok: true, type: 'deal-card', dealId: r.deal.id, skipped: r.skipped });
+          }
+          case 'accept-card': {
+            const r = importAcceptCard(w.store, w.wallet, env);
+            return ok(res, { ok: true, type: 'accept-card', dealId: r.deal.id, skipped: r.skipped });
+          }
+          case 'evidence-card': {
+            const r = importEvidenceCard(w.store, w.wallet, env);
+            return ok(res, { ok: true, type: 'evidence-card', dealId: r.deal.id, skipped: r.skipped });
+          }
+          case 'verdict-card': {
+            const r = importVerdictCard(w.store, w.wallet, env);
+            return ok(res, { ok: true, type: 'verdict-card', dealId: r.deal.id, needsConfirm: !!r.needsConfirm });
+          }
+          case 'confirm-card': {
+            const r = importConfirmCard(w.store, w.wallet, env);
+            return ok(res, { ok: true, type: 'confirm-card', dealId: r.deal.id, recordHash: r.recordHash, real: r.real });
+          }
+          case 'coin-presign-card': {
+            const r = importCoinPresignCard(w.store, w.wallet, env);
+            return ok(res, {
+              ok: true, type: 'coin-presign-card', dealId: r.deal.id, role: r.role,
+              card: r.card ? JSON.stringify(r.card) : null,
+            });
+          }
+          default:
+            throw new Error(`unknown card type: ${env && env.type}`);
+        }
+      }
+      if (req.method === 'POST' && parts[0] === 'deals' && parts[1] && parts[2] === 'export') {
+        const body = await readBody(req);
+        const caller = host.resolve(body.wallet);
+        const loc = locateForCaller(parts[1], caller.wallet.walletId);
+        const deal = loc.deal;
+        const w = caller.wallet;
+        const kind = String(body.kind || 'deal');
+        const save = () => loc.primary.session.store.persist();
+        if (kind === 'deal') {
+          if (deal.client !== w.walletId) throw new Error('only the client can export the deal card');
+          return ok(res, { ok: true, kind, dealId: deal.id, card: JSON.stringify(makeDealCard(w, deal)) });
+        }
+        if (kind === 'accept') {
+          if (deal.hero !== w.walletId) throw new Error('only the hero can export an accept card');
+          return ok(res, { ok: true, kind, dealId: deal.id, card: JSON.stringify(makeAcceptCard(w, deal)) });
+        }
+        if (kind === 'evidence') {
+          if (deal.client !== w.walletId && deal.hero !== w.walletId) throw new Error('only a deal party can export evidence');
+          return ok(res, { ok: true, kind, dealId: deal.id, card: JSON.stringify(makeEvidenceCard(w, deal, body.content)) });
+        }
+        if (kind === 'verdict') {
+          if (deal.client !== w.walletId) throw new Error('only the client can export the verdict card');
+          const card = makeVerdictCard(w, deal);
+          save();
+          return ok(res, { ok: true, kind, dealId: deal.id, card: JSON.stringify(card), recordHash: deal.recordHash ?? null });
+        }
+        if (kind === 'confirm') {
+          if (deal.hero !== w.walletId) throw new Error('only the hero can export a confirm card');
+          const card = makeConfirmCard(w, deal);
+          save();
+          return ok(res, { ok: true, kind, dealId: deal.id, card: JSON.stringify(card), recordHash: deal.recordHash ?? null });
+        }
+        if (kind === 'coin-presign') {
+          if (deal.client !== w.walletId && deal.hero !== w.walletId) throw new Error('only a deal party can export a coin presign card');
+          const card = makeCoinPresignCard(w, deal);
+          save();
+          return ok(res, { ok: true, kind, dealId: deal.id, card: JSON.stringify(card) });
+        }
+        throw new Error(`unknown kind: ${kind} (use deal|accept|evidence|verdict|confirm|coin-presign)`);
+      }
+      if (req.method === 'POST' && parts[0] === 'deals') {
+        const body = await readBody(req);
+        // POST /deals                                → 挂任务（当前钱包 = client，存钱）
+        if (!parts[1]) {
+          const s = host.resolve(body.wallet);
+          if (body.client != null && String(body.client).trim() !== s.wallet.walletId) {
+            throw new Error('client is the wallet identity itself (D-23): pass "wallet" instead of "client"');
+          }
+          // T4.1 base64 模式：{filename, contentBase64} 与 filePath 模式二选一，内部走 escrow.intakeBuffer
+          // D-52：币类轨道不需要文件（requiresAsset:false）；其余轨道仍然必须托管一份钱文件。
+          const postRail = String(body.rail || 'file');
+          const needsAsset = getRail(postRail).capabilities().requiresAsset !== false;
+          if (body.contentBase64 != null) {
+            if (body.filePath != null) throw new Error('filePath and contentBase64 are mutually exclusive');
+            if (typeof body.filename !== 'string' || !body.filename.trim()) throw new Error('contentBase64 mode requires filename');
+            body.contentBuffer = Buffer.from(String(body.contentBase64), 'base64');
+            body.filename = body.filename.trim();
+            delete body.contentBase64;
+          } else if (body.filePath) {
+            if (!isAbsolute(String(body.filePath))) {
+              // 相对路径在服务端会按进程 cwd 解析，AI 看到的是 Node 的 ENOENT 原文；这里先给一句人话
+              throw new Error(`filePath must be an absolute path (got "${body.filePath}")`);
+            }
+          } else if (needsAsset) {
+            throw new Error('filePath or contentBase64 required');
+          }
+          // D-46 预览（缩略图）：路径模式与 base64 模式二选一；它是派生品，不是原件。
+          if (body.previewFilePath != null && body.previewBase64 != null) {
+            throw new Error('previewFilePath and previewBase64 are mutually exclusive');
+          }
+          if (body.previewFilePath != null && !isAbsolute(String(body.previewFilePath))) {
+            throw new Error(`previewFilePath must be an absolute path (got "${body.previewFilePath}")`);
+          }
+          if (body.previewBase64 != null) body.previewBuffer = Buffer.from(String(body.previewBase64), 'base64');
+          return ok(res, annotate({ deal: await postQuest(s.store, {
+            client: s.wallet.walletId, // 委托方 = 钱包身份证（walletId）
+            title: body.title,
+            faceValue: body.faceValue,
+            value: body.value ?? null, // D-44：结构化面值（可选；不传 = file/1）
+            terms: body.terms || '',
+            timeoutSec: body.timeoutSec ?? 86400,
+            connector: body.connector || null,
+            connectors: s.registry,
+            test: !!body.test,        // D-23 测试任务标记
+            designatedHero: body.designatedHero ?? null, // D-30 指定受托方（null = 公开挂单）
+            rail: body.rail || 'file', // D-40 资产轨道（默认 file，行为不变）
+            signer: s.wallet,         // client 签发（含 designatedHero）
+            filePath: body.filePath,
+            contentBuffer: body.contentBuffer ?? null,
+            filename: body.filename ?? null,
+            previewPath: body.previewFilePath ?? null, // D-46 缩略图（派生预览，不是原件）
+            previewBuffer: body.previewBuffer ?? null,
+            claim: body.claim ?? null,                 // D-46 委托方声明（不是事实）
+          }), wallet: s.wallet }));
+        }
+        const id = parts[1];
+        if (parts[2] === 'accept') {
+          // D-22：hero = 接单钱包身份证；同一钱包接自己的单在 deal.js 钱包层拦截
+          const hero = host.resolve(body.wallet);
+          const loc = locateForCaller(id, hero.wallet.walletId);
+          if (body.hero != null && String(body.hero).trim() !== hero.wallet.walletId) {
+            throw new Error('hero is the wallet identity itself (D-23): pass "wallet" instead of "hero"');
+          }
+          return ok(res, annotate({ deal: acceptQuest(loc.primary.session.store, id, hero.wallet.walletId, {
+            signer: hero.wallet,        // hero 签接单
+            mirrors: [hero.store],      // deal 镜像进受托方钱包
+          }), wallet: hero.wallet }));
+        }
+        if (parts[2] === 'relinquish') {
+          // T10.3 放弃任务：当前钱包 = 当前勇者，accepted → posted（别人可接），签名留痕
+          const caller = host.resolve(body.wallet);
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          return ok(res, annotate({ deal: relinquishQuest(loc.primary.session.store, id, caller.wallet.walletId, {
+            signer: caller.wallet,
+            mirrors: loc.mirrors,
+          }), wallet: caller.wallet }));
+        }
+        if (parts[2] === 'evidence') {
+          // 证据同步写双方副本：先写发起方（caller 副本），再写对方
+          const caller = host.resolve(body.wallet);
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          if (body.party != null && String(body.party).trim() !== caller.wallet.walletId) {
+            throw new Error('party is the wallet identity itself (D-23): pass "wallet" instead of "party"');
+          }
+          return ok(res, annotate({ deal: submitEvidence(loc.primary.session.store, id, caller.wallet.walletId, body.content, {
+            mirrors: loc.mirrors,
+          }), wallet: caller.wallet }));
+        }
+        if (parts[2] === 'settle') {
+          // 结算双签：只有当事方（client/hero）可触发；双方钱包各出确认签名（v0.1 同机持有全部密钥；自演风险见 README）
+          const adjName = body.adjudicator || 'mock';
+          if (adjName === 'ai') {
+            ensureAiAdjudicator(root); // config.json 最新值兜底刷新
+            const eff = effectiveAiSettings(root);
+            if (!eff.aiKey) {
+              throw new Error('AI adjudicator is not configured. Set an API key via POST /config {aiKey, aiBaseUrl, aiModel}, or use adjudicator=mock|manual.');
+            }
+          }
+          const caller = host.resolve(body.wallet);
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          if (caller.wallet.walletId !== loc.deal.client && caller.wallet.walletId !== loc.deal.hero) {
+            throw new Error('only a deal party (client or hero) can settle this deal');
+          }
+          const parties = partySessions(loc.deal);
+          // manual 自判方：名字和 walletId 都接受（与 wallet 参数同一套解析），避免「party 只认 id」的坑
+          let partyId = body.party ?? caller.wallet.walletId;
+          if (body.party != null) {
+            try { partyId = host.resolve(body.party).wallet.walletId; } catch { /* 保留原值，交给核心给出当事方校验错误 */ }
+          }
+          return ok(res, annotate({ deal: await settleQuest(loc.primary.session.store, id, adjName, {
+            outcome: body.outcome, reason: body.reason,
+            party: partyId,
+            signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
+            mirrors: loc.mirrors,
+          }), wallet: caller.wallet }));
+        }
+        if (parts[2] === 'refund') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          // T10.3：caller=client 且 posted → 取消任务（立即退还，不等超时）；其余仍按超时兜底
+          return ok(res, annotate({ deal: await refundQuest(loc.primary.session.store, id, { mirrors: loc.mirrors, caller: caller.wallet.walletId }), wallet: caller.wallet }));
+        }
+        // D-52：币类轨道存入确认。只有委托方能触发（每单临时私钥在委托方本机）。
+        if (parts[2] === 'fund') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          const out = await fundQuest(loc.primary.session.store, id, { caller: caller.wallet.walletId });
+          return ok(res, { ok: true, wallet: caller.wallet.walletId, deal: annotate({ deal: out.deal, wallet: caller.wallet }), funding: out.funding });
+        }
+        // D-52：外部钱包广播之后，拿真实 txid 回来做只读核验。没有 txid 就没有“钱动了”的链上事实。
+        if (parts[2] === 'verify-execution') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          const deal = await verifyRailExecution(loc.primary.session.store, id, {
+            caller: caller.wallet.walletId,
+            txid: body.txid,
+            phase: body.phase ?? null,
+          });
+          return ok(res, { ok: true, wallet: caller.wallet.walletId, deal: annotate({ deal, wallet: caller.wallet }) });
+        }
+        // T11.7 opencode 一等裁判（X-v0 新增端点）：生成判词临时文件（中文走文件，绕开 cmd 引号）
+        // → 本机 opencode CLI 非交互执行（读 logideal_get_deal 卷宗）→ 解析 LOGIDEAL_VERDICT/REASON
+        // → 走既有 manual 结算双签流程。MCP 工具面见 mcp.js；runOpencode 可注入（测试不烧真实额度）。
+        if (parts[2] === 'opencode-judge') {
+          const caller = host.resolve(body.wallet);
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          if (loc.deal.client !== caller.wallet.walletId) throw new Error('only the client wallet may trigger opencode-judge');
+          if (!opencodeConfigHasLogideal(ocHome)) {
+            return ok(res, { ok: false, message: '先到设置页一键对接本机 opencode' });
+          }
+          const promptFile = join(tmpdir(), `logideal-judge-${id}-${Date.now()}.txt`);
+          await writeFile(promptFile, [
+            '你是 LogiDeal 的裁判。用 logideal_get_deal 工具读取任务 ' + id + '；',
+            '依据其中的条款与双方证明判断受托方是否履约；不要调用 logideal_settle；',
+            '最后两行严格按格式输出：',
+            '第一行 LOGIDEAL_VERDICT: release 或 LOGIDEAL_VERDICT: refund',
+            '第二行 LOGIDEAL_REASON: <不超过200字的中文理由>',
+          ].join('\n'), 'utf8');
+          try {
+            const { stdout } = await runOpencodeFn(promptFile);
+            const verdicts = [...String(stdout).matchAll(/LOGIDEAL_VERDICT:\s*(release|refund)/g)];
+            const reasons = [...String(stdout).matchAll(/LOGIDEAL_REASON:\s*(.+)/g)];
+            const verdict = verdicts.length ? verdicts[verdicts.length - 1][1] : null;
+            const reason = reasons.length ? reasons[reasons.length - 1][1].trim().slice(0, 200) : '';
+            if (!verdict) {
+              return ok(res, { ok: false, message: 'opencode 裁判没跑起来：回复里没有判定结果，你可以用"我自己判定"' });
+            }
+            const parties = partySessions(loc.deal);
+            const settled = await settleQuest(loc.primary.session.store, id, 'manual', {
+              outcome: verdict,
+              reason: 'opencode 裁判：' + (reason || 'opencode 未给出理由'),
+              party: caller.wallet.walletId,
+              signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
+              mirrors: loc.mirrors,
+            });
+            return ok(res, { ok: true, verdict, deal: annotate({ deal: settled, wallet: caller.wallet }) });
+          } catch (e) {
+            return ok(res, { ok: false, message: 'opencode 裁判没跑起来：' + String(e?.message || e).slice(0, 120) + '，你可以用"我自己判定"' });
+          } finally {
+            await unlink(promptFile).catch(() => {}); // 临时判词文件用完即删
+          }
+        }
+        // ===== D-32 AI 追问（听审）=====
+        // 一次调用 = AI 的一轮：读卷宗 + 已有问答 → 要么直接裁定（settle），
+        // 要么提出 1~2 个问题（最多 2 轮，每轮答复限时 10 分钟）。次数用完后 AI 不得再问。
+        if (parts[2] === 'hear') {
+          const caller = host.resolve(body.wallet);
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          if (loc.deal.client !== caller.wallet.walletId) throw new Error('only the client wallet may run the hearing');
+          if (!loc.deal.hero) throw new Error('还没有受托方承接，不能追问');
+          const open = hearingOpenRound(loc.deal);
+          if (open && Date.now() <= Date.parse(open.deadline)) {
+            return ok(res, { ok: true, waiting: true, hearing: open });
+          }
+          if (open) expireHearing(loc.primary.session.store, id, { mirrors: loc.mirrors });
+
+          const oc = opencodeConfigHasLogideal(ocHome);
+          const eff = ensureAiAdjudicator(root);
+          if (!oc && !eff.aiKey) {
+            return ok(res, { ok: false, message: '先到设置页一键对接本机 opencode，或填写模型端点' });
+          }
+          const caseText = hearingCaseText(loc.deal);
+          const header = hearingPromptHeader(loc.deal);
+          let outText = '';
+          if (oc) {
+            const promptFile = join(tmpdir(), `logideal-hear-${id}-${Date.now()}.txt`);
+            await writeFile(promptFile, [
+              '你是 LogiDeal 的裁判。可以用 logideal_get_deal 工具读取任务 ' + id + ' 的完整卷宗与双签，',
+              '但下面已经给你全部事实，直接判断即可；不要调用 logideal_settle。',
+              '',
+              header,
+              '',
+              caseText,
+              '',
+              HEARING_FORMAT,
+            ].join('\n'), 'utf8');
+            try {
+              const { stdout } = await runOpencodeFn(promptFile);
+              outText = stdout;
+            } catch (e) {
+              return ok(res, { ok: false, message: 'AI 裁判没跑起来：' + String(e?.message || e).slice(0, 120) + '，你可以用"我自己判定"' });
+            } finally {
+              await unlink(promptFile).catch(() => {});
+            }
+          } else {
+            try {
+              outText = await callOpenAICompatible({
+                baseUrl: eff.aiBaseUrl || 'https://api.deepseek.com/v1',
+                apiKey: eff.aiKey,
+                model: eff.aiModel || 'deepseek-chat',
+                system: '你是交易仲裁者。只依据给定的事实判断，不得编造；按格式只输出判定或追问。',
+                user: [header, '', caseText, '', HEARING_FORMAT].join('\n'),
+              });
+            } catch (e) {
+              return ok(res, { ok: false, message: 'AI 裁判没跑起来：' + String(e?.message || e).slice(0, 120) + '，你可以用"我自己判定"' });
+            }
+          }
+
+          const parsed = parseHearingOutput(outText);
+          const roundsUsed = hearingRoundsUsed(loc.deal);
+          if (!parsed.verdict && parsed.asks.length) {
+            if (roundsUsed >= HEARING_MAX_ROUNDS) {
+              return ok(res, { ok: false, message: 'AI 的追问次数已用完却没给结论，请用"我自己判定"' });
+            }
+            const asked = askHearing(loc.primary.session.store, id, parsed.asks, { mirrors: loc.mirrors });
+            return ok(res, {
+              ok: true,
+              hearing: hearingOpenRound(asked),
+              deal: annotate({ deal: asked, wallet: caller.wallet }),
+            });
+          }
+          if (!parsed.verdict) {
+            return ok(res, { ok: false, message: 'AI 没给出结论，你可以用"我自己判定"' });
+          }
+          const parties = partySessions(loc.deal);
+          const via = roundsUsed ? `AI 裁判（经 ${roundsUsed} 轮追问）` : 'AI 裁判';
+          const settled = await settleQuest(loc.primary.session.store, id, 'manual', {
+            outcome: parsed.verdict,
+            reason: `${via}：${parsed.reason || 'AI 未给出理由'}`,
+            party: caller.wallet.walletId,
+            signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
+            mirrors: loc.mirrors,
+          });
+          return ok(res, { ok: true, verdict: parsed.verdict, deal: annotate({ deal: settled, wallet: caller.wallet }) });
+        }
+        // 当事方答复：只写自己的问答，不触发 AI（UI 收齐后再调 /hear，避免一个请求里跑两次模型）
+        if (parts[2] === 'hearing-answer') {
+          const caller = host.resolve(body.wallet);
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          const r = answerHearing(loc.primary.session.store, id, caller.wallet.walletId, body.answers, { mirrors: loc.mirrors });
+          return ok(res, {
+            ok: true,
+            allAnswered: r.allAnswered,
+            hearing: hearingOpenRound(r.deal) || null,
+            deal: annotate({ deal: r.deal, wallet: caller.wallet }),
+          });
+        }
+      }
+      // T9.3 AI 配置：保存到 data/config.json（只写此文件；key 不回显）
+      // A2（P1 配置被抹）：留空语义统一——aiKey/aiBaseUrl/aiModel 空字符串或 undefined = 保持已有值，只有非空才覆盖
+      if (req.method === 'POST' && url.pathname === '/config') {
+        const body = await readBody(req);
+        const cur = readLocalConfig(root);
+        const next = { ...cur };
+        const keepIfEmpty = (k) => {
+          const v = String(body[k] ?? '').trim();
+          if (v !== '') next[k] = v; // 空 = 不改（防设置页保存空字段抹掉已有值）
+        };
+        keepIfEmpty('aiKey');
+        keepIfEmpty('aiBaseUrl');
+        keepIfEmpty('aiModel');
+        // T13 Step 3：加密方式下拉（只列已注册算法）。切换只影响“新封印”，旧 asset 按自身 crypto 解。
+        const cryptoName = String(body.crypto ?? '').trim();
+        if (cryptoName) { setActiveCrypto(cryptoName); next.crypto = cryptoName; }
+        await writeFile(join(root, 'config.json'), JSON.stringify(next, null, 2));
+        ensureAiAdjudicator(root); // 保存即生效，无需重启
+        const eff = effectiveAiSettings(root);
+        return ok(res, { saved: true, aiKeySet: !!next.aiKey || !!eff.aiKey, aiBaseUrl: next.aiBaseUrl || '', aiModel: next.aiModel || '', crypto: activeCryptoName() });
+      }
+      // T10.2 一键对接本机 opencode：把 logideal MCP 写入 ~/.config/opencode/opencode.jsonc（或 .json）
+      // 注释安全 merge：有注释做文本级插入（保留注释），无注释走 JSON.parse；
+      // 幂等：已有相同 command 的 logideal 条目则跳过写入；body.home 仅测试用（默认 = 当前用户主目录）
+      if (req.method === 'POST' && url.pathname === '/setup-opencode') {
+        const body = await readBody(req);
+        const home = String(body.home || process.env.USERPROFILE || process.env.HOME || '').trim();
+        if (!home) throw new Error('cannot locate the user home directory (USERPROFILE/HOME)');
+        return ok(res, await setupOpencodeMcp({ home, coreDir: dirname(UI_DIR), dataDir: resolvePath(root), probeVersion: probeFn }));
+      }
+      // T9.4 AI 帮写条款：用已配置的 AI 起草判定标准草稿（复用 adjudicator.js 的公共调用函数）
+      if (req.method === 'POST' && url.pathname === '/ai-draft') {
+        const body = await readBody(req);
+        const field = String(body.field ?? '判定标准').trim().slice(0, 40);
+        const idea = String(body.idea ?? '').trim();
+        const name = String(body.name ?? '').trim().slice(0, 200);
+        const content = String(body.content ?? '').trim().slice(0, 2000);
+        const reward = String(body.reward ?? '').trim().slice(0, 200);
+        if (!idea && !name && !content) throw new Error('idea is required（一句话描述你想委托的任务）');
+        const eff = ensureAiAdjudicator(root);
+        if (!eff.aiKey) {
+          res.statusCode = 400;
+          return res.end(JSON.stringify({ error: '尚未配置 AI：请到设置页填写 AI Key（或设 LOGIDEAL_AI_KEY 环境变量）后再用 AI 帮写判定标准。' }));
+        }
+        const draft = await callOpenAICompatible({
+          baseUrl: eff.aiBaseUrl || 'https://api.deepseek.com/v1',
+          apiKey: eff.aiKey,
+          model: eff.aiModel || 'deepseek-chat',
+          system: DRAFT_SYSTEM_PROMPT,
+          user: [
+            `字段：${field}`,
+            name ? `委托名称：${name}` : '',
+            content ? `已有内容：${content}` : '',
+            reward ? `报酬说明：${reward}` : '',
+            idea ? `这一栏用户已写：${idea}` : '',
+          ].filter(Boolean).join('\n'),
+        });
+        const refused = parseDraftRefusal(draft);
+        if (refused) throw new Error(`已拒绝起草：${refused}`);
+        return ok(res, { ok: true, draft: String(draft).trim() });
+      }
+      // T13 Step 5（D-30）：opencode 起草——没填模型 Key 但已对接本机 opencode 时，
+      // 用用户已写的内容做底稿让 AI 改写（不是凭空生成）。与原 /ai-draft 并存，语义不变。
+      if (req.method === 'POST' && url.pathname === '/opencode-draft') {
+        const body = await readBody(req);
+        const field = String(body.field ?? '委托内容').trim().slice(0, 40);
+        const name = String(body.name ?? '').trim().slice(0, 200);
+        const content = String(body.content ?? '').trim().slice(0, 2000);
+        const reward = String(body.reward ?? '').trim().slice(0, 200);
+        const idea = String(body.idea ?? '').trim().slice(0, 2000);
+        if (!name && !content && !idea) throw new Error('先写一句委托内容，AI 才有东西可改');
+        if (!opencodeConfigHasLogideal(ocHome)) {
+          res.statusCode = 400;
+          return res.end(JSON.stringify({ error: '还没接 AI：到设置页一键对接 opencode，或填写模型端点' }));
+        }
+        const promptFile = join(tmpdir(), `logideal-draft-${Date.now()}.txt`);
+        await writeFile(promptFile, [
+          DRAFT_SYSTEM_PROMPT,
+          '',
+          `要起草的字段：${field}`,
+          name ? `委托名称：${name}` : '',
+          content ? `委托内容：${content}` : '',
+          reward ? `报酬说明：${reward}` : '',
+          idea ? `这一栏用户已写：${idea}` : '',
+          '',
+          '输出格式：第一行写 LOGIDEAL_DRAFT:，从第二行开始是正文；若要拒绝，只写 LOGIDEAL_REFUSE: 加一句原因。',
+        ].filter(Boolean).join('\n'), 'utf8');
+        try {
+          const { stdout } = await runOpencodeFn(promptFile);
+          const text = String(stdout).replace(/\u001b\[[0-9;]*m/g, '');
+          const m = text.match(/LOGIDEAL_DRAFT:\s*([\s\S]+)/);
+          const draft = (m ? m[1] : '').trim().slice(0, 4000);
+          if (!draft) {
+            res.statusCode = 502;
+            return res.end(JSON.stringify({ error: 'AI 没给出草稿，请稍后再试或自己填写' }));
+          }
+          const refused = parseDraftRefusal(draft);
+          if (refused) {
+            res.statusCode = 400;
+            return res.end(JSON.stringify({ error: `已拒绝起草：${refused}` }));
+          }
+          return ok(res, { ok: true, draft, via: 'opencode' });
+        } catch (e) {
+          res.statusCode = 502;
+          return res.end(JSON.stringify({ error: 'AI 起草没跑起来：' + String(e?.message || e).slice(0, 100) + '，你可以自己填写' }));
+        } finally {
+          await unlink(promptFile).catch(() => {});
+        }
+      }
+      // 机读发现：AI 探到 base URL 时不再只拿到人类 HTML
+      if (req.method === 'GET' && url.pathname === '/api') {
+        return ok(res, apiIndex());
+      }
+      if (req.method === 'GET' && url.pathname === '/openapi.json') {
+        return ok(res, openapiSpec());
+      }
+      if (req.method === 'GET' && url.pathname === '/meta') {
+        // T4.1 只读辅助端点：UI 设置页所需元信息（key 只报是否就位，不泄露内容）
+        const env = process.env;
+        const eff = effectiveAiSettings(root, env); // T9.3：env 优先、config.json 兜底
+        const ws = host.list();
+        const def = ws.length ? host.default() : null;
+        const s0 = def ? host.resolve(def.walletId) : null;
+        const firstRun = isFirstRun();
+        return ok(res, {
+          ok: true,
+          dataDir: host.root,
+          wallets: ws.map((w) => ({ walletId: w.walletId, name: w.name, createdAt: w.createdAt })),
+          defaultWallet: def ? def.walletId : null,
+          firstRun,
+          onboarding: firstRun ? {
+            walletId: def ? def.walletId : null,
+            name: def ? def.name : null,
+            needsName: !def || def.name === 'me' || def.name === 'default',
+            hint: 'Name your wallet (a label only; the wallet id never changes), then post a quest and let another wallet accept it.',
+          } : null,
+          reputation: host.reputation(), // 信誉统计：只计已核实（双签）且非测试记录
+          adjudicators: ['mock', 'manual', ...(eff.aiKey ? ['ai'] : [])],
+          cryptos: listCryptos(), // T13 Step 3：设置页“加密方式”下拉只列已注册算法
+          activeCrypto: activeCryptoName(),
+          ocHooked: opencodeConfigHasLogideal(ocHome), // T11.7：全局 opencode 配置已含 logideal 条目（只读探测）
+          aiEnv: {
+            LOGIDEAL_AI_KEY: !!eff.aiKey,
+            LOGIDEAL_AI_KEY_SOURCE: eff.keySource, // 'env' | 'config' | 'none'
+            LOGIDEAL_AI_BASE_URL: eff.aiBaseUrl || '',
+            LOGIDEAL_AI_MODEL: eff.aiModel || '',
+          },
+          aiPrompts: {
+            judge: JUDGE_SYSTEM_PROMPT_VERSION,
+            draft: DRAFT_SYSTEM_PROMPT_VERSION,
+            aml: AML_SYSTEM_PROMPT_VERSION,
+            propositionGate: true, // T14：AI 判 release 时再跑确定性闸门
+          },
+          connectors: s0 ? {
+            allowlistMode: s0.registry.state.allowlistMode,
+            list: Object.values(s0.registry.state.connectors),
+            denylist: s0.registry.state.denylist,
+            quarantined: s0.registry.state.quarantined,
+          } : { allowlistMode: null, list: [], denylist: [], quarantined: [] },
+        });
+      }
+      if (req.method === 'GET' && url.pathname === '/health') {
+        const ws = host.list();
+        const firstRun = isFirstRun();
+        const def = ws.length ? host.default() : null;
+        return ok(res, {
+          ok: true,
+          name: 'logideal',
+          version: VERSION,
+          protocol: PROTO_VERSION, // D-45：强制升级/对齐版本——两边必须一致才允许交易
+          wallets: ws.length,
+          defaultWallet: def ? def.walletId : null,
+          firstRun,
+          ready: ws.length >= 2,
+          hint: ws.length >= 2 ? null
+            : ws.length === 1
+              ? 'Only one wallet. A deal needs two identities: create a second wallet (POST /wallets {name}) before accept.'
+              : 'No wallet yet. Create one (POST /wallets {name}, or POST /onboarding {name}).',
+          next: ws.length >= 2 ? 'POST /deals' : 'POST /wallets {name}',
+        });
+      }
+      res.statusCode = 404;
+      return res.end(JSON.stringify({ error: 'not found' }));
+    } catch (e) {
+      const msg = String(e.message || e);
+      res.statusCode = /not found/i.test(msg) ? 404 : 400;
+      return res.end(JSON.stringify({ error: msg }));
+    }
+  });
+
+  // T4.1：仅绑定 127.0.0.1（UI 只限本机使用，不对局域网暴露）
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`[logideal] API listening on http://127.0.0.1:${port}`);
+    console.log(`[logideal] UI: http://127.0.0.1:${port}/`);
+    const legacy = legacyStructureNotice(root);
+    if (legacy) console.log(`[logideal] ${legacy}`);
+    const ws = host.list();
+    console.log(`[logideal] 本机钱包（${ws.length} 个，默认身份见 *）：`);
+    for (const w of ws) {
+      console.log(`[logideal]   ${w.walletId === host.default().walletId ? '*' : ' '} ${w.name} (${walletIdShort(w.walletId)})  ${w.dir}`);
+    }
+    console.log(`[logideal] v${VERSION} 协议 ${PROTO_VERSION}：两边版本必须完全一致才允许交易；旧卡与旧版本创建的单子只读。`);
+    console.log('[logideal] 本机信任模型：wallet.key 与数据同机，本机文件可读即可取钱；结构化面值随单走，语义声明仍由人负责。');
+  });
+  return server;
+}
+
+// ===== 机读索引 / OpenAPI（AI 第一用户的发现性）=====
+function apiIndex() {
+  return {
+    ok: true,
+    name: 'logideal',
+    version: VERSION,
+    summary: 'Local quest wallet: post a contract with funds escrowed, another wallet accepts, evidence is judged, money is released or refunded.',
+    quickstart: [
+      'GET /health (check ready)',
+      'POST /wallets {name} x2 (client + hero; MCP: logideal_wallet action=create)',
+      'POST /deals {wallet,title,filePath|contentBase64+filename,faceValue,terms}',
+      'POST /deals/:id/accept {wallet}',
+      'POST /deals/:id/evidence {wallet,content}',
+      'POST /deals/:id/settle {wallet,adjudicator?}',
+      'GET /deals/:id/download?party=<wallet> (settled hero / failed client)',
+    ],
+    endpoints: [
+      'GET /health', 'GET /meta', 'GET /openapi.json', 'GET /rails',
+      'GET /wallets', 'POST /wallets', 'PATCH /wallets/:id', 'POST /wallets/:id/delete', 'POST /wallets/:id/default', 'POST /onboarding',
+      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/download',
+      'POST /deals/:id/export {wallet,kind}', 'POST /deals/import {wallet,card}',
+      'GET /peers', 'GET /peers/card', 'POST /peers {wallet,card}',
+      'POST /connectors', 'POST /connectors/:id/deny', 'POST /connectors/quarantine-scan',
+      'POST /config', 'POST /ai-draft', 'POST /setup-opencode',
+      'GET /observers', 'POST /verify/payment', 'POST /verify/address', 'POST /verify/address/challenge',
+    ],
+    mcp: 'stdio: node bin/logideal-mcp.js --data <dir>',
+  };
+}
+
+function openapiSpec() {
+  const body = { type: 'object' };
+  const res = { description: 'JSON result' };
+  return {
+    openapi: '3.0.3',
+    info: { title: 'LogiDeal local API', version: VERSION, description: 'Local-only quest wallet API. All writes are wallet-scoped; wallet = account = identity.' },
+    servers: [{ url: 'http://127.0.0.1:8787' }],
+    paths: {
+      '/health': { get: { summary: 'Health + readiness (ready = two wallets exist)', responses: { 200: res } } },
+      '/meta': { get: { summary: 'Wallets, default wallet, firstRun, reputation, AI/crypto/connector state', responses: { 200: res } } },
+      '/wallets': {
+        get: { summary: 'List wallets', responses: { 200: res } },
+        post: { summary: 'Create wallet', requestBody: { content: { 'application/json': { schema: { ...body, required: ['name'], properties: { name: { type: 'string' } } } } } }, responses: { 200: res } },
+      },
+      '/wallets/{id}': { patch: { summary: 'Rename wallet (label only)', responses: { 200: res } } },
+      '/wallets/{id}/default': { post: { summary: 'Set the default wallet used when wallet is omitted', responses: { 200: res } } },
+      '/wallets/{id}/delete': { post: { summary: 'Delete wallet (confirmName required; records are lost)', responses: { 200: res } } },
+      '/onboarding': { post: { summary: 'First-run: optionally name the first wallet, mark onboarding done', responses: { 200: res } } },
+      '/deals': {
+        get: { summary: 'List deals (optional ?wallet= scopes to one identity)', responses: { 200: res } },
+        post: { summary: 'Post a quest and escrow one asset (filePath, or contentBase64+filename)', responses: { 200: res } },
+      },
+      '/deals/{id}': { get: { summary: 'Deal detail (404 if unknown)', responses: { 200: res, 404: res } } },
+      '/deals/{id}/accept': { post: { summary: 'Accept as hero wallet (must differ from client)', responses: { 200: res } } },
+      '/deals/{id}/evidence': { post: { summary: 'Submit evidence', responses: { 200: res } } },
+      '/deals/{id}/settle': { post: { summary: 'Adjudicate and settle (adjudicator=mock|ai|manual)', responses: { 200: res } } },
+      '/deals/{id}/refund': { post: { summary: 'Refund after timeout (or client cancel while posted)', responses: { 200: res } } },
+      '/deals/{id}/fund': { post: { summary: 'D-52: confirm a coin deposit, freeze UTXOs, pre-sign release PSBT (no broadcast)', responses: { 200: res, 400: res } } },
+      '/deals/{id}/verify-execution': { post: { summary: 'D-52: after YOU broadcast, verify the real txid with the read-only observer (optional phase:"release"|"refund"; only txid receipts are executable)', responses: { 200: res, 400: res } } },
+      '/deals/{id}/download': { get: { summary: 'Claim money (party = wallet id or name)', responses: { 200: { description: 'Decrypted asset bytes' }, 403: res } } },
+      '/observers': { get: { summary: 'List read-only chain observers (readOnly=true, movesFunds=false)', responses: { 200: res } } },
+      '/verify/payment': { post: { summary: 'Read-only verification of a payment (address, txid, amount, minConf); no keys, no broadcast', responses: { 200: res, 400: res } } },
+      '/verify/address': { post: { summary: 'Read-only proof that a pubkey controls a P2PKH/P2WPKH address (domain-separated challenge)', responses: { 200: res, 400: res } } },
+      '/verify/address/challenge': { post: { summary: 'Build a domain-separated address-ownership challenge (dealId + address + unique nonce)', responses: { 200: res, 400: res } } },
+    },
+  };
+}
+
+function profileOf(session) {
+  const w = session.wallet;
+  return { walletId: w.walletId, short: walletIdShort(w.walletId), name: w.name, createdAt: w.createdAt, dir: w.dir };
+}
+
+function annotate({ deal, wallet }) {
+  return {
+    ...deal,
+    ...(Array.isArray(deal.evidence) ? { evidenceCount: deal.evidence.length } : {}),
+    wallet: wallet.walletId,
+    walletName: wallet.name,
+  };
+}
+
+// 挂单方副本标注（聚合之外的详情视角：home 优先）
+function annotateCopy(c) {
+  return { ...c.deal, wallet: c.session.wallet.walletId, walletName: c.session.wallet.name };
+}
+
+// escrow 所在目录 = 挂单方（client）钱包目录（钱加密在 client 的 wallet.key 下）
+function homeWalletDir(host, id) {
+  const c = host.locate(id).find((x) => x.isHome);
+  if (!c) throw new Error('client wallet not found (money escrow lives in the client wallet dir)');
+  return c.session.wallet.dir;
+}
+
+// T4.1 静态文件：路径限定在 ui/ 内（relative 判穿越），未知类型/不存在 → 404
+async function serveStatic(res, relName) {
+  const file = join(UI_DIR, relName);
+  const rel = relative(UI_DIR, file);
+  const data = rel && !rel.startsWith('..') && !isAbsolute(rel)
+    ? await readFile(file).catch(() => null)
+    : null;
+  const type = data ? STATIC_MIME[extname(file).toLowerCase()] : null;
+  if (!data || !type) {
+    res.statusCode = 404;
+    return res.end(JSON.stringify({ error: 'not found' }));
+  }
+  res.setHeader('Content-Type', type);
+  res.setHeader('Cache-Control', 'no-store'); // A1（P1 缓存地狱）：UI 永不缓存，用户永远拿到最新界面
+  res.statusCode = 200;
+  res.end(data);
+}
+
+function ok(res, data) {
+  res.statusCode = 200;
+  res.end(JSON.stringify(data, null, 2));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    req.on('data', (c) => (buf += c));
+    req.on('end', () => {
+      if (!buf) return resolve({});
+      try { resolve(JSON.parse(buf)); } catch (e) { reject(new Error('invalid JSON body')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+// ===== T10.2 一键对接本机 opencode（JSONC 注释安全 merge，文本级插入保留注释）=====
+// 定位顺序：<home>/.config/opencode/opencode.jsonc → opencode.json（无则创建 .json）；
+// 写入 mcp.servers.logideal = {type:'local', command:['node', <logideal>\bin\logideal-mcp.js, '--data', <data 绝对路径>]}；
+// 幂等：已存在同 command 的 logideal 条目 → 跳过写入（文件内容稳定）。
+const OC_MSG_WROTE = '已写入配置，重启 opencode 后生效；重启后任意 opencode Agent 都能用 logideal 工具当裁判';
+const OC_MSG_ALREADY = '已对接：opencode 配置里已有相同的 logideal 裁判入口，无需重复写入';
+
+// JSONC 状态机扫描：跳过字符串/行注释/块注释；onChar 返回数字 = 命中下标立即返回，返回 null 继续
+function jsoncScan(text, onChar, start = 0) {
+  let inStr = false, esc = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === '/' && text[i + 1] === '/') { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue; }
+    if (c === '/' && text[i + 1] === '*') { const e = text.indexOf('*/', i + 2); if (e < 0) return -1; i = e + 1; continue; }
+    const r = onChar(c, i);
+    if (typeof r === 'number') return r;
+  }
+  return -1;
+}
+
+function jsoncHasComments(text) {
+  let inStr = false, esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) return true; // 注释（字符串外）
+  }
+  return false;
+}
+
+// 从开括号下标找配对闭括号（字符串/注释感知）
+function jsoncMatchingBrace(text, openIdx) {
+  let depth = 0;
+  return jsoncScan(text, (c, i) => {
+    if (c === '{' || c === '[') { depth++; return null; }
+    if (c === '}' || c === ']') { depth--; return depth === 0 ? i : null; }
+    return null;
+  }, openIdx);
+}
+
+// 在 [from..to] 内找 "key": { … } 的对象 span（{ 与 } 下标）
+function jsoncKeySpan(text, key, from, to) {
+  const m = new RegExp(`"${key}"\\s*:`).exec(text.slice(from, to + 1));
+  if (!m) return null;
+  let i = from + m.index + m[0].length;
+  while (i <= to && /\s/.test(text[i])) i++;
+  if (text[i] !== '{') return null;
+  const close = jsoncMatchingBrace(text, i);
+  return close < 0 ? null : { start: i, end: close };
+}
+
+// 在对象内插入一个键值（保留原注释/缩进；空对象不加逗号，尾逗号自动处理）
+function jsoncInsertInto(text, span, entryText) {
+  const inner = text.slice(span.start + 1, span.end).replace(/[,\s]*$/, '');
+  const comma = inner.trim() ? ',' : '';
+  return text.slice(0, span.start + 1) + inner + comma + entryText + '\n' + text.slice(span.end);
+}
+
+// 在 servers 对象内找已有 "logideal": {…} 条目（返回 span + 文本），无则 null
+function jsoncFindEntry(text, span, key) {
+  const seg = text.slice(span.start + 1, span.end);
+  const m = new RegExp(`"${key}"\\s*:`).exec(seg);
+  if (!m) return null;
+  let i = span.start + 1 + m.index + m[0].length;
+  while (/\s/.test(text[i])) i++;
+  if (text[i] !== '{') return null;
+  const close = jsoncMatchingBrace(text, i);
+  if (close < 0) return null;
+  return { start: i, end: close, text: text.slice(i, close + 1) };
+}
+
+// T11.8：opencode 配置格式版本——V1（CLI <2，如 1.18.11）服务器条目直挂 mcp；V2（CLI ≥2）在 mcp.servers 下。
+// 写前探测 `opencode --version`（probeVersion 可注入，测试不真调 CLI）；拿不到版本号默认按 V1（当前现实）。
+export async function setupOpencodeMcp({ home, coreDir, dataDir, probeVersion }) {
+  const dir = join(home, '.config', 'opencode');
+  const jsoncPath = join(dir, 'opencode.jsonc');
+  const jsonPath = join(dir, 'opencode.json');
+  const path = existsSync(jsoncPath) ? jsoncPath : jsonPath; // .jsonc 优先；都不存在 → 创建 .json
+  const entry = { type: 'local', command: ['node', join(coreDir, 'bin', 'logideal-mcp.js'), '--data', dataDir] };
+  const wrote = { ok: true, wrote: true, path, message: OC_MSG_WROTE };
+  const already = { ok: true, wrote: false, path, message: OC_MSG_ALREADY };
+  mkdirSync(dir, { recursive: true });
+  const major = await opencodeMajorVersion(probeVersion);
+  const useV2 = (major ?? 1) >= 2;
+  const text0 = existsSync(path) ? readFileSync(path, 'utf8') : null;
+  // 写前备份（同日覆盖）：只在实际写入时执行；新文件创建不做备份
+  const save = (finalText) => {
+    if (text0 != null) backupOpencodeConfig(path, text0);
+    writeFileSync(path, finalText);
+    return wrote;
+  };
+  if (text0 == null) {
+    const init = useV2 ? { mcp: { servers: { logideal: entry } } } : { mcp: { logideal: entry } };
+    writeFileSync(path, JSON.stringify(init, null, 2) + '\n');
+    return wrote;
+  }
+  // 无注释 → 直接 JSON.parse 合并（标准路径，幂等；顺带把旧格式迁移成目标格式）
+  if (!jsoncHasComments(text0)) {
+    let obj;
+    try { obj = JSON.parse(text0) || {}; } catch { throw new Error('opencode 配置文件不是合法 JSON，请先修复语法错误再一键对接'); }
+    const mcp = obj.mcp && typeof obj.mcp === 'object' ? obj.mcp : {};
+    const nextMcp = normalizeMcp(mcp, useV2); // V2↔V1 迁移：条目统一上提/下沉，不丢任何服务器
+    if (useV2) nextMcp.servers = { ...nextMcp.servers, logideal: entry };
+    else nextMcp.logideal = entry;
+    const finalText = JSON.stringify({ ...obj, mcp: nextMcp }, null, 2) + '\n';
+    if (finalText === JSON.stringify(obj, null, 2) + '\n') return already; // 内容与格式都已到位 → 幂等不写
+    return save(finalText);
+  }
+  // 有注释 → 文本级操作，注释原样保留
+  const rootOpen = jsoncScan(text0, (c, i) => (c === '{' ? i : null));
+  if (rootOpen < 0) throw new Error('opencode 配置文件里没找到顶层 { }，无法自动对接');
+  const rootClose = jsoncMatchingBrace(text0, rootOpen);
+  if (rootClose < 0) throw new Error('opencode 配置文件大括号不配对，无法自动对接');
+  const mcpSpan = jsoncKeySpan(text0, 'mcp', rootOpen + 1, rootClose);
+  if (!mcpSpan) {
+    const mcpVal = useV2 ? { servers: { logideal: entry } } : { logideal: entry };
+    return save(jsoncInsertInto(text0, { start: rootOpen, end: rootClose }, `\n  "mcp": ${JSON.stringify(mcpVal)}`));
+  }
+  const serversSpan = jsoncKeySpan(text0, 'servers', mcpSpan.start + 1, mcpSpan.end);
+  const curEntry = serversSpan ? jsoncFindEntry(text0, serversSpan, 'logideal') : jsoncFindEntry(text0, mcpSpan, 'logideal');
+  const cmdMatch = (() => {
+    if (!curEntry) return false;
+    let o = null;
+    try { o = JSON.parse(curEntry.text.replace(/[\s,]*$/, '')); } catch { return false; }
+    return JSON.stringify(o?.command ?? []) === JSON.stringify(entry.command);
+  })();
+  // V2 → V1 迁移（文本手术）：去掉 "servers": 包裹，servers 内的条目（含各自注释）上提到 mcp 直下；
+  // 旧 logideal（command 不同）随迁移原位更新；迁移后无 logideal 则再插入。
+  if (!useV2 && serversSpan) {
+    const keyStart = text0.lastIndexOf('"servers"', serversSpan.start);
+    const rel = serversSpan.start + 1;
+    let inner = text0.slice(rel, serversSpan.end).replace(/[,\s]*$/, '');
+    if (curEntry) inner = inner.slice(0, curEntry.start - rel) + JSON.stringify(entry) + inner.slice(curEntry.end - rel);
+    const text1 = text0.slice(0, keyStart) + inner + text0.slice(serversSpan.end + 1);
+    if (curEntry) return save(text1); // 旧条目已随迁移更新到位
+    const mcpSpan1 = jsoncKeySpan(text1, 'mcp', rootOpen + 1, rootClose);
+    return save(jsoncInsertInto(text1, mcpSpan1, `\n    "logideal": ${JSON.stringify(entry)}`));
+  }
+  // 目标 V1 且已直挂：command 一致 → 幂等；不一致 → 原地更新
+  if (!useV2 && !serversSpan && curEntry) {
+    if (cmdMatch) return already;
+    return save(text0.slice(0, curEntry.start) + JSON.stringify(entry) + text0.slice(curEntry.end + 1));
+  }
+  // 目标 V2：条目放 servers（已有条目原地更新/插入；无 servers 先造）
+  if (useV2) {
+    if (serversSpan && curEntry) {
+      if (cmdMatch) return already;
+      return save(text0.slice(0, curEntry.start) + JSON.stringify(entry) + text0.slice(curEntry.end + 1));
+    }
+    if (serversSpan) return save(jsoncInsertInto(text0, serversSpan, `\n      "logideal": ${JSON.stringify(entry)}`));
+    return save(jsoncInsertInto(text0, mcpSpan, `\n    "servers": ${JSON.stringify({ logideal: entry })}`));
+  }
+  // 目标 V1、无 servers、mcp 内无条目 → 直插 mcp
+  return save(jsoncInsertInto(text0, mcpSpan, `\n    "logideal": ${JSON.stringify(entry)}`));
+}
+
+// T11.8：把 mcp 结构统一成目标格式（direct 与 servers 条目合并；同名时 servers 更新者胜）
+function normalizeMcp(mcp, useV2) {
+  const direct = {};
+  const servers = {};
+  for (const [k, v] of Object.entries(mcp || {})) {
+    if (k === 'servers') Object.assign(servers, v && typeof v === 'object' ? v : {});
+    else direct[k] = v;
+  }
+  const merged = { ...direct, ...servers };
+  return useV2 ? { servers: merged } : merged;
+}
+
+// T11.8：写前备份 opencode.jsonc.bak-<yyyymmdd>（同日覆盖，简单策略）
+function backupOpencodeConfig(path, originalText) {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  writeFileSync(`${path}.bak-${ymd}`, originalText);
+}
+
+// T11.8：版本探测。probeVersion 注入时直接用其返回值（测试）；否则真实跑一次 `opencode --version`（1 秒兜底）。
+async function opencodeMajorVersion(probe) {
+  const raw = probe ? await probe() : await probeOpencodeVersion();
+  const m = /(\d+)\./.exec(String(raw ?? ''));
+  const n = m ? Number(m[1]) : NaN;
+  return Number.isFinite(n) ? n : null; // null = 拿不到版本号 → 调用方按 V1 处理
+}
+
+function probeOpencodeVersion() {
+  return new Promise((resolveP) => {
+    let out = '';
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolveP(out); } };
+    const args = process.platform === 'win32'
+      ? ['cmd.exe', ['/d', '/s', '/c', 'opencode --version']]
+      : ['opencode', ['--version']];
+    const child = spawn(args[0], args[1], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout?.on('data', (c) => { out += c; });
+    child.on('error', finish);
+    child.on('close', finish);
+    setTimeout(() => { try { child.kill(); } catch { /* dead */ } finish(); }, 1000);
+  });
+}
+
+// T11.7：只读探测全局 opencode 配置是否已含 logideal 条目（/meta ocHooked 与 opencode-judge 前置共用；只读不写）
+// T11.8：V1（mcp.logideal）与 V2（mcp.servers.logideal）两种格式都认，任一存在即 true
+function opencodeConfigHasLogideal(home) {
+  if (!home) return false;
+  const dir = join(home, '.config', 'opencode');
+  const path = existsSync(join(dir, 'opencode.jsonc')) ? join(dir, 'opencode.jsonc')
+    : existsSync(join(dir, 'opencode.json')) ? join(dir, 'opencode.json') : null;
+  if (!path) return false;
+  let text;
+  try { text = readFileSync(path, 'utf8'); } catch { return false; }
+  if (!jsoncHasComments(text)) {
+    let obj;
+    try { obj = JSON.parse(text); } catch { return false; }
+    return !!(obj?.mcp?.logideal || obj?.mcp?.servers?.logideal);
+  }
+  return /"logideal"\s*:\s*\{/.test(text); // 有注释 → 文本级探测（不动注释；两种位置都命中）
+}
+
+// T11.9：解析真正的 opencode 可执行文件，绕开 npm 的 .cmd 垫片
+// 根因（多轮对照实验）：npm 全局命令 opencode.cmd 只是垫片，内容为
+// `"%dp0%\node_modules\opencode-ai\bin\opencode.exe" %*`；经 cmd.exe /c + .cmd 垫片传参时参数被污染，
+// `opencode run "msg" --auto -f "文件"` 无论文件是否存在、在不在工作区一律报 File not found
+// （连项目里现成的 README.md 都报找不到）；直接 spawn 真 exe + args 数组则一切正常。
+// 做法：读垫片文本 → 正则提取 "…\opencode.exe" → %dp0% 还原为垫片所在目录 → existsSync 校验。
+// 兜底：%APPDATA%\npm\node_modules\opencode-ai\bin\opencode.exe；都找不到返回 null（调用方退回 cmd.exe 垫片）。
+// 非 Windows 直接返回 'opencode'。结果缓存（一次进程只解析一次）。
+let opencodeExeCache; // undefined=未解析 / null=Windows 下未找到 / string=可执行文件
+function whereOpencodeShims() {
+  return new Promise((r) => {
+    const paths = [];
+    let done = false;
+    let timer = null;
+    const finish = () => { if (done) return; done = true; if (timer) clearTimeout(timer); r(paths); };
+    let child;
+    try {
+      child = spawn('cmd.exe', ['/d', '/s', '/c', 'where opencode.cmd'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch { finish(); return; }
+    let buf = '';
+    child.stdout?.on('data', (c) => { buf += c; });
+    child.on('error', finish);
+    child.on('close', () => {
+      for (const line of String(buf).split(/\r?\n/)) {
+        const p = line.trim();
+        if (p) paths.push(p);
+      }
+      finish();
+    });
+    timer = setTimeout(() => { try { child.kill(); } catch { /* dead */ } finish(); }, 1500);
+  });
+}
+async function resolveOpencodeExe() {
+  if (opencodeExeCache !== undefined) return opencodeExeCache;
+  if (process.platform !== 'win32') { opencodeExeCache = 'opencode'; return opencodeExeCache; }
+  const appData = String(process.env.APPDATA || '').trim();
+  const shims = [];
+  if (appData) shims.push(join(appData, 'npm', 'opencode.cmd'));
+  for (const p of await whereOpencodeShims()) if (!shims.includes(p)) shims.push(p); // where 兜底（自定义 npm 前缀）
+  let exe = null;
+  for (const shim of shims) {
+    let text;
+    try { if (!existsSync(shim)) continue; text = readFileSync(shim, 'utf8'); } catch { continue; }
+    const m = text.match(/"([^"]*\.exe)"/i);
+    if (!m) continue;
+    const base = dirname(shim);
+    // %dp0% / %~dp0 都还原成垫片所在目录（%~dp0 自带结尾反斜杠，统一补一个）
+    const raw = m[1].replace(/%~?dp0%?/gi, base.endsWith('\\') ? base : base + '\\');
+    const abs = resolvePath(raw);
+    if (existsSync(abs)) { exe = abs; break; }
+  }
+  if (!exe && appData) {
+    const fb = join(appData, 'npm', 'node_modules', 'opencode-ai', 'bin', 'opencode.exe');
+    if (existsSync(fb)) exe = fb;
+  }
+  opencodeExeCache = exe;
+  return opencodeExeCache;
+}
+
+// T11.7 默认执行器：优先 spawn 解析出的真 exe（T11.9，不经 cmd.exe 垫片，参数不被污染）；
+// 解析失败才退回原 cmd.exe /d /s /c 路径。消息保持 ASCII，中文判词全走临时文件，绕开 cmd 引号地狱。
+// 超时 480 秒 kill（真实模型可能很慢，UI 已有「裁判进行中…」等待态）；失败/超时 throw（端点层转成一句话 ok:false）。
+const OPENCODE_TIMEOUT_MS = 480000;
+const OPENCODE_RUN_MSG = 'Follow the instructions in the attached file exactly.';
+async function spawnOpencodeRun(promptFile) {
+  const exe = await resolveOpencodeExe();
+  // --auto 必须带上：放行未被显式拒绝的权限（MCP 工具调用等），但 --auto 并不覆盖 external_directory
+  // ——真正让临时判词文件免权限的是下面的 cwd（工作区内），见函数内注释
+  // exe 路径：直接 spawn(exe, args 数组)，argv 原样传递（垫片污染的根因就在这条链路上）
+  // 兜底路径（exe === null）：沿用 cmd.exe /d /s /c 调 opencode 垫片
+  const args = exe
+    ? [exe, ['run', OPENCODE_RUN_MSG, '--auto', '-f', promptFile]]
+    : process.platform === 'win32'
+      ? ['cmd.exe', ['/d', '/s', '/c', `opencode run "${OPENCODE_RUN_MSG}" --auto -f "${promptFile}"`]]
+      : ['opencode', ['run', OPENCODE_RUN_MSG, '--auto', '-f', promptFile]];
+  return new Promise((resolveP, rejectP) => {
+    // 两级免权限原理：①cwd = 判词文件所在目录 → opencode 工作区 = 进程 cwd，临时判词文件落在工作区内，
+    // 根本不触发 external_directory 权限（实测 --auto 不吃这个权限）；②--auto 放行未被显式拒绝的其余权限
+    // （MCP 工具调用如 logideal_get_deal 免审批）。二者缺一不可。
+    // stdio[0]='ignore' 必须：opencode run 在非 TTY 下会等 stdin EOF，stdin 留着管道就 480 秒挂起无输出。
+    const child = spawn(args[0], args[1], { windowsHide: true, cwd: dirname(promptFile), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch { /* already dead */ }
+      rejectP(new Error('超时（480 秒）'));
+    }, OPENCODE_TIMEOUT_MS);
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('error', (e) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      rejectP(e);
+    });
+    child.on('close', (code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (code !== 0) rejectP(new Error(`退出码 ${code}${stderr ? '：' + String(stderr).trim().split('\n')[0].slice(0, 120) : ''}`));
+      else resolveP({ stdout, stderr });
+    });
+  });
+}
+
+async function defaultRunOpencode(promptFile) {
+  if (process.platform === 'win32') {
+    const found = await new Promise((r) => {
+      const c = spawn('cmd.exe', ['/d', '/s', '/c', 'where opencode'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      c.on('close', (code) => r(code === 0));
+      c.on('error', () => r(false));
+    });
+    if (!found) throw new Error('没找到 opencode 命令——先安装 opencode，再到设置页一键对接');
+  }
+  return spawnOpencodeRun(promptFile);
+}

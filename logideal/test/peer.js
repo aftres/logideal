@@ -1,0 +1,292 @@
+// LogiDeal v0.2 期一 — 双机互证（文件兜底）端到端测试
+// 两台「机器」= 两个互不相干的临时目录 + 两套钱包，任何数据都不共享，只通过卡片文本传递。
+// 覆盖：完整一单 / 篡改 / 冒名 / 未互认 / 换公钥 / 重复导入 / 冲突 / 未知单号
+import { strict as assert } from 'node:assert';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  DealStore, postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, createWallet,
+} from '../src/index.js';
+import {
+  makePairCard, addPeerFromCard, readPeers,
+  makeDealCard, importDealCard, makeAcceptCard, importAcceptCard,
+  makeEvidenceCard, importEvidenceCard, makeVerdictCard, importVerdictCard,
+  makeConfirmCard, importConfirmCard, signCanonical, bodyHash,
+} from '../src/peer.js';
+
+const rootA = mkdtempSync(join(tmpdir(), 'logideal-peer-a-'));
+const rootB = mkdtempSync(join(tmpdir(), 'logideal-peer-b-'));
+
+try {
+  const alice = createWallet(rootA, 'alice');   // 机器 A：委托方
+  const bob = createWallet(rootB, 'bob');       // 机器 B：受托方
+  const storeA = new DealStore(alice.dir);
+  const storeB = new DealStore(bob.dir);
+  const money = join(rootA, 'money.png');
+  writeFileSync(money, Buffer.from('peer-test-money-bytes'));
+  // D-46：一张真正的小 PNG 缩略图（只用来验「预览随卡走且可复算」）
+  const thumb = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(thumb, 0);
+  thumb.writeUInt32BE(13, 8); thumb.write('IHDR', 12, 'ascii');
+  thumb.writeUInt32BE(40, 16); thumb.writeUInt32BE(30, 20);
+  const thumbPath = join(rootA, 'thumb.png');
+  writeFileSync(thumbPath, thumb);
+
+  // ===== 1. 名片互认（唯一不需要已互认就能收的卡片）=====
+  assert.deepEqual(readPeers(alice), {}, 'A has no peers before pairing');
+  const peerA = addPeerFromCard(alice, makePairCard(bob));
+  assert.equal(peerA.walletId, bob.walletId, 'A learned B');
+  const peerB = addPeerFromCard(bob, makePairCard(alice));
+  assert.equal(peerB.walletId, alice.walletId, 'B learned A');
+  assert.equal(readPeers(alice)[bob.walletId].publicKey.length > 0, true, 'public key stored, never the private key');
+  assert.ok(!JSON.stringify(readPeers(alice)).includes('PRIVATE'), 'peers.json never contains private material');
+
+  // 换公钥 = 拒绝（身份变更必须人工重新互认）
+  const other = createWallet(rootA, 'mallory');
+  const forged = JSON.parse(JSON.stringify(makePairCard(other)));
+  forged.payload.walletId = bob.walletId;          // 冒充 bob 的 id
+  forged.from = bob.walletId;
+  assert.throws(() => addPeerFromCard(alice, forged), /does not match its public key/, 'a swapped public key is rejected');
+
+  // ===== 1b. D-45：旧版本 / 版本不一致 = 拒绝交易，不是提示 =====
+  const oldCard = JSON.parse(JSON.stringify(makePairCard(bob)));
+  oldCard.schema = 'logideal/envelope@0';
+  delete oldCard.proto;
+  delete oldCard.core;
+  assert.throws(() => addPeerFromCard(alice, oldCard), /旧版本|不允许交易/, 'old envelope@0 card is refused');
+  const otherCore = JSON.parse(JSON.stringify(makePairCard(bob)));
+  otherCore.core = '0.1.1';
+  assert.throws(() => addPeerFromCard(alice, otherCore), /版本不一致|强制对齐/, 'a different build version is refused');
+  const newerProto = JSON.parse(JSON.stringify(makePairCard(bob)));
+  newerProto.schema = 'logideal/envelope@9';
+  newerProto.proto = 9;
+  assert.throws(() => addPeerFromCard(alice, newerProto), /更新的版本/, 'a newer protocol is refused instead of guessed at');
+  const paired = readPeers(alice)[bob.walletId];
+  assert.equal(paired.proto, 1, 'paired peer records the protocol version');
+  assert.ok(paired.core, 'paired peer records the build version');
+
+  // ===== 2. A 挂任务 → 任务卡片 → B 导入 =====
+  const dealA = await postQuest(storeA, {
+    client: alice.walletId, title: '双机送信', filePath: money,
+    faceValue: '10 图片币', terms: '受托方本人提交送达证明', signer: alice,
+    previewPath: thumbPath, claim: { name: '送信记录', category: 'document' },
+  });
+  const cardDeal = makeDealCard(alice, dealA);
+  assert.equal(cardDeal.proto, 1, 'deal card carries the protocol version');
+  assert.ok(cardDeal.core, 'deal card carries the build version');
+  assert.ok(!JSON.stringify(cardDeal).includes('"ref"'), 'deal card never carries the ciphertext name');
+  // D-46：识别摘要 + 缩略图字节随卡走；原件仍是密文
+  assert.equal(cardDeal.payload.asset.mime, 'text/plain', 'the card names the real container');
+  assert.equal(cardDeal.payload.asset.preview.dataB64, thumb.toString('base64'), 'the thumbnail travels inside the card');
+  assert.equal(cardDeal.payload.asset.preview.sourceSha256, dealA.asset.sha256, 'the thumbnail is pinned to the original');
+  assert.deepEqual(cardDeal.payload.asset.claim, { name: '送信记录', category: 'document' });
+
+  // 旧版本创建的单子：查看可以，动钱不行
+  const savedProto = dealA.proto;
+  const savedApp = dealA.appVersion;
+  dealA.proto = 0;
+  dealA.appVersion = '0.1.1';
+  assert.throws(() => acceptQuest(storeA, dealA.id, bob.walletId), /旧版本|不能在新版本里继续交易/, 'an old deal cannot be accepted by the new build');
+  assert.throws(() => submitEvidence(storeA, dealA.id, alice.walletId, 'x'), /旧版本|不能在新版本里继续交易/, 'an old deal cannot take evidence');
+  await assert.rejects(() => settleQuest(storeA, dealA.id, 'mock'), /旧版本|不能在新版本里继续交易/, 'an old deal cannot be settled');
+  dealA.proto = savedProto;
+  dealA.appVersion = savedApp;
+
+  const importedB = importDealCard(storeB, bob, cardDeal);
+  assert.equal(importedB.deal.client, alice.walletId, 'B sees A as the client');
+  assert.equal(importedB.deal.state, 'posted', 'imported deal is posted');
+  assert.equal(importedB.deal.asset.sha256, dealA.asset.sha256, 'asset hash travels, bytes do not');
+  assert.equal(importedB.deal.asset.ref, null, 'B has no ciphertext on its machine');
+  assert.equal(importedB.deal.rail, 'file', 'D-40: the deal card tells the hero which rail this deal runs on');
+  assert.equal(importedB.deal.asset.preview.dataB64, thumb.toString('base64'), 'B received the thumbnail bytes, verified against the hash');
+  assert.equal(importedB.deal.asset.preview.sourceSha256, importedB.deal.asset.sha256, 'B can re-check the original binding');
+  assert.equal(importedB.skipped, false, 'first import is not a skip');
+
+  // 重复导入：内容一致 → 幂等跳过；内容不同 → 拒绝，不覆盖
+  assert.equal(importDealCard(storeB, bob, cardDeal).skipped, true, 're-importing the same card is idempotent');
+  const tamperedDeal = JSON.parse(JSON.stringify(cardDeal));
+  tamperedDeal.payload.title = '被改过的标题';
+  assert.throws(() => importDealCard(storeB, bob, tamperedDeal), /signature verification/, 'tampering breaks the signature');
+  const conflict = JSON.parse(JSON.stringify(makeDealCard(alice, { ...dealA, title: '另一个标题' })));
+  assert.throws(() => importDealCard(storeB, bob, conflict), /different content/, 'a conflicting re-publish is refused');
+
+  // D-46：即使卡片签名有效，缩略图字节与摘要对不上也必须整卡拒收（不猜、不修）
+  const badPreviewDeal = JSON.parse(JSON.stringify(dealA));
+  badPreviewDeal.asset.preview.dataB64 = Buffer.from('not the thumbnail').toString('base64');
+  assert.throws(
+    () => importDealCard(storeB, bob, makeDealCard(alice, badPreviewDeal)),
+    /preview bytes do not match|declared size/,
+    'a validly signed card with tampered thumbnail bytes is refused',
+  );
+  const badSourceDeal = JSON.parse(JSON.stringify(dealA));
+  badSourceDeal.asset.preview.sourceSha256 = 'b'.repeat(64);
+  assert.throws(
+    () => importDealCard(storeB, bob, makeDealCard(alice, badSourceDeal)),
+    /not bound to this asset/,
+    'a thumbnail pinned to a different original is refused',
+  );
+
+  // 未互认的钱包发来的卡片 = 拒（新钱包 carol 没有任何 peers）
+  const carol = createWallet(rootA, 'carol');
+  const strangerStore = new DealStore(carol.dir);
+  assert.throws(() => importDealCard(strangerStore, carol, cardDeal), /not a recognised peer/, 'cards from unknown wallets are refused');
+
+  // ===== 3. B 接单 → 接单卡 → A 导入 =====
+  acceptQuest(storeB, dealA.id, bob.walletId, { signer: bob });
+  const cardAccept = makeAcceptCard(bob, storeB.get(dealA.id));
+  importAcceptCard(storeA, alice, cardAccept);
+  const acceptedA = storeA.get(dealA.id);
+  assert.equal(acceptedA.hero, bob.walletId, 'A records B as the hero');
+  assert.equal(acceptedA.state, 'accepted', 'A deal moved to accepted');
+  assert.equal(importAcceptCard(storeA, alice, cardAccept).skipped, true, 're-importing accept is idempotent');
+
+  // 别人代转接单卡 = 拒（信封 from 与 hero 不一致）
+  const wrongHero = JSON.parse(JSON.stringify(cardAccept));
+  wrongHero.payload.hero = alice.walletId;
+  assert.throws(() => importAcceptCard(storeA, alice, wrongHero), /signature verification|must be the sender/, 'hero must be the sender');
+
+  // ===== 4. B 交证明 → 证明卡 → A 导入；导入证明不得结算 =====
+  const evidenceText = 'fulfilled: 信已送到集市，收件人签收';
+  submitEvidence(storeB, dealA.id, bob.walletId, evidenceText);
+  const cardEv = makeEvidenceCard(bob, storeB.get(dealA.id), evidenceText);
+  importEvidenceCard(storeA, alice, cardEv);
+  assert.equal(storeA.get(dealA.id).evidence.length, 1, 'A received the evidence');
+  assert.equal(storeA.get(dealA.id).state, 'accepted', 'importing evidence never settles the deal');
+  assert.equal(importEvidenceCard(storeA, alice, cardEv).skipped, true, 'duplicate evidence is idempotent');
+
+  // ===== 5. A 裁决 → 裁决卡 → B 导入 → B 回执 → A 导入 → 两边同一个 recordHash =====
+  await settleQuest(storeA, dealA.id, 'mock', { signers: {} });
+  const settledA0 = storeA.get(dealA.id);
+  assert.equal(settledA0.state, 'settled', 'A settled');
+  const cardVerdict = makeVerdictCard(alice, settledA0);
+  storeA.persist();
+
+  const verdictB = importVerdictCard(storeB, bob, cardVerdict);
+  assert.equal(verdictB.needsConfirm, true, 'B knows it must confirm');
+  const settledB = storeB.get(dealA.id);
+  assert.equal(settledB.state, 'settled', 'B marked settled');
+  assert.equal(settledB.record.real, false, 'B record is not verified until both signatures exist');
+  // D-40 / L3：放行回执必须随裁决卡到达收款方（轨道只在持有资产的那台机器上执行一次）
+  assert.equal(settledB.release?.rail, 'file', 'B receives the rail that actually released the money');
+  assert.equal(settledB.release?.receipt?.kind, 'file-custody', 'B receives the release receipt itself');
+  assert.equal(settledB.release?.receipt?.claimableBy, bob.walletId, 'the receipt names B as the payee');
+  assert.equal(settledB.release?.receipt?.v, 1, 'D-51: receipt carries the common version');
+  assert.equal(settledB.release?.receipt?.phase, 'release', 'D-51: receipt says which phase it proves');
+  assert.equal(settledB.release?.receipt?.dealId, dealA.id, 'D-51: receipt is bound to this deal');
+  assert.equal(settledB.release?.receipt?.bodySha256, cardVerdict.payload.bodySha256, 'D-51: receipt is bound to the record body');
+
+  // 没有回执的裁决卡 = 拒（旧核心签的卡不许悄悄过关）
+  const noReceipt = JSON.parse(JSON.stringify(cardVerdict));
+  delete noReceipt.payload.release;
+  noReceipt.sig = signCanonical(alice, noReceipt.payload); // 签名合法，就是缺回执
+  assert.throws(() => importVerdictCard(storeB, bob, noReceipt), /no rail release receipt/, 'a release verdict without its receipt is refused');
+
+  // 回执写的轨道与本单不符 = 拒
+  const wrongRail = JSON.parse(JSON.stringify(cardVerdict));
+  wrongRail.payload.release = { ...wrongRail.payload.release, rail: 'manual' };
+  wrongRail.sig = signCanonical(alice, wrongRail.payload);
+  assert.throws(() => importVerdictCard(storeB, bob, wrongRail), /runs on file/, 'a receipt from another rail is refused');
+
+  // 回执写的收款人不是本单受托方 = 拒
+  const wrongPayee = JSON.parse(JSON.stringify(cardVerdict));
+  wrongPayee.payload.release = { ...wrongPayee.payload.release, receipt: { ...wrongPayee.payload.release.receipt, claimableBy: alice.walletId } };
+  wrongPayee.sig = signCanonical(alice, wrongPayee.payload);
+  assert.throws(() => importVerdictCard(storeB, bob, wrongPayee), /different payee/, 'a receipt for someone else is refused');
+
+  // D-51：回执金额与记录不符 / 未绑定记录正文 = 拒（即使卡片签名合法）
+  const wrongAmount = JSON.parse(JSON.stringify(cardVerdict));
+  wrongAmount.payload.release = { ...wrongAmount.payload.release, receipt: { ...wrongAmount.payload.release.receipt, amount: '2' } };
+  wrongAmount.sig = signCanonical(alice, wrongAmount.payload);
+  assert.throws(() => importVerdictCard(storeB, bob, wrongAmount), /receipt amount 2 does not match expected 1/, 'a receipt claiming another amount is refused');
+
+  const unbound = JSON.parse(JSON.stringify(cardVerdict));
+  unbound.payload.release = { ...unbound.payload.release, receipt: { ...unbound.payload.release.receipt, bodySha256: undefined } };
+  unbound.sig = signCanonical(alice, unbound.payload);
+  assert.throws(() => importVerdictCard(storeB, bob, unbound), /not bound to this record body/, 'a receipt without the record-body binding is refused');
+
+  const cardConfirm = makeConfirmCard(bob, settledB);
+  const confirmedA = importConfirmCard(storeA, alice, cardConfirm);
+  assert.equal(confirmedA.real, true, 'A record is verified after the hero confirmation');
+
+  const finalA = storeA.get(dealA.id);
+  const finalB = storeB.get(dealA.id);
+  assert.equal(finalA.recordHash, finalB.recordHash, 'both machines agree on recordHash');
+  assert.equal(finalA.record.real, true, 'A: real = true');
+  assert.equal(finalB.record.real, true, 'B: real = true');
+  assert.equal(finalA.record.asset.preview.dataB64, undefined, 'D-46: the record keeps the thumbnail hash, not its bytes');
+  assert.match(finalA.record.asset.preview.sha256, /^[0-9a-f]{64}$/, 'D-46: the record still pins the thumbnail it saw');
+  assert.ok(finalA.record.settleConfirmedSig.client, 'client confirmation present');
+  assert.ok(finalA.record.settleConfirmedSig.hero, 'hero confirmation present');
+
+  // 回执被篡改 = 拒
+  const badConfirm = JSON.parse(JSON.stringify(cardConfirm));
+  badConfirm.payload.bodySha256 = 'f'.repeat(64);
+  assert.throws(() => importConfirmCard(storeA, alice, badConfirm), /signature verification/, 'tampered confirm card is rejected');
+
+  // ===== 6. 边界：未知单号的卡片、非当事方导出 =====
+  const ghost = JSON.parse(JSON.stringify(cardEv));
+  ghost.payload.dealId = 'deal_ghost_0_00000000';
+  ghost.sig = signCanonical(bob, ghost.payload); // 签名合法，但本机没有这单
+  assert.throws(() => importEvidenceCard(storeA, alice, ghost), /deal not found/, 'cards for unknown deals are refused');
+
+  // ===== 7. 重放防线（D-41）：放弃之后旧接单卡作废；结算之后不再收证据 =====
+  const deal2 = await postQuest(storeA, {
+    client: alice.walletId, title: '重放测试', filePath: money,
+    faceValue: '3 图片币', terms: '送达即完成', signer: alice,
+  });
+  importDealCard(storeB, bob, makeDealCard(alice, deal2));
+  acceptQuest(storeB, deal2.id, bob.walletId, { signer: bob });
+  const staleAccept = makeAcceptCard(bob, storeB.get(deal2.id));
+  importAcceptCard(storeA, alice, staleAccept);
+  assert.equal(storeA.get(deal2.id).state, 'accepted', '第一次接单正常');
+
+  // bob 放弃（在 B 机发起，A 机作为副本同步拿到重开时刻）
+  relinquishQuest(storeB, deal2.id, bob.walletId, { signer: bob, mirrors: [storeA] });
+  assert.equal(storeA.get(deal2.id).state, 'posted', 'A 机也回到 posted');
+  assert.ok(storeA.get(deal2.id).reopenedAt, 'A 机记下重开时刻');
+  assert.throws(() => importAcceptCard(storeA, alice, staleAccept), /before the deal was reopened/, '重放旧接单卡 → 拒（人不会被绑回去）');
+
+  // 诚实路径：bob 真的要重新接单，会签一张时间更晚的新卡 → 正常通过
+  await new Promise((r) => setTimeout(r, 5));
+  acceptQuest(storeB, deal2.id, bob.walletId, { signer: bob });
+  const freshAccept = makeAcceptCard(bob, storeB.get(deal2.id));
+  assert.equal(importAcceptCard(storeA, alice, freshAccept).skipped, false, '新接单卡（重开之后签发）→ 通过');
+
+  // 结算之后：旧证据卡不得再塞进来
+  const evText2 = 'fulfilled: 第二次送达';
+  submitEvidence(storeB, deal2.id, bob.walletId, evText2);
+  const evCard2 = makeEvidenceCard(bob, storeB.get(deal2.id), evText2);
+  importEvidenceCard(storeA, alice, evCard2);
+  assert.equal(storeA.get(deal2.id).evidence.length >= 1, true, '举证阶段照常收');
+  await settleQuest(storeA, deal2.id, 'mock');
+  assert.equal(storeA.get(deal2.id).state, 'settled', '第二单结算');
+  assert.throws(() => importEvidenceCard(storeA, alice, evCard2), /evidence is closed/, '结算后重放证据卡 → 拒');
+
+  // 退款也要带回执（裁决卡的另一条分支）
+  const deal3 = await postQuest(storeA, {
+    client: alice.walletId, title: '退款回执', filePath: money,
+    faceValue: '1 图片币', terms: '送达即完成', signer: alice,
+  });
+  importDealCard(storeB, bob, makeDealCard(alice, deal3));
+  await refundQuest(storeA, deal3.id, { caller: alice.walletId });
+  const refundCard = makeVerdictCard(alice, storeA.get(deal3.id));
+  assert.equal(refundCard.payload.refund?.rail, 'file', '退款卡也带轨道回执');
+  assert.equal(refundCard.payload.refund?.receipt?.v, 1, 'D-51: refund receipt has the common version');
+  assert.equal(refundCard.payload.refund?.receipt?.phase, 'refund', 'D-51: refund receipt says refund');
+  assert.equal(refundCard.payload.refund?.receipt?.amount, '1', 'D-51: refund receipt carries the full refund amount');
+  const badRefund = JSON.parse(JSON.stringify(refundCard));
+  badRefund.payload.refund = { ...badRefund.payload.refund, receipt: { ...badRefund.payload.refund.receipt, amount: '0' } };
+  badRefund.sig = signCanonical(alice, badRefund.payload);
+  assert.throws(() => importVerdictCard(storeB, bob, badRefund), /refund receipt is not valid/, 'a refund receipt for the wrong amount is refused');
+  importVerdictCard(storeB, bob, refundCard);
+  const refundedB = storeB.get(deal3.id);
+  assert.equal(refundedB.state, 'failed', 'B 收到退款裁决');
+  assert.equal(refundedB.refund?.receipt?.kind, 'file-refund', 'B 拿到退款回执');
+
+  console.log('✅ peer (dual-machine) passed (pair/key-swap/version-mismatch-refused/deal-card+rail/accept-card/evidence/verdict+receipt/verdict-missing-receipt-refused/confirm/same-recordHash/tamper/conflict/unknown-peer/unknown-deal/stale-accept-replay/evidence-after-settle/refund-with-receipt)');
+  assert.ok(bodyHash(finalA) === bodyHash(finalB), 'body hash agrees too');
+} finally {
+  rmSync(rootA, { recursive: true, force: true });
+  rmSync(rootB, { recursive: true, force: true });
+}
