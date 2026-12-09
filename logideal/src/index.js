@@ -1,0 +1,45 @@
+// LogiDeal v0.1 — public exports（模块化：任何模块可独立 import，供 opencode/Agent 复用）
+export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
+export { escrow, loadOrCreateWalletKey } from './escrow.js';
+export {
+  DEFAULT_CRYPTO, registerCrypto, getCrypto, listCryptos, setActiveCrypto, activeCryptoName,
+} from './crypto.js';
+export {
+  createWallet, deleteWallet, renameWallet, listWallets, getWallet, defaultWallet,
+  ensureDefaultWallet, sign, verify, verifyWithKey, walletIdShort, openWalletHost, legacyStructureNotice,
+} from './wallet.js';
+export {
+  registerAdjudicator, getAdjudicator, MockAdjudicator,
+  OpenAICompatibleAdjudicator, registerAdjudicatorFromEnv, exportDealFile,
+  callOpenAICompatible, readLocalConfig, effectiveAiSettings, ensureAiAdjudicator,
+  AML_SYSTEM_PROMPT, AML_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_SHA256,
+} from './adjudicator.js';
+export { startApi } from './api.js';
+export {
+  registerRail, getRail, listRails, railLock, railRelease, railRefund,
+  railAfterAcceptSync, railOnDealCardSync, railOnAcceptCardSync, railFund,
+  railImportPresignSync, railSignRefundSync, railOnVerdictSync, railVerifyExecution,
+} from './rail.js';
+export {
+  registerObserver, getObserver, listObservers, observeAddress, observeTx, observeUtxos, verifyPayment, verifyAddressProof, buildAddressChallenge,
+} from './observer.js';
+export {
+  normalizeValue, releaseAmount, describeValue, sameValue, isDivisible,
+} from './value.js';
+export {
+  identifyBuffer, identifyFile, normalizeClaim, inspectPreview,
+} from './identify.js';
+export { canonicalize } from './canonical.js';
+export {
+  RECEIPT_VERSION, RECEIPT_PHASES, stampReceipt, bindReceiptToBody, checkReceipt, describeReceipt,
+} from './receipt.js';
+export {
+  makePairCard, addPeerFromCard, listPeers, readPeers,
+  makeDealCard, importDealCard, makeAcceptCard, importAcceptCard,
+  makeEvidenceCard, importEvidenceCard, makeDeliverCard, importDeliverCard,
+  makeObjectionCard, importObjectionCard, makeVerdictCard, importVerdictCard,
+  makeConfirmCard, importConfirmCard, makeCoinPresignCard, importCoinPresignCard, composeRecord, bodyHash,
+  signCanonical, verifyCanonical, publicKeyB64, walletIdOfPublicKeyB64,
+} from './peer.js';
+export { startMcp, PROTOCOL_VERSION } from './mcp.js';
+export { ConnectorRegistry, QUARANTINE } from './connector.js';

@@ -1,0 +1,743 @@
+// LogiDeal v0.1 — MCP server（stdio JSON-RPC 2.0，零依赖，协议版本 2025-06-18）
+// 与 REST 同一核心的两个外壳（docs/MCP-SPEC.md §1）：全部复用 deal.js/wallet.js，不复制逻辑。
+// 统一返回包络 {ok, deal?, error?}：error 是给 Agent 读的一句话，无堆栈。
+// D-20 语义：委托方挂任务存钱（加密资产入托管）→ 勇者接单交证据 → 裁决：settled 建记录钱给勇者 / failed 阅后即焚钱退还
+// D-23 账户层：钱包 = 账号 = 身份证；所有工具加可选 wallet 参数（缺省 = config.json 里显式记住的默认钱包）；
+// client/hero = 钱包 walletId；同一钱包不能接自己挂的任务；双签齐全的记录才 real=true「已核实」。
+// 14 工具：9 个交易/查询 + logideal_wallet（AI 自助建号/改名/切换）+ logideal_download（AI 取回奖励）
+// + logideal_verify_payment / logideal_verify_address（只读链上核验与地址归属证明，2026-12-04 §10 第 3 步）
+// + logideal_coin（D-52：2-of-2 存入/预签/产出 tx/广播后核验）。
+import { createInterface } from 'node:readline';
+import { statSync, accessSync, constants as fsConstants, mkdirSync, writeFileSync } from 'node:fs';
+import { isAbsolute, resolve, join } from 'node:path';
+import { STATES, postQuest, acceptQuest, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
+import { ensureAiAdjudicator, effectiveAiSettings, readLocalConfig } from './adjudicator.js';
+import { escrow } from './escrow.js';
+import { openWalletHost, walletIdShort, legacyStructureNotice } from './wallet.js';
+import { verifyPayment as verifyChainPayment, verifyAddressProof as verifyChainAddressProof, buildAddressChallenge as buildChainChallenge } from './observer.js';
+import { getRail } from './rail.js';
+import { importCoinPresignCard, makeCoinPresignCard } from './peer.js';
+import { VERSION, PROTO_VERSION } from './version.js';
+
+export const PROTOCOL_VERSION = '2025-06-18';
+
+const WALLET_PARAM = {
+  name: 'wallet',
+  type: 'string',
+  description: 'Optional wallet (walletId or name): which local wallet acts. Omitted = the default wallet saved in config.json (set it with logideal_wallet action=default; it never drifts when new wallets are created). Wallet = account = identity (D-23): a wallet can both post and accept quests.',
+};
+
+// ===== 工具清单（13 个，命名 logideal_*，接口面冻结 X-v0）=====
+const TOOLS = [
+  {
+    name: 'logideal_health',
+    description: 'Check LogiDeal health and readiness. Returns {ok, wallets, defaultWallet, firstRun, ready, hint, next}. ready=true means at least two wallets exist, which is what a real quest needs (a wallet cannot accept its own quest). If ready=false, call logideal_wallet action=create {name:"hero"} first. firstRun=true means this is a fresh install and the wallet still has the placeholder name.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'logideal_list_deals',
+    description: 'List all LogiDeal quests across ALL local wallets (aggregated board, each deal annotated with its posting wallet). Optional "state" filters by quest state: posted|accepted|adjudicating|settled|failed.',
+    inputSchema: { type: 'object', properties: { state: { type: 'string', description: 'Filter by quest state (posted/accepted/adjudicating/settled/failed)' } } },
+  },
+  {
+    name: 'logideal_get_deal',
+    description: 'Get full details of one LogiDeal quest by id: client/hero wallet ids, the deposited money file (asset name/sha256/size), faceValue, evidence, verdict, record (with clientSig/heroSig/settleConfirmedSig and real "verified" flag) and recordHash. External AI judges (e.g. an opencode agent) use this to read the case file: terms, evidence, dual signatures.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Quest id, e.g. deal_xxx' } }, required: ['id'] },
+  },
+  {
+    name: 'logideal_create_deal',
+    description: 'Step 1: a client wallet posts a quest and deposits ONE asset — this deposited asset IS the money (a generic asset, e.g. picture coins). It is encrypted at rest with AES-256-GCM (per-wallet wallet.key); no plaintext ever touches disk. Before encryption the file is identified locally by magic bytes (never by its extension): only a public summary (plaintext sha256, size, true MIME, image width/height, optional thumbnail hash) travels with the card. A name/category you assert is stored as a SIGNED CLAIM, not a verified fact. The client is the wallet identity itself (wallet = account = identity). faceValue is a free-form declared string (e.g. "100 picture coins") — v0.1 does NOT verify it. Optional test:true marks a test quest (its record is never counted as real). Provide the asset as EITHER filePath (absolute local path to an existing readable file) OR contentBase64 + filename (for content you hold in memory). Local trust model: ANY file readable on this machine can be deposited — never point filePath at keys, credentials or private files. Flow: create_deal -> accept_deal -> submit_evidence -> settle -> download. The posting wallet signs the deal (clientSig).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        wallet: WALLET_PARAM,
+        client: { type: 'string', description: 'Deprecated: the client is the wallet itself — pass "wallet" instead. Only accepted if it equals the resolved wallet id.' },
+        title: { type: 'string', description: 'Short quest title' },
+        filePath: { type: 'string', description: 'Absolute local path of the money file to deposit (must exist and be readable). Mutually exclusive with contentBase64.' },
+        contentBase64: { type: 'string', description: 'Base64 bytes of the money asset, for content held in memory. Requires filename. Mutually exclusive with filePath.' },
+        filename: { type: 'string', description: 'Filename to record when using contentBase64' },
+        claim: {
+          type: 'object',
+          description: 'D-46: what YOU say this asset is (e.g. {name:"《星空》", category:"artwork"}). Stored as a signed declaration, never as a verified fact.',
+          properties: {
+            name: { type: 'string', maxLength: 200 },
+            category: { type: 'string', maxLength: 40 },
+          },
+          additionalProperties: false,
+        },
+        previewFilePath: { type: 'string', description: 'D-46 optional thumbnail as an absolute image path. It is a DERIVED preview, not the original. Mutually exclusive with previewBase64.' },
+        previewBase64: { type: 'string', description: 'D-46 optional thumbnail bytes (must be a real image). Mutually exclusive with previewFilePath.' },
+        faceValue: { type: 'string', description: 'Human label for the face value, e.g. "100 picture coins" (declared, not verified)' },
+        value: {
+          type: 'object',
+          description: 'D-44 structured value the machine can actually pay: {kind:"file"|"coin"|"token", amount:"<positive integer>", unit?:"sat", minConf?:1}. file/token are indivisible (amount must be "1"). Omit for the current default {kind:"file", amount:"1"}.',
+          properties: {
+            kind: { enum: ['file', 'coin', 'token'] },
+            amount: { type: 'string', pattern: '^[0-9]+$' },
+            unit: { type: 'string' },
+            minConf: { type: 'integer', minimum: 0 },
+          },
+          required: ['kind', 'amount'],
+        },
+        terms: { type: 'string', description: 'Judging criteria as text, e.g. "hero submits evidence containing fulfilled -> release"' },
+        deadlines: {
+          type: 'object',
+          description: 'D-56 optional signed deadlines: {acceptBy:"<ISO>", deliverBy:"<ISO>", reviewSec?:1..604800 (default 172800), objectionSec?:1..259200 (default 86400), deliveryGraceSec?:0..86400, autoConfirm?:true}. All times are UTC ISO strings and are signed into the deal snapshot. Omit for the legacy flow.',
+          properties: {
+            acceptBy: { type: 'string' },
+            deliverBy: { type: 'string' },
+            reviewSec: { type: 'number' },
+            objectionSec: { type: 'number' },
+            deliveryGraceSec: { type: 'number' },
+            autoConfirm: { type: 'boolean' },
+          },
+          required: ['acceptBy', 'deliverBy'],
+        },
+        timeoutSec: { type: 'number', description: 'Timeout in seconds after which anyone can force a refund (default 86400)' },
+        connector: { type: 'string', description: 'Optional third-party connector id (gated by allowlist/denylist)' },
+        rail: { type: 'string', description: 'D-40 asset rail: "file" (default, escrow a file) or "btc-coin" (BTC 2-of-2, no file; requires value.kind="coin", unit="sat")' },
+        test: { type: 'boolean', description: 'Optional: mark as test quest — its record.real is always false and it is excluded from reputation stats' },
+      },
+      required: ['title', 'faceValue'],
+    },
+  },
+  {
+    name: 'logideal_accept_deal',
+    description: 'Step 2: a hero wallet accepts a posted LogiDeal quest and becomes its executor. Accepting means the hero wallet agrees to all terms of the quest. The hero is the wallet identity itself (D-23): pass "wallet". A wallet CANNOT accept its own quest (self-dealing is blocked at the wallet layer, D-22). On accept the deal is mirrored into the hero wallet store and the hero signs it (heroSig); afterwards evidence/verdict updates are written to both copies.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Quest id' }, wallet: WALLET_PARAM },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'logideal_deliver_deal',
+    description: 'D-56 Step 3a: the hero wallet marks a deadline deal delivered. Starts the client review window (delivery.at + deadlines.reviewSec). Only the current hero can call it, and only before deadlines.deliverBy. The delivery note becomes evidence. After this the client can confirm receipt, object, or let the review window expire and auto-release.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+        note: { type: 'string', description: 'Optional delivery note (becomes evidence, max 2000 chars)' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'logideal_object_deal',
+    description: 'D-56 Step 3b: the client wallet objects to a delivered deadline deal during the review window. The reason is required (max 2000 chars); the deal moves to adjudicating and the objection is recorded in the final record as dispute. After the review deadline no objection is accepted — the auto-release rule has already taken effect.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+        reason: { type: 'string', description: 'Why the delivery is not acceptable (required, max 2000 chars)' },
+      },
+      required: ['id', 'reason'],
+    },
+  },
+  {
+    name: 'logideal_auto_confirm',
+    description: 'D-56: the client software releases a delivered deadline deal after the review window expired with no objection. Only the client wallet may call this, and only after review.deadline; the hero cannot force it. The record is marked autoConfirmed:true. If the client machine was offline, it runs on the next start.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Quest id' }, wallet: WALLET_PARAM },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'logideal_submit_evidence',
+    description: 'Step 3: one quest party wallet (client or hero) submits execution evidence text, e.g. "task done. fulfilled." Mock adjudication: hero evidence containing "fulfilled" releases the money to the hero. The submitting party is the wallet identity itself (D-23): pass "wallet". Evidence is written to BOTH wallet copies. WARNING: on refund/failure ALL evidence is burned (destroyed) — this is by design.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+        party: { type: 'string', description: 'Deprecated (D-23): the party is the wallet itself — pass "wallet" instead. Only accepted if it equals the resolved wallet id.' },
+        content: { type: 'string', description: 'Evidence text (for mock adjudication: hero saying "fulfilled" releases the money)' },
+      },
+      required: ['id', 'content'],
+    },
+  },
+  {
+    name: 'logideal_settle',
+    description: 'Step 4: trigger adjudication of a LogiDeal quest. adjudicator="mock" (default, deterministic: hero evidence containing "fulfilled" -> release) or "ai" (requires LOGIDEAL_AI_KEY env or config). adjudicator="manual": no AI involved — any deal party wallet self-adjudicates by passing outcome ("release"|"refund", REQUIRED) + reason + wallet (who decides); verdict is recorded as manual:<walletId>. External AI adjudication: an AI agent (e.g. opencode) reads the case via logideal_get_deal, decides, then settles with adjudicator:\'manual\' + party (the commissioning deal party) + outcome + reason. The verdict records manual:<party> with the agent\'s reason. Release -> state settled: a locked record is built containing clientSig (posting) + heroSig (accepting) + settleConfirmedSig (both wallets confirm at settlement) — when BOTH signatures are present and verify, record.real=true "已核实" (verified real transaction); if any signature is missing, real=false "待对方核实" (pending counterparty verification). recordHash covers the full record including all signatures. Refund -> state failed: evidence is burned and the escrow ciphertext is kept until the client claims the refund, then it is deleted. Only a deal party (client or hero) may trigger settlement. AI releases are re-checked by a deterministic proposition gate (subject, attribution, form, negation, time): reported speech, a different actor, wrong form, an inverted negation, or a content-safety flag (dignity/illegal/fraud/laundering/minor_harm) downgrades release to refund. Test quests always get real=false.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+        adjudicator: { type: 'string', description: '"mock" (default) | "ai" | "manual" (self-adjudication by a deal party, no AI; outcome is REQUIRED)' },
+        outcome: { type: 'string', description: 'manual only: "release" or "refund" (required when adjudicator=manual)' },
+        reason: { type: 'string', description: 'manual only: one-line reason (optional, defaults to "manual adjudication")' },
+        party: { type: 'string', description: 'manual only: which deal party wallet self-adjudicates (defaults to the resolved wallet)' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'logideal_refund',
+    description: 'Fallback: force a refund of a LogiDeal quest whose timeoutSec has passed without settlement. Anyone may call this (no party parameter) so money is never locked forever. Result: state failed — evidence burned; the escrow ciphertext is kept until the client claims the refund, then it is deleted; money retrievable (decrypted) by the client wallet. Result is synced to both wallet copies.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Quest id' }, wallet: WALLET_PARAM },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'logideal_coin',
+    description: 'BTC 2-of-2 coin rail (D-52). action="fund": the client wallet scans its deal address with the read-only observer, freezes the deposit UTXOs and pre-signs the release PSBT (no broadcast, no money moves). action="presign-export": export the coin-presign-card for the hero to sign the refund PSBT (so the client can refund after the timeout even if the hero disappears). action="presign-import": import the opposite party\'s coin-presign-card ({card}); the hero signs and returns a card, the client stores the hero signature. action="tx": return the finalized release/refund tx hex for an external wallet to broadcast ({phase:"release"|"refund"}); the software never broadcasts. action="verify-execution": after YOU broadcast, pass the real txid ({txid}); if your copy does not know that side\'s txid, also pass phase:"release"|"refund". The read-only observer verifies the on-chain facts; only this receipt is executable=true. It refuses to pretend money moved: before a broadcast there is no txid.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+        action: { type: 'string', description: 'One of: fund | presign-export | presign-import | tx | verify-execution' },
+        card: { type: 'string', description: 'coin-presign-card JSON (presign-import)' },
+        phase: { type: 'string', description: 'release | refund (tx)' },
+        txid: { type: 'string', description: 'Real 64-hex transaction id after YOU broadcast (verify-execution)' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'logideal_connectors',
+    description: 'Manage third-party connectors (three gates: allowlist / denylist / auto quarantine). action="register" adds one ({id, name}), "deny" blocks one ({id, reason}), "scan" runs AML auto-quarantine scan, "list" shows the registry state. The registry is per-wallet; pass "wallet" to select it (optional, default wallet).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        wallet: WALLET_PARAM,
+        action: { type: 'string', description: 'One of: register | deny | scan | list' },
+        id: { type: 'string', description: 'Connector id (required for register/deny)' },
+        name: { type: 'string', description: 'Connector display name (register)' },
+        reason: { type: 'string', description: 'Deny reason (deny)' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'logideal_wallet',
+    description: 'Wallet = account = identity. Use this for first-run setup and identity changes. action="list" shows wallets and which is default; "create" adds a wallet ({name}); "rename" changes a label only ({wallet|id, name}; the wallet id and all signatures never change); "default" makes a wallet the default used when "wallet" is omitted ({wallet|id}); "delete" removes a wallet and ALL its records ({wallet|id, confirmName} — confirmName must equal the wallet name). A real quest needs two wallets: create a second one before accept_deal.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'One of: list | create | rename | default | delete' },
+        wallet: { type: 'string', description: 'Target wallet (walletId or name) for rename/default/delete' },
+        id: { type: 'string', description: 'Alias of wallet for rename/default/delete' },
+        name: { type: 'string', description: 'Wallet name (required for create/rename)' },
+        confirmName: { type: 'string', description: 'For delete: must exactly equal the wallet name (prevents accidental deletion)' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'logideal_verify_payment',
+    description: 'Read-only chain verification (no private keys, no signing, no broadcast). Checks that a transaction pays at least "amount" satoshi to "address" with at least "minConf" confirmations. Use it to check a counterparty deposit or to close the loop after a coin settlement. observer defaults to btc-mainnet (GET /observers lists loaded plugins). The observer refuses any endpoint whose genesis block is not Bitcoin mainnet. Returns {ok, paid, confirmations, matched outputs, reason, observedAt, source}; it is evidence, not a promise: confirmations can still be reorganised and address format does NOT prove who owns it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        observer: { type: 'string', description: 'Observer plugin name (default btc-mainnet)' },
+        address: { type: 'string', description: 'Bitcoin mainnet address expected to receive the payment' },
+        txid: { type: 'string', description: '64-hex transaction id' },
+        vout: { type: 'integer', minimum: 0, description: 'Optional output index; omit to sum every output paying the address' },
+        amount: { type: 'string', description: 'Required amount in satoshi, positive integer string (e.g. "100000")' },
+        minConf: { type: 'integer', minimum: 0, description: 'Required confirmations (default 1; 0 = accept unconfirmed/mempool)' },
+      },
+      required: ['address', 'txid', 'amount'],
+    },
+  },
+  {
+    name: 'logideal_verify_address',
+    description: 'Read-only address ownership proof (no private keys, no signing, no broadcast). It proves that a secp256k1 PUBLIC KEY controls a P2PKH or P2WPKH address; it does NOT prove who the owner is. Two steps: action="challenge" builds a domain-separated challenge string bound to a deal id, the address and a unique nonce; action="verify" checks {address, pubkey, signature, challenge}. The signature is a DER-encoded ECDSA signature over sha256(challenge), produced by the wallet that holds the key. P2SH/P2WSH/P2TR are refused because they need script-level proofs. Use it to tie a deposit address to the counterparty before releasing money; a pass means possession, not legal identity, and it inherits secp256k1 assumptions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'One of: challenge | verify' },
+        observer: { type: 'string', description: 'Observer plugin name (default btc-mainnet)' },
+        dealId: { type: 'string', description: 'For challenge: quest id the proof is bound to (prevents replay in another deal)' },
+        nonce: { type: 'string', description: 'For challenge: a unique one-time value chosen by the verifier' },
+        address: { type: 'string', description: 'Bitcoin mainnet P2PKH/P2WPKH address being claimed' },
+        pubkey: { type: 'string', description: 'For verify: 33-byte compressed or 65-byte uncompressed secp256k1 public key (hex)' },
+        signature: { type: 'string', description: 'For verify: DER-encoded ECDSA signature (hex) over sha256(challenge)' },
+        challenge: { type: 'string', description: 'For verify: the challenge string returned by action="challenge"' },
+      },
+      required: ['action', 'address'],
+    },
+  },
+  {
+    name: 'logideal_download',
+    description: 'Claim the money after settlement. Call after settle: if the quest settled (release), the HERO wallet claims; if it failed (refund), the CLIENT wallet claims. party accepts a wallet id or name. Returns {ok, filename, sha256, size, base64} for assets up to 2 MB; larger assets are written to data/exports/ and returned as {ok, path, ...}. The escrow ciphertext is burned after a successful claim, so call this once.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        party: { type: 'string', description: 'Claiming wallet (walletId or name): hero after settled, client after failed' },
+      },
+      required: ['id', 'party'],
+    },
+  },
+];
+
+// ===== stdio server：readline 逐行收 JSON-RPC，stdout 逐行回 =====
+export function startMcp({ root, x402Endpoint } = {}) {
+  root ||= 'data'; // 缺省 root 兜底（相对当前工作目录）——不带 --data 也能启动（双保险，防其他调用方）
+  const host = openWalletHost(root);
+  host.ensureDefault(); // 空机自动建第一个钱包（默认名 "me"；可用 logideal_wallet 改名/建第二个）
+  ensureAiAdjudicator(root); // T9.3：env > config.json 合并后注册 'ai'（有 key 才注册）
+  const rl = createInterface({ input: process.stdin });
+  const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+
+  rl.on('line', async (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch {
+      return write(rpcError(null, -32700, 'Parse error: request line is not valid JSON'));
+    }
+    // QA-P3-3 协议收紧：非对象 / 批量数组 → -32600
+    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+      return write(rpcError(null, -32600, 'Invalid Request: expected a single JSON-RPC object (batch arrays are not supported)'));
+    }
+    if (msg.jsonrpc !== '2.0') {
+      return write(rpcError(msg.id ?? null, -32600, 'Invalid Request: jsonrpc field must be exactly "2.0"'));
+    }
+    if (msg.id === undefined || msg.id === null) return; // notification：不回包
+    try {
+      const result = await dispatch(msg, { host, x402Endpoint });
+      if (result !== undefined) write(rpcResult(msg.id, result));
+    } catch (e) {
+      write(rpcError(msg.id, e.code || -32603, oneLine(e)));
+    }
+  });
+  rl.on('close', () => process.exit(0));
+
+  const ws = host.list();
+  const legacy = legacyStructureNotice(root);
+  if (legacy) process.stderr.write(`[logideal-mcp] ${legacy}\n`);
+  process.stderr.write(`[logideal-mcp] stdio server ready (protocol ${PROTOCOL_VERSION}), data dir: ${host.root}\n`);
+  process.stderr.write(`[logideal-mcp] 本机钱包（${ws.length} 个，默认身份见 *）：\n`);
+  for (const w of ws) process.stderr.write(`[logideal-mcp]   ${w.walletId === host.default().walletId ? '*' : ' '} ${w.name} (${walletIdShort(w.walletId)})\n`);
+  process.stderr.write('[logideal-mcp] D-23 自演警示：同机多钱包可自签自演（I-17 剩余风险），跨机互证 = v0.2。\n');
+  if (x402Endpoint) process.stderr.write(`[logideal-mcp] x402 endpoint reserved (not implemented in v0.1): ${x402Endpoint}\n`);
+  return rl;
+}
+
+// QA-P3-3：id 一律 String() 化回显（>2^53 的大整数不再以 number 回显丢精度）
+function rpcResult(id, result) {
+  return { jsonrpc: '2.0', id: id == null ? null : String(id), result };
+}
+function rpcError(id, code, message) {
+  return { jsonrpc: '2.0', id: id == null ? null : String(id), error: { code, message: oneLine({ message }) } };
+}
+// 错误一律一句话：String 化 message，截断换行，绝无堆栈
+function oneLine(e) {
+  return String(e.message || e).replace(/\s+/g, ' ').trim() || 'unknown error';
+}
+
+// ===== JSON-RPC 方法分发：initialize / tools/list / tools/call / ping =====
+async function dispatch(msg, ctx) {
+  const { method, params = {} } = msg;
+  switch (method) {
+    case 'initialize':
+      return {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'logideal-mcp', version: VERSION, protocol: PROTO_VERSION },
+      };
+    case 'notifications/initialized':
+      return undefined; // 客户端通知，无需回包
+    case 'ping':
+      return {};
+    case 'tools/list':
+      return { tools: TOOLS };
+    case 'tools/call': {
+      const name = params.name;
+      const args = params.arguments || {};
+      const tool = TOOLS.find((t) => t.name === name);
+      if (!tool) return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `unknown tool: ${name}` }) }], isError: true };
+      const env = await callTool(name, args, ctx);
+      return { content: [{ type: 'text', text: JSON.stringify(env) }], isError: !env.ok };
+    }
+    default:
+      throw withCode(-32601, `method not found: ${method}`);
+  }
+}
+
+// 发起方优先定位（先写发起方、再写对方，与 REST 同一语义）
+function locateForCaller(host, id, callerWalletId) {
+  const copies = host.locate(id);
+  const primary = copies.find((c) => c.session.wallet.walletId === callerWalletId)
+    || copies.find((c) => c.isHome)
+    || copies[0];
+  const mirrors = copies.filter((c) => c !== primary).map((c) => c.session.store);
+  return { primary, mirrors, deal: primary.deal };
+}
+
+function annotate(c) {
+  return { ...c.deal, wallet: c.session.wallet.walletId, walletName: c.session.wallet.name };
+}
+
+function annotateDeal(deal, wallet) {
+  return { ...deal, wallet: wallet.walletId, walletName: wallet.name, deadline: deadlineStatus(deal) };
+}
+
+// ===== 工具执行：全部委托核心函数，统一 {ok, deal?/...} 包络 =====
+async function callTool(name, args, { host }) {
+  try {
+    switch (name) {
+      case 'logideal_health': {
+        const ws = host.list();
+        const def = ws.length ? host.default() : null;
+        const firstRun = ws.length === 0 || (!readLocalConfig(host.root).onboarded && ws.length <= 1);
+        return {
+          ok: true, name: 'logideal', version: VERSION, protocol: PROTO_VERSION, dataDir: host.root,
+          wallets: ws.map((w) => ({ walletId: w.walletId, name: w.name, default: w.walletId === def.walletId })),
+          defaultWallet: def ? def.walletId : null,
+          firstRun,
+          ready: ws.length >= 2,
+          hint: ws.length >= 2 ? null
+            : ws.length === 1
+              ? 'Only one wallet. A deal needs two identities: call logideal_wallet action=create {name:"hero"} first.'
+              : 'No wallet yet. Call logideal_wallet action=create {name:"me"}.',
+          next: ws.length >= 2 ? 'logideal_create_deal {title, filePath|contentBase64+filename, faceValue}' : 'logideal_wallet action=create {name:"hero"}',
+        };
+      }
+      case 'logideal_list_deals': {
+        // QA-P3-2：state 白名单（5 个合法状态值），非法值一句话报错，不再静默全量返回
+        if (args.state != null && !STATES.includes(args.state)) {
+          throw new Error(`invalid state filter: ${args.state} (valid: ${STATES.join('|')})`);
+        }
+        const deals = host.aggregate().filter((d) => !args.state || d.state === args.state);
+        return { ok: true, count: deals.length, deals };
+      }
+      case 'logideal_get_deal':
+        if (!args.id) throw new Error('id is required');
+        return { ok: true, deal: annotate(host.locate(args.id)[0]) };
+      case 'logideal_create_deal': {
+        const s = host.resolve(args.wallet);
+        if (args.client != null && String(args.client).trim() !== s.wallet.walletId) {
+          throw new Error('client is the wallet identity itself: pass "wallet" instead of "client"');
+        }
+        let filePath = null, contentBuffer = null, filename = null;
+        let previewPath = null, previewBuffer = null;
+        const railName = String(args.rail || 'file');
+        const needsAsset = getRail(railName).capabilities().requiresAsset !== false;
+        if (args.contentBase64 != null) {
+          if (!needsAsset) throw new Error(`rail ${railName} does not take a file; deposit the coin into the 2-of-2 address instead`);
+          if (args.filePath != null) throw new Error('filePath and contentBase64 are mutually exclusive');
+          if (typeof args.filename !== 'string' || !args.filename.trim()) throw new Error('contentBase64 mode requires filename');
+          contentBuffer = Buffer.from(String(args.contentBase64), 'base64');
+          filename = args.filename.trim();
+        } else if (args.filePath != null) {
+          if (!needsAsset) throw new Error(`rail ${railName} does not take a file; deposit the coin into the 2-of-2 address instead`);
+          filePath = checkFilePath(args.filePath);
+        } else if (needsAsset) {
+          throw new Error('filePath or contentBase64 required');
+        }
+        // D-46 缩略图：派生预览，不是原件；路径与 base64 二选一。
+        if (args.previewFilePath != null && args.previewBase64 != null) {
+          throw new Error('previewFilePath and previewBase64 are mutually exclusive');
+        }
+        if (args.previewFilePath != null) previewPath = checkFilePath(args.previewFilePath);
+        if (args.previewBase64 != null) previewBuffer = Buffer.from(String(args.previewBase64), 'base64');
+        const deal = await postQuest(s.store, {
+          client: s.wallet.walletId, title: args.title, filePath,
+          faceValue: args.faceValue, value: args.value ?? null, terms: args.terms || '', timeoutSec: args.timeoutSec ?? 86400,
+          deadlines: args.deadlines ?? null,
+          connector: args.connector || null, connectors: s.registry,
+          rail: railName,
+          test: !!args.test, signer: s.wallet,
+          contentBuffer, filename,
+          previewPath, previewBuffer,
+          claim: args.claim ?? null, // D-46 语义声明：签名留痕，但永远只作声明
+        });
+        return { ok: true, deal: annotateDeal(deal, s.wallet), next: `logideal_accept_deal {id:"${deal.id}", wallet:"<another wallet>"}` };
+      }
+      case 'logideal_accept_deal': {
+        const hero = host.resolve(args.wallet);
+        if (args.hero != null && String(args.hero).trim() !== hero.wallet.walletId) {
+          throw new Error('hero is the wallet identity itself: pass "wallet" instead of "hero"');
+        }
+        const loc = locateForCaller(host, requireId(args.id), hero.wallet.walletId);
+        return { ok: true, deal: annotateDeal(acceptQuest(loc.primary.session.store, args.id, hero.wallet.walletId, {
+          signer: hero.wallet, mirrors: [hero.store],
+        }), hero.wallet) };
+      }
+      case 'logideal_deliver_deal': {
+        const hero = host.resolve(args.wallet);
+        const loc = locateForCaller(host, requireId(args.id), hero.wallet.walletId);
+        const deal = deliverQuest(loc.primary.session.store, args.id, hero.wallet.walletId, {
+          note: args.note ?? '', mirrors: loc.mirrors,
+        });
+        return { ok: true, deal: annotateDeal(deal, hero.wallet), next: `logideal_get_deal {id:"${deal.id}"} (client confirms, objects, or waits for auto-release)` };
+      }
+      case 'logideal_object_deal': {
+        const client = host.resolve(args.wallet);
+        const loc = locateForCaller(host, requireId(args.id), client.wallet.walletId);
+        const deal = objectQuest(loc.primary.session.store, args.id, client.wallet.walletId, args.reason, { mirrors: loc.mirrors });
+        return { ok: true, deal: annotateDeal(deal, client.wallet), next: 'logideal_settle {id, adjudicator:"ai"|"manual", ...} (review)' };
+      }
+      case 'logideal_auto_confirm': {
+        const client = host.resolve(args.wallet);
+        const loc = locateForCaller(host, requireId(args.id), client.wallet.walletId);
+        if (client.wallet.walletId !== loc.deal.client) throw new Error('only the client can auto-confirm this delivery');
+        const hero = loc.deal.hero ? host.resolve(loc.deal.hero) : null;
+        const deal = await autoConfirmQuest(loc.primary.session.store, args.id, {
+          caller: client.wallet.walletId,
+          signers: { client: client.wallet, hero: hero?.wallet ?? null },
+          mirrors: loc.mirrors,
+        });
+        return { ok: true, deal: annotateDeal(deal, client.wallet), next: `logideal_download {id:"${deal.id}", party:"${deal.hero}"}` };
+      }
+      case 'logideal_submit_evidence': {
+        const caller = host.resolve(args.wallet);
+        if (args.party != null && String(args.party).trim() !== caller.wallet.walletId) {
+          throw new Error('party is the wallet identity itself: pass "wallet" instead of "party"');
+        }
+        const loc = locateForCaller(host, requireId(args.id), caller.wallet.walletId);
+        const deal = submitEvidence(loc.primary.session.store, args.id, caller.wallet.walletId, args.content ?? '', { mirrors: loc.mirrors });
+        return {
+          ok: true,
+          deal: annotateDeal(deal, caller.wallet),
+          evidenceCount: (deal.evidence || []).length,
+          next: 'logideal_settle {id, adjudicator?} (mock is the deterministic default)',
+        };
+      }
+      case 'logideal_settle': {
+        const caller = host.resolve(args.wallet);
+        const adj = args.adjudicator || 'mock';
+        if (adj === 'ai') {
+          ensureAiAdjudicator(host.root);
+          const eff = effectiveAiSettings(host.root);
+          if (!eff.aiKey) throw new Error('AI adjudicator is not configured. Set an API key via REST POST /config {aiKey, aiBaseUrl, aiModel}, or use adjudicator=mock|manual.');
+        }
+        const loc = locateForCaller(host, requireId(args.id), caller.wallet.walletId);
+        if (caller.wallet.walletId !== loc.deal.client && caller.wallet.walletId !== loc.deal.hero) {
+          throw new Error('only a deal party (client or hero) can settle this deal');
+        }
+        const client = host.resolve(loc.deal.client);
+        const hero = loc.deal.hero ? host.resolve(loc.deal.hero) : null;
+        let partyId = args.party ?? caller.wallet.walletId;
+        if (args.party != null) {
+          try { partyId = host.resolve(args.party).wallet.walletId; } catch { /* core validates the party */ }
+        }
+        const deal = await settleQuest(loc.primary.session.store, args.id, adj, {
+          outcome: args.outcome, reason: args.reason,
+          party: partyId,
+          signers: { client: client.wallet, hero: hero?.wallet ?? null },
+          mirrors: loc.mirrors,
+        });
+        const claimer = deal.state === 'settled' ? deal.hero : deal.client;
+        return {
+          ok: true,
+          deal: annotateDeal(deal, caller.wallet),
+          next: deal.state === 'settled' || deal.state === 'failed'
+            ? `logideal_download {id:"${deal.id}", party:"${claimer}"}`
+            : null,
+        };
+      }
+      case 'logideal_refund': {
+        const caller = host.resolve(args.wallet);
+        const loc = locateForCaller(host, requireId(args.id), caller.wallet.walletId);
+        return { ok: true, deal: annotateDeal(await refundQuest(loc.primary.session.store, args.id, { mirrors: loc.mirrors }), caller.wallet) };
+      }
+      case 'logideal_coin': {
+        const caller = host.resolve(args.wallet);
+        const action = String(args.action || '').trim();
+        if (action === 'presign-import') {
+          if (!args.card) throw new Error('card is required for presign-import');
+          const env = typeof args.card === 'string' ? JSON.parse(args.card) : args.card;
+          const r = importCoinPresignCard(caller.store, caller.wallet, env);
+          return {
+            ok: true, action, deal: annotateDeal(r.deal, caller.wallet), role: r.role,
+            card: r.card ? JSON.stringify(r.card) : null,
+          };
+        }
+        const loc = locateForCaller(host, requireId(args.id), caller.wallet.walletId);
+        const deal = loc.deal;
+        if (action === 'fund') {
+          const out = await fundQuest(loc.primary.session.store, args.id, { caller: caller.wallet.walletId });
+          return { ok: true, action, deal: annotateDeal(out.deal, caller.wallet), funding: out.funding };
+        }
+        if (action === 'presign-export') {
+          const card = makeCoinPresignCard(caller.wallet, deal);
+          loc.primary.session.store.persist();
+          return { ok: true, action, dealId: deal.id, card: JSON.stringify(card) };
+        }
+        if (action === 'tx') {
+          const phase = String(args.phase || '').trim();
+          if (phase !== 'release' && phase !== 'refund') throw new Error('phase must be "release" or "refund"');
+          const hex = phase === 'release' ? deal.coin?.releaseTxHex : deal.coin?.refundTxHex;
+          if (!hex) {
+            throw new Error(`no finalized ${phase} transaction yet. For release, the hero must import the verdict card first; for refund, the client must settle/refund first.`);
+          }
+          return {
+            ok: true, action, phase, txHex: hex,
+            txid: phase === 'release' ? deal.coin.releaseTxid : deal.coin.refundTxid,
+            note: 'NOT broadcast. Broadcast it with an external wallet, then call verify-execution with the real txid.',
+          };
+        }
+        if (action === 'verify-execution') {
+          if (!args.txid) throw new Error('txid is required for verify-execution');
+          const verified = await verifyRailExecution(loc.primary.session.store, args.id, {
+            caller: caller.wallet.walletId, txid: args.txid, phase: args.phase ?? null,
+          });
+          return { ok: true, action, deal: annotateDeal(verified, caller.wallet), execution: verified.execution };
+        }
+        throw new Error(`unknown coin action: ${action} (use fund|presign-export|presign-import|tx|verify-execution)`);
+      }
+      case 'logideal_connectors': {
+        const s = host.resolve(args.wallet);
+        return { ok: true, ...connectorAction(args, s.registry, s.store) };
+      }
+      case 'logideal_wallet': {
+        const target = args.wallet ?? args.id;
+        switch (args.action) {
+          case 'list': {
+            const def = host.default();
+            return { ok: true, wallets: host.list().map((w) => ({ walletId: w.walletId, name: w.name, default: w.walletId === def.walletId })), defaultWallet: def.walletId };
+          }
+          case 'create': {
+            if (typeof args.name !== 'string' || !args.name.trim()) throw new Error('name is required for wallet create');
+            const w = host.create(args.name);
+            return { ok: true, wallet: { walletId: w.wallet.walletId, name: w.wallet.name }, next: 'Pass this wallet (id or name) to accept_deal, or post a quest with it.' };
+          }
+          case 'rename': {
+            if (!target) throw new Error('wallet (id or name) is required for rename');
+            if (typeof args.name !== 'string' || !args.name.trim()) throw new Error('name is required for rename');
+            const w = host.rename(host.resolve(target).wallet.walletId, args.name);
+            return { ok: true, wallet: { walletId: w.wallet.walletId, name: w.wallet.name } };
+          }
+          case 'default': {
+            if (!target) throw new Error('wallet (id or name) is required for default');
+            const w = host.setDefault(target);
+            return { ok: true, defaultWallet: w.walletId, name: w.name };
+          }
+          case 'delete': {
+            if (!target) throw new Error('wallet (id or name) is required for delete');
+            const w = host.resolve(target).wallet;
+            const r = host.remove(w.walletId, args.confirmName);
+            return { ok: true, deleted: r, defaultWallet: host.list().length ? host.default().walletId : null };
+          }
+          default:
+            throw new Error(`unknown wallet action: ${args.action} (use list|create|rename|default|delete)`);
+        }
+      }
+      case 'logideal_verify_payment': {
+        const observer = String(args.observer || 'btc-mainnet').trim();
+        const result = await verifyChainPayment(observer, {
+          address: args.address,
+          txid: args.txid,
+          vout: args.vout,
+          amount: args.amount,
+          minConf: args.minConf,
+        });
+        return { ok: true, observer, ...result };
+      }
+      case 'logideal_verify_address': {
+        const observer = String(args.observer || 'btc-mainnet').trim();
+        if (args.action === 'challenge') {
+          const challenge = buildChainChallenge(observer, {
+            dealId: args.dealId,
+            address: args.address,
+            nonce: args.nonce,
+          });
+          return { ok: true, observer, challenge };
+        }
+        if (args.action !== 'verify') throw new Error('action must be "challenge" or "verify"');
+        const result = await verifyChainAddressProof(observer, {
+          address: args.address,
+          pubkey: args.pubkey,
+          signature: args.signature,
+          challenge: args.challenge,
+        });
+        return { ok: true, observer, ...result };
+      }
+      case 'logideal_download': {
+        const id = requireId(args.id);
+        if (!args.party) throw new Error('party is required (hero after settled, client after failed)');
+        const copies = host.locate(id);
+        const d = copies[0].deal;
+        let party = String(args.party).trim();
+        try { party = host.resolve(party).wallet.walletId; } catch { /* keep raw → claim check below */ }
+        const claimable = (d.state === 'settled' && party === d.hero) || (d.state === 'failed' && party === d.client);
+        if (!claimable) {
+          throw new Error(d.state === 'settled'
+            ? 'only the hero wallet may claim after settled'
+            : d.state === 'failed'
+              ? 'only the client wallet may claim the refund after failed'
+              : 'money is claimable only after settle (hero) or fail (client)');
+        }
+        const home = copies.find((c) => c.isHome);
+        if (!home) throw new Error('client wallet not found (escrow lives in the client wallet dir)');
+        let buf;
+        try { buf = escrow.decryptToBuffer(home.session.wallet.dir, d.asset); }
+        catch { throw new Error('money already claimed (ciphertext was burned after claim)'); }
+        try { escrow.burn(home.session.wallet.dir, d.asset); } catch { /* claim is what matters */ }
+        const base = { ok: true, filename: d.asset.name, sha256: d.asset.sha256, size: buf.length };
+        if (buf.length <= 2 * 1024 * 1024) return { ...base, base64: buf.toString('base64') };
+        const dir = join(host.root, 'exports');
+        mkdirSync(dir, { recursive: true });
+        const path = join(dir, `${id}_${String(d.asset.name).replace(/[^\w.\-]+/g, '_')}`);
+        writeFileSync(path, buf);
+        return { ...base, path, note: 'Asset exceeds 2 MB; decrypted to a local file. Plaintext is now on disk.' };
+      }
+      default:
+        return { ok: false, error: `unknown tool: ${name}` };
+    }
+  } catch (e) {
+    // 兜底确定（含参数错误）：一句话包络，Agent 可读可自我纠正
+    return { ok: false, error: oneLine(e) };
+  }
+}
+
+function requireId(id) {
+  if (!id) throw new Error('id is required');
+  return id;
+}
+
+function connectorAction(args, registry, store) {
+  switch (args.action) {
+    case 'register': {
+      if (!args.id) throw new Error('connector id is required');
+      const c = registry.register({ id: args.id, name: args.name || args.id });
+      return { action: 'register', connector: c };
+    }
+    case 'deny': {
+      if (!args.id) throw new Error('connector id is required');
+      registry.deny(args.id, args.reason || '');
+      return { action: 'deny', denied: args.id };
+    }
+    case 'scan': {
+      const newlyQuarantined = registry.autoQuarantine(store);
+      return { action: 'scan', newlyQuarantined };
+    }
+    case 'list':
+      return { action: 'list', connectors: registry.state };
+    default:
+      throw new Error(`unknown connector action: ${args.action} (use register|deny|scan|list)`);
+  }
+}
+
+// ===== T2.1c filePath 安全校验：绝对路径、无网络路径、存在、是文件、可读 =====
+// QA-P2-4：resolve() 之后路径已规范化，旧版"再查 .."是永不触发的死代码，已删除。
+// 本机信任模型如实声明：任何本机可读文件均可入托管（见工具描述与 README）——勿指向密钥/私密文件。
+function checkFilePath(p) {
+  if (!p || typeof p !== 'string') throw new Error('filePath is required (absolute path to an existing readable file)');
+  // 网络路径检查必须在 isAbsolute 之前：POSIX 上 UNC 不以 "/" 开头，isAbsolute 会先拒绝，
+  // 导致 UNC 防御在 Linux/macOS 上形同虚设（Trae 2026-12-07 审计发现）。
+  if (/^\\\\[^\\]/.test(p) || /^[A-Za-z]:\\\\/.test(p)) throw new Error('network paths (UNC) are not allowed'); // 禁网络路径
+  if (!isAbsolute(p)) throw new Error(`filePath must be an absolute local path, got: ${p}`);
+  const norm = resolve(p);
+  let st;
+  try { st = statSync(norm); } catch { throw new Error(`file not found: ${norm}`); }
+  if (!st.isFile()) throw new Error(`not a file (directories are not allowed): ${norm}`);
+  try { accessSync(norm, fsConstants.R_OK); } catch { throw new Error(`file is not readable: ${norm}`); }
+  return norm;
+}
+
+// 给错误带上 JSON-RPC 错误码（方法级错误用，工具级错误走包络）
+function withCode(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  return e;
+}

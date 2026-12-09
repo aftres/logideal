@@ -1,0 +1,17 @@
+{
+  "$id": "logideal/evidence-card@0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "dealId": { "type": "string", "pattern": "^deal_" },
+    "by": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "content": { "type": "string", "minLength": 1, "maxLength": 4000 },
+    "attachments": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["dealId", "by", "at", "content"]
+}

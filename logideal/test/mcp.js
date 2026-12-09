@@ -1,0 +1,397 @@
+// LogiDeal v0.1 — MCP 端到端测试：spawn stdio server，JSON-RPC 驱动完整委托流程（零依赖）
+// D-20 语义：挂任务存钱 → 勇者接单 → 证据 → 裁决（settled/failed）
+// D-23 账户层：预置 alice/bob 双钱包 → wallet 参数切换身份 → 同钱包接自己任务被拒 → 双签 real=true
+// 追加：QA-2026-11-13 4×P1 最小复现验证 + 协议收紧探针（T3.5）保持
+import { strict as assert } from 'node:assert';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { createWallet } from '../src/index.js';
+
+const root = mkdtempSync(join(tmpdir(), 'logideal-mcp-'));
+writeFileSync(join(root, 'coins.png'), 'money-bytes-mcp');
+
+// D-23：预置两个钱包（MCP 9 工具冻结、无建号工具 → 测试经 wallet.js 预置，README 声明）
+const alice = createWallet(root, 'alice');
+const bob = createWallet(root, 'bob');
+
+// 带 LOGIDEAL_AI_KEY（假 key + 不可达端点）：'ai' 裁决器已注册但 adjudicate 必失败 → 可复现 P1-1 回滚路径
+const child = spawn(process.execPath, [join('bin', 'logideal-mcp.js'), '--data', root], {
+  cwd: process.cwd(),
+  env: { ...process.env, LOGIDEAL_AI_KEY: 'sk-fake', LOGIDEAL_AI_BASE_URL: 'http://127.0.0.1:1/v1' },
+});
+let buf = '';
+const pending = new Map(); // key: String(id) —— 服务端 id 一律 String() 化回显（QA-P3-3）
+const nullWaiters = []; // id=null 的协议错误回包（如批量/非对象请求）按序匹配
+let nextId = 1;
+child.stdout.on('data', (c) => {
+  buf += c;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === null && nullWaiters.length) { nullWaiters.shift()(msg); continue; }
+    if (msg.id !== undefined && pending.has(String(msg.id))) pending.get(String(msg.id))(msg);
+  }
+});
+child.stderr.on('data', (c) => process.stderr.write(c));
+
+const send = (method, params = {}) =>
+  new Promise((res) => {
+    const id = nextId++;
+    pending.set(String(id), res);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+
+// notification：无 id 无回包，只写不 await
+const notify = (method, params = {}) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+
+// tools/call 返回统一包络 {ok, deal?/..., error?}
+const call = async (name, args = {}) => {
+  const r = await send('tools/call', { name, arguments: args });
+  return JSON.parse(r.result.content[0].text);
+};
+
+// 原始行探针（协议层，QA-P3-3）：写一行非标准 JSON-RPC，等 id 匹配或 null 的回包
+const rawSend = (id, line) =>
+  new Promise((res) => {
+    pending.set(String(id), res);
+    child.stdin.write(line + '\n');
+  });
+const rawSendNull = (line) =>
+  new Promise((res) => {
+    nullWaiters.push(res);
+    child.stdin.write(line + '\n');
+  });
+
+// 1. initialize
+const init = await send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'logideal-mcp-test' } });
+assert.equal(init.result.protocolVersion, '2025-06-18');
+notify('notifications/initialized');
+
+// 2. ping + tools/list（17 个工具：交易/查询 + 期限交付/异议/自动确认 + 钱包管理 + 取钱 + 只读链上核验 + 地址归属证明 + 币类轨道）
+const ping = await send('ping');
+assert.deepEqual(ping.result, {});
+const list = await send('tools/list');
+const names = list.result.tools.map((t) => t.name);
+assert.deepEqual(
+  [...names].sort(),
+  ['logideal_accept_deal', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_refund', 'logideal_settle', 'logideal_submit_evidence', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_wallet'],
+);
+assert.equal(list.result.tools.length, 17);
+// 描述已按 D-20/D-23 改写：wallet 可选（缺省默认钱包）、同一钱包不能接自己的任务
+const createTool = list.result.tools.find((t) => t.name === 'logideal_create_deal');
+assert.ok(createTool.description.includes('wallet'), 'create_deal description mentions wallet param');
+assert.ok(!createTool.inputSchema.required.includes('price'), 'price removed from required');
+assert.ok(createTool.inputSchema.required.includes('faceValue'), 'faceValue required');
+assert.ok(!createTool.inputSchema.properties.price, 'no price property');
+assert.ok(createTool.inputSchema.properties.wallet, 'optional wallet param exposed');
+const acceptTool = list.result.tools.find((t) => t.name === 'logideal_accept_deal');
+assert.ok(acceptTool.description.includes('CANNOT accept its own quest'), 'accept description warns self-dealing blocked');
+// D-35：health 描述直接告诉 AI 下一步（一个钱包时先建第二个）
+const healthTool = list.result.tools.find((t) => t.name === 'logideal_health');
+assert.ok(healthTool.description.includes('logideal_wallet action=create'), 'health description names the first-run action');
+assert.ok(list.result.tools.find((t) => t.name === 'logideal_wallet').description.includes('two wallets'), 'wallet tool explains why two wallets are needed');
+
+// 3. Agent 冒烟路径（M2 唯一验收）：create -> accept -> evidence -> settle（双钱包双签）
+const health = await call('logideal_health');
+assert.equal(health.ok, true);
+assert.equal(health.wallets.length, 2, 'health lists local wallets');
+assert.equal(health.ready, true, 'D-35: two wallets → ready');
+assert.equal(health.hint, null, 'D-35: no hint once ready');
+assert.equal(health.defaultWallet, alice.walletId, 'D-35: first wallet is the explicit default');
+const created = await call('logideal_create_deal', { wallet: 'alice', title: 'MCP护送任务', filePath: join(root, 'coins.png'), faceValue: '100 图片币', terms: 'hero says fulfilled' });
+assert.equal(created.ok, true);
+assert.equal(created.deal.state, 'posted');
+assert.equal(created.deal.client, alice.walletId, 'client = 挂单钱包 walletId');
+assert.ok(created.deal.clientSig, 'client 签发布');
+const id = created.deal.id;
+assert.ok((await call('logideal_get_deal', { id })).deal.asset.sha256.length === 64);
+
+// D-22：同一钱包接自己的任务 → 一句话拒绝（钱包层拦截）
+const selfAccept = await call('logideal_accept_deal', { id, wallet: 'alice' });
+assert.equal(selfAccept.ok, false, 'same wallet cannot accept its own quest');
+assert.ok(selfAccept.error.includes('Create a second wallet'), 'self-dealing error names the next action');
+
+// bob 钱包接单（镜像进 bob 钱包 + heroSig）→ 证据 → settle 双签
+const accepted = await call('logideal_accept_deal', { id, wallet: 'bob' });
+assert.equal(accepted.deal.hero, bob.walletId);
+assert.ok(accepted.deal.heroSig, 'hero 签接单');
+assert.equal((await call('logideal_submit_evidence', { id, wallet: 'bob', content: 'received. fulfilled.' })).ok, true);
+const settled = await call('logideal_settle', { id, wallet: 'bob' });
+assert.equal(settled.deal.state, 'settled');
+assert.equal(settled.deal.record.real, true, '双签齐全 → real=true 已核实');
+assert.equal(settled.deal.record.realLabel, '已核实');
+assert.ok(settled.deal.record.settleConfirmedSig.client && settled.deal.record.settleConfirmedSig.hero, 'settleConfirmedSig both sides');
+assert.ok(String(settled.next).includes('logideal_download'), 'settle tells the agent how to claim the money');
+
+// 3.5 D-21 manual：MCP 透传 outcome/reason（party 缺省 = 当前钱包；成功路径 + 非当事方被拒）
+const dM = await call('logideal_create_deal', { wallet: 'alice', title: 'MCP手动任务', filePath: join(root, 'coins.png'), faceValue: '9 图片币' });
+await call('logideal_accept_deal', { id: dM.deal.id, wallet: 'bob' });
+const manualOk = await call('logideal_settle', { id: dM.deal.id, wallet: 'alice', adjudicator: 'manual', outcome: 'release', reason: 'looks good' });
+assert.equal(manualOk.deal.state, 'settled', 'MCP manual release → settled');
+assert.equal(manualOk.deal.verdict.adjudicator, `manual:${alice.walletId}`, 'MCP manual verdict names the party wallet');
+assert.equal(manualOk.deal.record.real, true, 'manual release with both wallet signers verifies');
+const dBad = await call('logideal_create_deal', { wallet: 'alice', title: 'MCP越权手动', filePath: join(root, 'coins.png'), faceValue: '1 图片币' });
+const manualBad = await call('logideal_settle', { id: dBad.deal.id, wallet: 'alice', adjudicator: 'manual', outcome: 'release', party: 'evil' });
+assert.equal(manualBad.ok, false, 'non-party manual rejected via MCP');
+assert.ok(String(manualBad.error).includes('only a deal party'), 'one-line rejection');
+
+// 3.5b D-56 期限：创建 → 交付 → 异议 → 复核；以及到期自动确认
+{
+  const nowMs = Date.now();
+  const mk = () => ({
+    acceptBy: new Date(nowMs + 3600 * 1000).toISOString(),
+    deliverBy: new Date(nowMs + 2 * 3600 * 1000).toISOString(),
+    reviewSec: 1, objectionSec: 3600, deliveryGraceSec: 86400, autoConfirm: true,
+  });
+  const dDl = await call('logideal_create_deal', {
+    wallet: 'alice', title: 'MCP期限任务', filePath: join(root, 'coins.png'), faceValue: '3 图片币', deadlines: mk(),
+  });
+  assert.ok(dDl.deal.deadlines, 'D-56: deadlines accepted by MCP create');
+  assert.equal(dDl.deal.deadline.kind, 'accept', 'D-56: posted deal watches acceptBy');
+  await call('logideal_accept_deal', { id: dDl.deal.id, wallet: 'bob' });
+  const delivered = await call('logideal_deliver_deal', { id: dDl.deal.id, wallet: 'bob', note: 'MCP 已交付' });
+  assert.equal(delivered.deal.deadline.kind, 'review', 'D-56: delivery starts the review window');
+  const obj = await call('logideal_object_deal', { id: dDl.deal.id, wallet: 'alice', reason: 'MCP 异议：内容不对' });
+  assert.equal(obj.deal.state, 'adjudicating', 'D-56: objection moves to adjudicating');
+  const reviewed = await call('logideal_settle', { id: dDl.deal.id, wallet: 'alice', adjudicator: 'manual', outcome: 'release', reason: '复核放行' });
+  assert.equal(reviewed.deal.record.dispute.reason, 'MCP 异议：内容不对', 'D-56: record carries the dispute');
+
+  const dAc = await call('logideal_create_deal', {
+    wallet: 'alice', title: 'MCP自动确认', filePath: join(root, 'coins.png'), faceValue: '1 图片币', deadlines: mk(),
+  });
+  await call('logideal_accept_deal', { id: dAc.deal.id, wallet: 'bob' });
+  await call('logideal_deliver_deal', { id: dAc.deal.id, wallet: 'bob' });
+  const early = await call('logideal_auto_confirm', { id: dAc.deal.id, wallet: 'alice' });
+  assert.equal(early.ok, false, 'D-56: auto-confirm before the review deadline is refused');
+  assert.ok(String(early.error).includes('not expired'), 'D-56: one-line not-expired error');
+  await new Promise((r) => setTimeout(r, 1100));
+  const auto = await call('logideal_auto_confirm', { id: dAc.deal.id, wallet: 'alice' });
+  assert.equal(auto.deal.state, 'settled', 'D-56: auto-confirm after the review deadline');
+  assert.equal(auto.deal.record.autoConfirmed, true, 'D-56: record is marked autoConfirmed');
+}
+
+// 3.6 D-23 测试任务：test:true → record.real 恒 false「测试」
+const dT = await call('logideal_create_deal', { wallet: 'alice', title: 'MCP测试任务', filePath: join(root, 'coins.png'), faceValue: '5 图片币', test: true });
+assert.equal(dT.deal.test, true);
+await call('logideal_accept_deal', { id: dT.deal.id, wallet: 'bob' });
+await call('logideal_submit_evidence', { id: dT.deal.id, wallet: 'bob', content: 'fulfilled' });
+const testSettled = await call('logideal_settle', { id: dT.deal.id, wallet: 'bob' });
+assert.equal(testSettled.deal.record.real, false, 'test quest real 恒 false');
+assert.equal(testSettled.deal.record.realLabel, '测试');
+
+// 3.7 缺省 wallet = 默认钱包（config.json 显式记住；第一个钱包 alice）
+const defaultDeal = await call('logideal_create_deal', { title: 'MCP默认钱包任务', filePath: join(root, 'coins.png'), faceValue: '2 图片币' });
+assert.equal(defaultDeal.ok, true, 'omitted wallet falls back to default wallet');
+assert.equal(defaultDeal.deal.client, alice.walletId, 'default wallet = the explicitly remembered wallet (not lexicographic)');
+// 4. get_deal 读回 recordHash（record 存在且哈希锁定；faceValue 代替 price）
+const detail = await call('logideal_get_deal', { id });
+assert.equal(detail.ok, true);
+assert.equal(detail.deal.state, 'settled');
+assert.ok(detail.deal.record, 'record generated');
+assert.equal(detail.deal.record.faceValue, '100 图片币', 'faceValue in record');
+assert.ok(!('price' in detail.deal.record) && !('currency' in detail.deal.record), 'no legacy fields in record');
+assert.ok(detail.deal.recordHash, 'recordHash present');
+assert.equal(detail.deal.walletName, 'alice', 'deal annotated with posting wallet name');
+
+// 5. 错误路径：不存在的 id 返回错误包络（一句话，无堆栈）
+const bad = await call('logideal_get_deal', { id: 'deal_none' });
+assert.equal(bad.ok, false);
+assert.ok(typeof bad.error === 'string' && bad.error.includes('not found') && !bad.error.includes('\n'));
+// 5b. §10 第 3 步：只读核验在联网前就拒绝测试网地址；未知观察者也一句话拒绝
+const badAddr = await call('logideal_verify_payment', { address: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', txid: 'aa'.repeat(32), amount: '1' });
+assert.equal(badAddr.ok, false);
+assert.ok(badAddr.error.includes('not a Bitcoin mainnet address'), 'testnet address refused before any network call');
+const noObserver = await call('logideal_verify_payment', { observer: 'nope', address: '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', txid: 'aa'.repeat(32), amount: '1' });
+assert.equal(noObserver.ok, false);
+assert.ok(noObserver.error.includes('observer not found'), 'unknown observer is refused');
+// 5c. 地址归属证明：挑战串带域分离；单钥之外的地址在验证前就拒绝
+const chal = await call('logideal_verify_address', { action: 'challenge', dealId: 'deal_1', address: '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', nonce: 'n-1' });
+assert.equal(chal.ok, true);
+assert.match(chal.challenge, /^logideal\/address-proof@1\|deal:deal_1\|address:1BoatSLRHtKNngkdXEeobR76b53LETtpyT\|nonce:n-1$/);
+const scriptAddr = await call('logideal_verify_address', { action: 'verify', address: '3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy', pubkey: '02' + '11'.repeat(32), signature: '30'.repeat(8), challenge: 'logideal/address-proof@1|deal:d|address:3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy|nonce:n' });
+assert.equal(scriptAddr.ok, false);
+assert.ok(scriptAddr.error.includes('p2pkh/p2wpkh only'), 'script-level addresses need script-level proofs');
+
+// 6. T2.1c filePath 校验：目录 / 不存在 / 相对路径 / 网络路径 全部拒绝
+const dirCheck = await call('logideal_create_deal', { wallet: 'alice', title: 'x', filePath: root, faceValue: '1' });
+assert.ok(!dirCheck.ok && dirCheck.error.includes('not a file'));
+const missCheck = await call('logideal_create_deal', { wallet: 'alice', title: 'x', filePath: join(root, 'nope.jpg'), faceValue: '1' });
+assert.ok(!missCheck.ok && missCheck.error.includes('not found'));
+const relCheck = await call('logideal_create_deal', { wallet: 'alice', title: 'x', filePath: 'coins.png', faceValue: '1' });
+assert.ok(!relCheck.ok && relCheck.error.includes('absolute'));
+const uncCheck = await call('logideal_create_deal', { wallet: 'alice', title: 'x', filePath: '\\\\server\\share\\f.jpg', faceValue: '1' });
+assert.ok(!uncCheck.ok && uncCheck.error.includes('network'));
+
+// 7. connectors 工具：register -> list -> deny（per-wallet 注册表）
+assert.equal((await call('logideal_connectors', { wallet: 'alice', action: 'register', id: 'c1', name: 'Connector One' })).ok, true);
+assert.ok((await call('logideal_connectors', { wallet: 'alice', action: 'list' })).connectors.connectors.c1);
+assert.equal((await call('logideal_connectors', { wallet: 'alice', action: 'deny', id: 'c1', reason: 'test' })).ok, true);
+
+// ===== 8. QA-2026-11-13 四个 P1 最小复现验证 =====
+
+// 8a. P1-1：settle 失败（裁决器已注册但 API 不可达）→ 状态回滚 accepted → 立即可重试
+const dR = await call('logideal_create_deal', { wallet: 'alice', title: 'rollback-repro', filePath: join(root, 'coins.png'), faceValue: '2 图片币' });
+assert.equal(dR.ok, true);
+const rid = dR.deal.id;
+await call('logideal_accept_deal', { id: rid, wallet: 'bob' });
+await call('logideal_submit_evidence', { id: rid, wallet: 'bob', content: 'fulfilled' });
+const fail1 = await call('logideal_settle', { id: rid, wallet: 'alice', adjudicator: 'ai' });
+assert.equal(fail1.ok, false, 'settle via unreachable AI adjudicator must fail');
+assert.ok(!String(fail1.error).includes('adjudicator not found'), 'AI failure is not misreported as "not found"');
+assert.equal((await call('logideal_get_deal', { id: rid })).deal.state, 'accepted', 'failed settle rolled back to accepted (not stuck adjudicating)');
+const retry = await call('logideal_settle', { id: rid, wallet: 'alice', adjudicator: 'mock' });
+assert.equal(retry.ok, true, 'failed deal is immediately settleable again');
+assert.equal(retry.deal.state, 'settled');
+// 未注册裁决器：校验前置，'adjudicating' 永不落盘
+const dU = await call('logideal_create_deal', { wallet: 'alice', title: 'unreg-repro', filePath: join(root, 'coins.png'), faceValue: '1 图片币' });
+await call('logideal_accept_deal', { id: dU.deal.id, wallet: 'bob' });
+const fail2 = await call('logideal_settle', { id: dU.deal.id, wallet: 'alice', adjudicator: 'nope' });
+assert.equal(fail2.ok, false);
+assert.ok(fail2.error.includes('adjudicator not found'), 'unregistered adjudicator named in error');
+assert.equal((await call('logideal_get_deal', { id: dU.deal.id })).deal.state, 'accepted', 'adjudicator check happens before any state write');
+
+// 8a-2. 失败裁决路径：无 fulfilled 证据 → failed（阅后即焚）
+const dF = await call('logideal_create_deal', { wallet: 'alice', title: 'fail-path', filePath: join(root, 'coins.png'), faceValue: '3 图片币' });
+await call('logideal_accept_deal', { id: dF.deal.id, wallet: 'bob' });
+await call('logideal_submit_evidence', { id: dF.deal.id, wallet: 'alice', content: 'no luck' });
+const failPath = await call('logideal_settle', { id: dF.deal.id, wallet: 'alice' });
+assert.equal(failPath.deal.state, 'failed', 'refund verdict → failed');
+assert.equal(failPath.deal.evidence.length, 0, 'evidence burned (read-once)');
+assert.ok((failPath.deal.log || []).some((l) => l.event === 'evidence burned'), 'log records burn without content');
+
+// 8b. P1-2：第二进程对同一钱包数据目录写盘 → 已结算单不消失；get() 内存 miss 回查磁盘
+const srcUrl = pathToFileURL(join(process.cwd(), 'src', 'index.js')).href;
+const workerCode = `
+import { DealStore, postQuest, acceptQuest, submitEvidence, settleQuest } from '${srcUrl}';
+const store = new DealStore(${JSON.stringify(alice.dir)});
+const d = await postQuest(store, { client: ${JSON.stringify(alice.walletId)}, title: 'second-process', filePath: ${JSON.stringify(join(root, 'coins.png'))}, faceValue: '7 图片币', terms: 'fulfilled' });
+acceptQuest(store, d.id, ${JSON.stringify(bob.walletId)});
+submitEvidence(store, d.id, ${JSON.stringify(bob.walletId)}, 'fulfilled');
+await settleQuest(store, d.id, 'mock');
+process.stdout.write(d.id);
+`;
+const runNode = (code) =>
+  new Promise((res, rej) => {
+    const p = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: process.cwd() });
+    let out = '';
+    p.stdout.on('data', (c) => (out += c));
+    p.stderr.on('data', (c) => process.stderr.write(c));
+    p.on('close', (x) => (x === 0 ? res(out) : rej(new Error('worker exited ' + x))));
+    p.on('error', rej);
+  });
+const workerId = (await runNode(workerCode)).trim();
+assert.ok(workerId.startsWith('deal_'), 'second process created its own quest');
+const diskGet = await call('logideal_get_deal', { id: workerId });
+assert.equal(diskGet.deal.state, 'settled', 'get() falls back to disk for quests written by another process');
+// 父进程再触发一次 persist（全量写盘）：第二进程已结算的单不得被覆盖删除
+const dAfter = await call('logideal_create_deal', { wallet: 'alice', title: 'after-worker', filePath: join(root, 'coins.png'), faceValue: '1 图片币' });
+assert.equal(dAfter.ok, true);
+assert.equal((await call('logideal_get_deal', { id })).deal.state, 'settled', 'first process settled quest survives');
+assert.equal((await call('logideal_get_deal', { id: workerId })).deal.state, 'settled', 'second process settled quest survives a cross-process persist');
+
+// 8c. P1-3：同毫秒 8 进程并发 newId → 全不撞（旧实现 10 连发撞 3 对）
+const dealUrl = pathToFileURL(join(process.cwd(), 'src', 'deal.js')).href;
+const ids = (await Promise.all(Array.from({ length: 8 }, () => runNode(`import { newId } from '${dealUrl}'; process.stdout.write(newId());`)))).map((s) => s.trim());
+assert.equal(new Set(ids).size, 8, 'same-millisecond multi-process ids must all be unique');
+
+// 8d. P1-4 / P2-1 / P2-2：accept 校验（缺失/空串/纯空格/数字/自接/顶替）
+const dA = await call('logideal_create_deal', { wallet: 'alice', title: 'accept-guard', filePath: join(root, 'coins.png'), faceValue: '1 图片币' });
+const aid = dA.deal.id;
+// hero 是钱包身份证（D-23）：未知/空白 wallet 一律拒绝；缺省 wallet = 默认钱包；同一钱包（alice）接单被钱包层拦截
+assert.ok(!(await call('logideal_accept_deal', { id: aid, wallet: 'nosuchwallet' })).ok, 'unknown wallet rejected');
+assert.ok(!(await call('logideal_accept_deal', { id: aid, wallet: '   ' })).ok, 'whitespace wallet rejected (not found)');
+assert.equal((await call('logideal_get_deal', { id: aid })).deal.hero, null, 'no rejected accept polluted the hero field');
+// 缺省 wallet = 默认钱包（显式记住的 alice；恰好是挂单方 → 自接被拒，正好验证两层保护）
+const byDefault = await call('logideal_accept_deal', { id: aid });
+assert.equal(byDefault.ok, false, 'default wallet IS the client → self-dealing rejected (D-22)');
+assert.ok(byDefault.error.includes('Create a second wallet'), 'self-dealing error names the next action');
+await call('logideal_refund', { id: aid, wallet: 'alice' }); // 清场：转为 failed
+const aid2 = (await call('logideal_create_deal', { wallet: 'alice', title: 'accept-guard-2', filePath: join(root, 'coins.png'), faceValue: '1 图片币' })).deal.id;
+assert.ok(!(await call('logideal_accept_deal', { id: aid2, wallet: 'alice' })).ok, 'hero === client wallet rejected (D-22)');
+assert.equal((await call('logideal_get_deal', { id: aid2 })).deal.hero, null, 'no rejected accept polluted the hero field');
+assert.equal((await call('logideal_accept_deal', { id: aid2, wallet: 'bob' })).deal.hero, bob.walletId);
+const steal = await call('logideal_accept_deal', { id: aid2, wallet: 'alice' });
+assert.equal(steal.ok, false, 'third party cannot replace hero');
+assert.ok(steal.error.includes('not posted') || steal.error.includes('already accepted'), 'rejection names the reason (state already past posted)');
+assert.equal(typeof steal.error, 'string');
+assert.equal((await call('logideal_get_deal', { id: aid2 })).deal.hero, bob.walletId);
+
+// ===== 9. QA-P2/P3 收尾探针 =====
+
+// 9a. P3-2：list_deals state 白名单（新状态机）
+const badState = await call('logideal_list_deals', { state: 'nope' });
+assert.equal(badState.ok, false, 'invalid state filter rejected');
+assert.ok(badState.error.includes('invalid state filter'), 'one-line error for invalid state');
+const postedOnly = await call('logideal_list_deals', { state: 'posted' });
+assert.ok(postedOnly.ok && postedOnly.deals.every((d) => d.state === 'posted'));
+const settledOnly = await call('logideal_list_deals', { state: 'settled' });
+assert.ok(settledOnly.ok && settledOnly.deals.every((d) => d.state === 'settled'), 'aggregate board includes settled quests');
+
+// 9b. P3-4：deny 未注册 connector 报错（幽灵拉黑消失）
+const ghost = await call('logideal_connectors', { wallet: 'alice', action: 'deny', id: 'ghost-conn', reason: 'x' });
+assert.equal(ghost.ok, false, 'deny unregistered connector rejected');
+assert.ok(ghost.error.includes('not registered'));
+
+// 9c. P3-3：协议收紧（缺/错 jsonrpc → -32600；批量数组 → -32600；id String 化回显）
+const r1 = await rawSend(500, JSON.stringify({ id: 500, method: 'ping' }));
+assert.equal(r1.error.code, -32600, 'missing jsonrpc -> -32600');
+const r2 = await rawSend(501, JSON.stringify({ jsonrpc: '1.0', id: 501, method: 'ping' }));
+assert.equal(r2.error.code, -32600, 'wrong jsonrpc -> -32600');
+const r3 = await rawSendNull(JSON.stringify([{ jsonrpc: '2.0', id: 502, method: 'ping' }]));
+assert.equal(r3.error.code, -32600, 'batch array -> -32600');
+const r4 = await rawSend(String(JSON.parse('12345678901234567890')), '{"jsonrpc":"2.0","id":12345678901234567890,"method":"ping"}');
+assert.equal(typeof r4.id, 'string', 'id echoed back as string (no precision round-trip as number)');
+const r5 = await rawSendNull('42');
+assert.equal(r5.error.code, -32600, 'non-object request -> -32600');
+
+// ===== 10. D-35：钱包管理工具、base64 入金、结算后的取钱出口 =====
+const createdWallet = await call('logideal_wallet', { action: 'create', name: 'carol' });
+assert.equal(createdWallet.ok, true, 'logideal_wallet create works');
+const carolId = createdWallet.wallet.walletId;
+const wl = await call('logideal_wallet', { action: 'list' });
+assert.equal(wl.wallets.length, 3, 'wallet list sees the new wallet');
+assert.equal(wl.defaultWallet, alice.walletId, 'creating a wallet does not steal the default');
+const renamedW = await call('logideal_wallet', { action: 'rename', wallet: 'carol', name: 'carol2' });
+assert.equal(renamedW.wallet.name, 'carol2', 'rename changes only the label');
+assert.equal(renamedW.wallet.walletId, carolId, 'wallet id never changes on rename');
+const defSet = await call('logideal_wallet', { action: 'default', wallet: 'carol2' });
+assert.equal(defSet.defaultWallet, carolId, 'default can be switched explicitly');
+await call('logideal_wallet', { action: 'default', wallet: 'alice' });
+
+// 安全模型：非当事方钱包不能触发结算（状态必须保持不变）
+const dNP = await call('logideal_create_deal', { wallet: 'alice', title: '非当事方结算防护', filePath: join(root, 'coins.png'), faceValue: '1 图片币' });
+await call('logideal_accept_deal', { id: dNP.deal.id, wallet: 'bob' });
+const npSettle = await call('logideal_settle', { id: dNP.deal.id, wallet: 'carol2' });
+assert.equal(npSettle.ok, false, 'a non-party wallet cannot settle');
+assert.ok(String(npSettle.error).includes('deal party'), 'the refusal names the party rule');
+assert.equal((await call('logideal_get_deal', { id: dNP.deal.id })).deal.state, 'accepted', 'rejected settle left state untouched');
+
+const rawB64 = 'mcp-base64-money';
+const b64 = Buffer.from(rawB64).toString('base64');
+const b64deal = await call('logideal_create_deal', { wallet: 'alice', title: 'base64-mcp', filename: 'mem.txt', contentBase64: b64, faceValue: '1' });
+assert.equal(b64deal.ok, true, 'create_deal accepts contentBase64 + filename');
+assert.equal(b64deal.deal.asset.name, 'mem.txt');
+assert.equal(b64deal.deal.asset.sha256, createHash('sha256').update(rawB64).digest('hex'), 'base64 sha256 matches the bytes');
+const bothModes = await call('logideal_create_deal', { wallet: 'alice', title: 'x', filePath: join(root, 'coins.png'), contentBase64: b64, filename: 'x', faceValue: '1' });
+assert.equal(bothModes.ok, false, 'filePath + contentBase64 rejected');
+
+const claim = await call('logideal_download', { id, party: 'bob' });
+assert.equal(claim.ok, true, 'logideal_download claims after settle (party by name)');
+assert.equal(claim.filename, 'coins.png');
+assert.ok(Buffer.from(claim.base64, 'base64').equals(readFileSync(join(root, 'coins.png'))), 'download bytes match the deposited money');
+const claimAgain = await call('logideal_download', { id, party: 'bob' });
+assert.equal(claimAgain.ok, false, 'second claim rejected (ciphertext burned)');
+const claimWrong = await call('logideal_download', { id, party: 'alice' });
+assert.equal(claimWrong.ok, false, 'client cannot claim a settled reward');
+
+child.kill();
+console.log('✅ MCP end-to-end passed (initialize/tools.list/trade flow/dual-sign real/test-flag/default-wallet/self-accept-blocked/recordHash/failed-burn/errors/path-guards/connectors + 4xP1 repro + protocol probes)');
+rmSync(root, { recursive: true, force: true });
+process.exit(0);

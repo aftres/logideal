@@ -1,0 +1,917 @@
+// LogiDeal v0.1 — quest state machine + JSON store（D-20 语义 + D-23 双持副本/双签/测试标记）
+// 委托方（村民 client 钱包）挂任务 + 存钱（加密资产入托管）→ 受托方（勇者 hero 钱包）接单执行并提交交易证据
+// → 钱包 AI 判：成功 settled（建记录 + 钱解密给勇者）/ 失败或超时 failed（阅后即焚 + 钱解密退回委托方）
+// D-23 账户层：client/hero = 钱包 walletId（认钱包不认人）；
+//   挂任务存挂单方钱包 store（client 签发布）→ 接单时 deal 镜像进受托方钱包 store（hero 签接单）
+//   → 此后证据/裁决状态更新同步写双方副本（先发起方、再对方；对方写失败标 sync-pending，不静默丢）
+//   → 结算 record：clientSig + heroSig + settleConfirmedSig（结算双方确认），双签齐全 = real=true「已核实」
+// 宪法四原则落地：结果确定(verdict 唯一)、流程确定(状态机)、责任确定(角色字段)、兜底确定(timeout 退还)
+import { escrow } from './escrow.js';
+import { getAdjudicator, propositionGate, AML_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_SHA256 } from './adjudicator.js';
+import { ConnectorRegistry } from './connector.js';
+import { getRail, railLock, railRelease, railRefund, railAfterAcceptSync, railFund, railVerifyExecution } from './rail.js';
+import { normalizeValue, releaseAmount } from './value.js';
+import { VERSION, PROTO_VERSION, compareVersions } from './version.js';
+import { identifyBuffer, normalizeClaim, inspectPreview } from './identify.js';
+import { sign as walletSign, verifyWithKey } from './wallet.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { join, basename } from 'node:path';
+
+export const STATES = ['posted', 'accepted', 'adjudicating', 'settled', 'failed'];
+
+// ===== 期限（D-56）：每条期限都进签名快照，单方改不了 =====
+// 设计取舍（2026-12-07 用户拍板）：
+//   - 自动放行 = 委托方自己的软件到期签放行；委托方关机就顺延，受托方不能强制。
+//   - 不允许延期；过期只能取消重挂。
+//   - 受托方超交付截止 → 委托方手动取消，另给 24 小时缓冲（防交付卡在途误退）。
+//   - 所有时间存 UTC ISO；界面显示本地时间。
+export const DEADLINE_LIMITS = {
+  acceptByMaxSec: 30 * 86400,      // 接单截止最远 30 天
+  deliverByMaxSec: 30 * 86400,     // 交付截止最远 30 天
+  reviewSecMin: 1,                 // 测试可用 1 秒；界面默认 48 小时
+  reviewSecMax: 7 * 86400,         // 确认期最长 7 天
+  objectionSecMin: 1,
+  objectionSecMax: 3 * 86400,      // 异议回应最长 3 天
+  deliveryGraceSec: 24 * 3600,     // 交付截止后的手动取消缓冲
+};
+
+function isoDate(v, name) {
+  const t = Date.parse(String(v ?? ''));
+  if (!Number.isFinite(t)) throw new Error(`${name} must be an ISO date/time`);
+  return new Date(t).toISOString();
+}
+
+// 接受三种输入：null（老流程，不启用期限）、{acceptBy, deliverBy, reviewSec, ...}。
+// acceptBy/deliverBy 是绝对时间；reviewSec/objectionSec 是“从交付/异议时刻起算”的秒数。
+export function normalizeDeadlines(input, now = new Date(), { allowPast = false } = {}) {
+  if (input == null) return null;
+  if (typeof input !== 'object' || Array.isArray(input)) throw new Error('deadlines must be an object');
+  const acceptBy = isoDate(input.acceptBy, 'deadlines.acceptBy');
+  const deliverBy = isoDate(input.deliverBy, 'deadlines.deliverBy');
+  const reviewSec = Number(input.reviewSec ?? 48 * 3600);
+  const objectionSec = Number(input.objectionSec ?? 24 * 3600);
+  const deliveryGraceSec = Number(input.deliveryGraceSec ?? DEADLINE_LIMITS.deliveryGraceSec);
+  const autoConfirm = input.autoConfirm == null ? true : !!input.autoConfirm;
+  const nowMs = now.getTime();
+  const acceptMs = Date.parse(acceptBy);
+  const deliverMs = Date.parse(deliverBy);
+  const maxMs = nowMs + DEADLINE_LIMITS.acceptByMaxSec * 1000;
+  if (!allowPast && acceptMs < nowMs) throw new Error('deadlines.acceptBy must be in the future');
+  if (deliverMs <= acceptMs) throw new Error('deadlines.deliverBy must be after deadlines.acceptBy');
+  if (acceptMs > maxMs) throw new Error('deadlines.acceptBy is too far in the future (max 30 days)');
+  if (deliverMs > maxMs) throw new Error('deadlines.deliverBy is too far in the future (max 30 days)');
+  if (!Number.isFinite(reviewSec) || reviewSec < DEADLINE_LIMITS.reviewSecMin || reviewSec > DEADLINE_LIMITS.reviewSecMax) {
+    throw new Error(`deadlines.reviewSec must be between ${DEADLINE_LIMITS.reviewSecMin} and ${DEADLINE_LIMITS.reviewSecMax} seconds (7 days)`);
+  }
+  if (!Number.isFinite(objectionSec) || objectionSec < DEADLINE_LIMITS.objectionSecMin || objectionSec > DEADLINE_LIMITS.objectionSecMax) {
+    throw new Error(`deadlines.objectionSec must be between ${DEADLINE_LIMITS.objectionSecMin} and ${DEADLINE_LIMITS.objectionSecMax} seconds (3 days)`);
+  }
+  if (!Number.isFinite(deliveryGraceSec) || deliveryGraceSec < 0 || deliveryGraceSec > DEADLINE_LIMITS.deliveryGraceSec) {
+    throw new Error(`deadlines.deliveryGraceSec must be between 0 and ${DEADLINE_LIMITS.deliveryGraceSec} seconds (24 hours)`);
+  }
+  return {
+    acceptBy,
+    deliverBy,
+    reviewSec: Math.floor(reviewSec),
+    objectionSec: Math.floor(objectionSec),
+    deliveryGraceSec: Math.floor(deliveryGraceSec),
+    autoConfirm,
+  };
+}
+
+// 到期检查：返回 { ok, deadline, kind }；不抛错，方便 UI/定时器统一判断。
+export function deadlineStatus(d, now = Date.now()) {
+  if (!d?.deadlines) return { ok: false, kind: null, deadline: null };
+  if (d.state === 'posted') {
+    const deadline = d.deadlines.acceptBy;
+    return { ok: now >= Date.parse(deadline), kind: 'accept', deadline };
+  }
+  if (d.state === 'accepted' && !d.delivery) {
+    const base = Date.parse(d.deadlines.deliverBy);
+    const deadline = new Date(base + (d.deadlines.deliveryGraceSec ?? 0) * 1000).toISOString();
+    return { ok: now >= Date.parse(deadline), kind: 'delivery', deadline, base: d.deadlines.deliverBy };
+  }
+  if (d.state === 'accepted' && d.delivery && d.review && !d.review.objection) {
+    return { ok: now >= Date.parse(d.review.deadline), kind: 'review', deadline: d.review.deadline };
+  }
+  return { ok: false, kind: null, deadline: null };
+}
+
+// ===== fs 繁忙/占用类错误净化（QA-P3-1）：短重试 → 仍失败则一句话，绝无本机路径/堆栈 =====
+const FS_BUSY = new Set(['EBUSY', 'EACCES', 'EPERM', 'EMFILE', 'ENFILE']);
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function friendlyFsError(e) {
+  return e && FS_BUSY.has(e.code) ? new Error(`escrow 写入繁忙，请重试 (${e.code})`) : e;
+}
+function fsRetry(run, times = 5) {
+  let last;
+  for (let i = 0; i < times; i++) {
+    try {
+      return run();
+    } catch (e) {
+      if (!FS_BUSY.has(e.code)) throw e;
+      last = e;
+      sleepSync(20 * (i + 1));
+    }
+  }
+  throw friendlyFsError(last);
+}
+
+export class DealStore {
+  constructor(root = join(process.cwd(), 'data')) {
+    this.root = root;
+    this.file = join(root, 'store.json');
+    mkdirSync(root, { recursive: true });
+    this.deals = this.readDisk();
+  }
+  // 磁盘读取：损坏/被占用 → 视为空（以内存为准），不让 server 因此拒启
+  readDisk() {
+    try {
+      return existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {};
+    } catch {
+      return {};
+    }
+  }
+  // persist（QA-P1-2）：先重读磁盘合并——磁盘有而内存没有的 deal 保留（他人进程已结算的单不被
+  // 全量覆写删除），同 id 以内存版本为准；再 tmp 文件 + rename 原子替换（防写一半损坏）
+  persist() {
+    const disk = this.readDisk();
+    for (const [id, d] of Object.entries(disk)) {
+      if (!(id in this.deals)) this.deals[id] = d;
+    }
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    fsRetry(() => writeFileSync(tmp, JSON.stringify(this.deals, null, 2)));
+    fsRetry(() => renameSync(tmp, this.file));
+  }
+  get(id) {
+    // 内存 miss 时回查磁盘（QA-P1-2）：他人进程新写入的单立即可见
+    const d = this.deals[id] ?? this.readDisk()[id];
+    if (!d) throw new Error(`deal not found: ${id}`);
+    // D-57：新软件自动接手旧单。只记迁移日志；签名快照和记录里的原版本号保持不动，
+    // 这样旧单的 clientSig/heroSig 仍然有效，新旧两台机器算出的 recordHash 也一致。
+    if (d.appVersion && compareVersions(d.appVersion, VERSION) < 0 && d.migratedTo !== VERSION) {
+      d.migratedTo = VERSION;
+      d.migratedAt = new Date().toISOString();
+      d.log = Array.isArray(d.log) ? d.log : [];
+      d.log.push({ at: d.migratedAt, event: 'version-migrated', from: d.appVersion, to: VERSION });
+      // D-57：迁移标记立即落盘，不是只在内存里的一次性日志；下次启动/另一个进程也能看到
+      // “这张单已被新版本接手”。原 appVersion、签名快照和记录形状都不改。
+      this.deals[id] = d;
+      this.persist();
+    }
+    return (this.deals[id] = d);
+  }
+  list() {
+    return Object.values(this.deals);
+  }
+}
+
+let seq = 0;
+export function newId() {
+  // QA-P1-3：毫秒+seq 跨进程同毫秒必撞 → 追加 crypto 随机后缀，跨进程也不撞
+  return `deal_${Date.now().toString(36)}_${(seq++).toString(36)}_${randomBytes(4).toString('hex')}`;
+}
+
+// 参数单一卡口（QA-P2-3）：client/title/faceValue 非空字符串（trim）、timeoutSec 有限 number >0。
+// 校验只放在 deal.js 一处，REST/MCP 两个外壳自动共享。
+function reqNonEmptyString(v, name) {
+  if (typeof v !== 'string' || v.trim() === '') throw new Error(`${name} must be a non-empty string`);
+  return v.trim();
+}
+
+// D-45 / D-57：版本只决定“谁有资格开始新交易”，不决定“旧合约能不能履行”。
+// 单子的本质是双方签过的合约文本；新软件自动接手旧单，旧单按它自己的条款和记录形状走完。
+// 反过来不行：旧软件看不懂新单（协议/版本更新），必须拒绝，绝不能用旧规则去执行新规则下的单子。
+function assertTradable(d) {
+  const proto = d.proto ?? 0;
+  if (proto > PROTO_VERSION) {
+    throw new Error(
+      `这单是用更新的协议（${proto}；本机 ${PROTO_VERSION}）创建的。`
+      + ' 请先升级本机软件，否则不能继续交易。',
+    );
+  }
+  const app = d.appVersion ?? null;
+  if (app && compareVersions(app, VERSION) > 0) {
+    throw new Error(
+      `这单是用更新的版本（${app}；本机 ${VERSION}）创建的。`
+      + ' 请先升级本机软件，否则不能继续交易。',
+    );
+  }
+  // 同版本或更旧的单子：允许继续。旧单由新软件接手完成，原签名与记录形状不变。
+}
+
+// ===== 签名快照（D-23）：签名对象 = 双方都可复算的规范化 deal 子集 =====
+// 只取不随流程变化的身份/内容字段（log/证据/verdict/record 均在签名后才产生或变化），
+// 保证 clientSig（发布时）/ heroSig（接单时）/ 验签任意时刻都能逐字节重建同一 payload。
+export function dealSnapshot(d) {
+  return {
+    id: d.id,
+    title: d.title,
+    client: d.client,
+    hero: d.hero ?? null,
+    designatedHero: d.designatedHero ?? null,
+    asset: d.asset,
+    faceValue: d.faceValue,
+    value: d.value ?? normalizeValue(null), // D-44：结构化面值同样进签名快照，改不了
+    terms: d.terms,
+    timeoutSec: d.timeoutSec,
+    // D-56/D-57：只有带期限的新单才把 deadlines 放进签名快照。旧单没有这个字段，
+    // 这样旧单的 clientSig/heroSig（签名时也没有 deadlines）仍然能逐字复算通过。
+    ...(d.deadlines ? { deadlines: d.deadlines } : {}),
+    connector: d.connector ?? null,
+    test: !!d.test,
+    proto: d.proto ?? 0,            // D-45：签名时就把协议版本钉住
+    appVersion: d.appVersion ?? null,
+    state: d.state,
+    createdAt: d.createdAt,
+  };
+}
+
+// ===== 双持副本同步（D-23 真实性核心）：先写发起方（primaryStore），再写对方副本 =====
+// 对方写失败 → 发起方保留并标 sync-pending（不静默丢，待人工/后续同步）
+function syncMirrors(primaryStore, deal, mirrors = []) {
+  for (const m of mirrors) {
+    if (!m || m === primaryStore) continue;
+    try {
+      m.deals[deal.id] = JSON.parse(JSON.stringify(deal)); // 镜像复制（同一 deal id）
+      m.persist();
+    } catch {
+      deal.syncPending = true;
+      deal.log.push({ at: new Date().toISOString(), event: 'mirror sync failed (sync-pending)', by: 'wallet' });
+    }
+  }
+}
+
+// ===== 阅后即焚（failed 收尾）：证据内容清空，log 不留任何内容 =====
+// 密文删除时机：推迟到委托方经 download 端点取回退款之后（api.js 内执行）——
+// 若在 failed 即删密文，钱将无法解密退回委托方（D-20 ④ 优先）；取回即焚 = 托管随之终结
+function burnAndFail(store, d, by, mirrors = []) {
+  d.evidence = []; // 阅后即焚：证据内容清空
+  d.hearing = null; // D-32：追问记录同样是交易材料，失败时一并清空（不进 record）
+  d.state = 'failed';
+  d.log.push({ at: new Date().toISOString(), event: 'evidence burned', by: 'wallet' });
+  d.log.push({ at: new Date().toISOString(), event: 'failed', by });
+  syncMirrors(store, d, mirrors); // 失败状态/焚毁同样同步双方副本
+  store.persist();
+}
+
+// client（委托方/村民钱包）挂任务：存钱即加密 intake，只公开 sha256；可选经第三方 connector 发起（三道闸校验）
+// contentBuffer（base64 解码后的字节）与 filePath 二选一（互斥校验在 api.js 层），
+// 内存字节走 escrow.intakeBuffer，与路径 intake 复用同一条 escrow 逻辑。
+// D-23：client = 挂单钱包的 walletId；signer = 挂单钱包（有则 client 签发布，log 记 clientSig）；test = 测试任务标记
+export async function postQuest(store, { client, title, terms = '', faceValue, value = null, timeoutSec = 86400, deadlines = null, filePath, contentBuffer = null, filename = null, connector = null, connectors = null, test = false, signer = null, designatedHero = null, rail = 'file', previewPath = null, previewBuffer = null, claim = null }) {
+  client = reqNonEmptyString(client, 'client');
+  title = reqNonEmptyString(title, 'title');
+  faceValue = reqNonEmptyString(faceValue, 'faceValue'); // 面值 = 委托方自定义声明字符串（v0.1 不验证）
+  value = normalizeValue(value); // D-44：机器算的结构化面值（老调用不传 → file/1，与"托管一份文件"的事实一致）
+  // D-30：指定受托方（可选）。挂单时锁定，只有该钱包能承接；空 = 公开挂单。
+  const reserved = designatedHero == null ? null : String(designatedHero).trim();
+  if (reserved === '') throw new Error('designatedHero must be a wallet id or omitted (empty string is ambiguous)');
+  if (reserved && reserved === client) throw new Error('designatedHero must be a different wallet than the client (a wallet cannot hire itself)');
+  timeoutSec = timeoutSec == null ? 86400 : Number(timeoutSec);
+  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) throw new Error('timeoutSec must be a finite number > 0 (Infinity/NaN/0 forbidden)');
+  // D-56：期限是可选的新流程；不传 = 老流程（只有 timeoutSec 兜底退款，没有自动确认）。
+  const createdAt = new Date().toISOString();
+  const normalizedDeadlines = normalizeDeadlines(deadlines, new Date(createdAt));
+  if (normalizedDeadlines) {
+    // timeoutSec 继续保留给老代码/老客户端看；新逻辑只认 deadlines。
+    timeoutSec = Math.max(1, Math.floor((Date.parse(normalizedDeadlines.deliverBy) - Date.parse(createdAt)) / 1000));
+  }
+  (connectors ?? new ConnectorRegistry(store.root)).assertAllowed(connector);
+  // D-40：资产轨道。未注册的名字直接拒，绝不落单——否则放行那一刻才发现轨道不存在。
+  const railName = String(rail || 'file');
+  const railImpl = getRail(railName);
+  const railCaps = railImpl.capabilities();
+  // D-52：币类轨道不需要上传文件（钱在链上）；其余轨道仍然必须托管一份钱文件。
+  const assetless = railCaps.requiresAsset === false;
+  let asset = null;
+  if (assetless) {
+    if (value.kind !== 'coin') throw new Error(`rail ${railName} needs value.kind="coin" (got ${value.kind})`);
+    if (filePath != null || contentBuffer != null) {
+      throw new Error(`rail ${railName} does not take a file; deposit the coin into the 2-of-2 address instead`);
+    }
+    if (previewPath != null || previewBuffer != null || claim != null) {
+      throw new Error(`rail ${railName} does not take file previews or claims`);
+    }
+  } else {
+  try {
+    // D-46：识别在加密之前，且只读一次文件（识别与 escrow 共用同一份字节）。
+    const bytes = contentBuffer != null ? Buffer.from(contentBuffer) : readFileSync(filePath);
+    const info = identifyBuffer(bytes);
+    const sourceSha = createHash('sha256').update(bytes).digest('hex');
+    // 语义声明与预览也在这里校验：任何一条不合法 → 直接拒，绝不留半张单/孤儿密文。
+    const declared = normalizeClaim(claim);
+    if (previewPath != null && previewBuffer != null) {
+      throw new Error('previewPath and previewBuffer are mutually exclusive');
+    }
+    const previewBytes = previewBuffer != null
+      ? Buffer.from(previewBuffer)
+      : (previewPath != null ? readFileSync(previewPath) : null);
+    const preview = previewBytes ? inspectPreview(previewBytes, sourceSha) : null;
+    if (preview && preview.sha256 === sourceSha) {
+      throw new Error('preview cannot be the asset itself (the thumbnail must be a derived image, not the original)');
+    }
+    const name = contentBuffer != null ? (filename || 'file') : basename(filePath);
+    asset = escrow.intakeBuffer(store.root, name, bytes);
+    asset = { ...asset, mime: info.mime, mimeFrom: info.mimeFrom, image: info.image };
+    if (declared) asset.claim = declared; // ⚠️ 声明，不是核实过的事实
+    // 缩略图是公开摘要的一部分：随卡片走，所以内嵌 base64；原件仍然只在本机加密。
+    if (preview) asset.preview = { ...preview, dataB64: previewBytes.toString('base64') };
+  } catch (e) {
+    throw friendlyFsError(e);
+  }
+  }
+  const id = newId();
+  const deal = {
+    id,
+    title,
+    client,            // 委托方钱包 walletId（D-23：认钱包不认人；名字看钱包 profile）
+    hero: null,        // 受托方钱包 walletId，accept 时填
+    designatedHero: reserved, // D-30：指定受托方（null = 公开挂单）；只有该钱包能承接
+    asset,             // 钱文件 {kind:'file', name, sha256, size, ref}——进托管的只有钱，存入即加密；
+                       // ref = 本笔任务自己的密文文件名（T9.9：同 sha256 可多次封印，独立开印，burn 不串号）
+    faceValue,         // 委托方声明的面值（如 "100 图片币"），人看；v0.1 未验证
+    value,             // D-44：结构化面值 {kind, amount, unit, minConf}——判决与轨道只认这个
+    terms,             // 判定标准（自然语言或结构化文本）
+    timeoutSec,
+    deadlines: normalizedDeadlines, // D-56：接单/交付/确认期；null = 老流程
+    acceptedAt: null,
+    delivery: null,    // { at, by, note, cardSig? }：受托方点“已交付”后写入
+    review: null,      // { startedAt, deadline, objection, autoReleasedAt }：确认期
+    connector,         // 第三方对接方 id（NFT-SPEC §5 三道闸管控）
+    rail: railName,    // D-40：资产轨道（file / manual / 插件）。放行时只认这一条轨道
+    proto: PROTO_VERSION, // D-45：创建这单时的交易协议版本
+    appVersion: VERSION,  // 具体构建版本；与本机不一致 → 只读，不许交易
+    test: !!test,      // D-23 测试任务：record.real 恒 false，不计信誉
+    state: 'posted',
+    evidence: [],      // 双方提交的交易证据
+    verdict: null,
+    createdAt,
+    log: [],
+  };
+  if (signer) deal.clientSig = walletSign(signer, dealSnapshot(deal)); // client 签发布（对快照）
+  // D-40：挂单即锁。轨道若拒绝，整单不落盘（不留下"挂了但锁不上"的半成品）。
+  deal.railLock = await railLock(railName, { deal, store });
+  deal.log.push({ at: deal.createdAt, event: 'posted', by: client, ...(deal.clientSig ? { sig: deal.clientSig } : {}) });
+  store.deals[id] = deal;
+  store.persist();
+  return deal;
+}
+
+// hero（勇者钱包）接单：责任确定——hero 字段写入即视为接受全部条款（QA-P1-4/P2-1/P2-2 三重校验，T3.5d 强度）
+// D-23：接单时 deal 镜像复制进受托方钱包 store（mirrors=[hero 钱包 store]），hero 签接单（heroSig）；
+// 同一钱包不能接自己挂的任务（hero walletId === client → 一句话拒绝，D-22 自卖自买在钱包层拦截）
+export function acceptQuest(store, id, hero, opts = {}) {
+  const { signer = null, mirrors = [] } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'posted') throw new Error(`deal ${id} not posted`);
+  if (d.hero != null) throw new Error(`deal ${id} already accepted by ${d.hero} (hero cannot be replaced)`); // 偷单：第三方不得顶替
+  // D-56：接单截止/交付截止都是委托方签过的条款，过期不能再接。
+  if (d.deadlines) {
+    const now = Date.now();
+    if (now > Date.parse(d.deadlines.acceptBy)) throw new Error('接单截止已过：这张委托已不能再接');
+    if (now >= Date.parse(d.deadlines.deliverBy)) throw new Error('交付截止已过：这张委托已不能再接');
+  }
+  if (typeof hero !== 'string' || hero.trim() === '') throw new Error('hero must be a non-empty string');
+  const h = hero.trim(); // trim 后非空、且 trim 后 ≠ client（同一 walletId 接自己的单 = 刷单，钱包层拦截）
+  if (h === (typeof d.client === 'string' ? d.client.trim() : d.client)) {
+    throw new Error('A wallet cannot accept its own quest. Create a second wallet (MCP logideal_wallet action=create, or REST POST /wallets) and accept with its wallet id or name.');
+  }
+  // D-30：指定受托方 = 锁单。其他人接单在钱包层直接拒绝，不写入任何状态。
+  const reserved = typeof d.designatedHero === 'string' ? d.designatedHero.trim() : null;
+  if (reserved && h !== reserved) {
+    throw new Error('此委托已指定受托方，只有被指定的钱包可以承接（designatedHero）');
+  }
+  d.hero = h;
+  d.state = 'accepted';
+  d.acceptedAt = new Date().toISOString();
+  // D-52：给了接单钩子的轨道（例如币类 2-of-2）在这里生成受托方的每单密钥/地址。
+  // 钩子失败 = 接单失败；把 hero/state 退回，绝不留下“接了单但没有地址”的半成品。
+  try {
+    railAfterAcceptSync(d.rail || 'file', { deal: d, store });
+  } catch (e) {
+    d.hero = null;
+    d.state = 'posted';
+    throw e;
+  }
+  if (signer) d.heroSig = walletSign(signer, dealSnapshot(d)); // hero 签接单（对含 hero 字段的快照）
+  d.log.push({ at: new Date().toISOString(), event: 'accepted', by: hero, ...(d.heroSig ? { sig: d.heroSig } : {}) });
+  syncMirrors(store, d, mirrors); // 镜像进受托方钱包（此后双方各持副本）
+  store.persist();
+  return d;
+}
+
+// D-52：币类轨道存入确认。只由委托方调用；轨道自己用只读观察者扫地址、冻结 UTXO、预签放行/退款。
+// 核心不碰链：它只把 deal/store 交给轨道，并把轨道写回的 coin 摘要落盘。
+export async function fundQuest(store, id, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; funding needs an accepted deal`);
+  if (opts.caller != null && opts.caller !== d.client) throw new Error('only the client wallet can fund this deal');
+  const railName = d.rail || 'file';
+  const out = await railFund(railName, { deal: d, store, caller: opts.caller ?? null });
+  d.log.push({ at: new Date().toISOString(), event: 'funded', by: d.client, rail: railName });
+  store.persist();
+  return { deal: d, funding: out };
+}
+
+// D-52：广播之后拿真实 txid 回来做只读核验。只改 d.execution，不改已哈希锁定的 record。
+export async function verifyRailExecution(store, id, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  const railName = d.rail || 'file';
+  if (opts.caller !== d.client && opts.caller !== d.hero) {
+    throw new Error('only a deal party can verify an on-chain execution');
+  }
+  const out = await railVerifyExecution(railName, { deal: d, txid: opts.txid, phase: opts.phase ?? null, store });
+  d.execution = { at: new Date().toISOString(), ...out };
+  d.log.push({ at: d.execution.at, event: `execution ${out.phase} confirmed`, by: opts.caller, txid: opts.txid });
+  store.persist();
+  return d;
+}
+
+// T10.3 放弃任务：hero（勇者钱包）accepted → posted，hero 置空，别人可接；
+// 签名留痕（log 记 relinquished by hero + sig），双方副本同步（同步失败标 sync-pending）。
+// 接单签名（heroSig）随放弃失效，从字段移除——原始接单签名仍留在 log 里。
+export function relinquishQuest(store, id, hero, opts = {}) {
+  const { signer = null, mirrors = [] } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} not accepted (nothing to relinquish)`);
+  if (typeof hero !== 'string' || hero.trim() === '') throw new Error('hero must be a non-empty string');
+  const h = hero.trim();
+  if (h !== d.hero) throw new Error(`only the current hero can relinquish (current hero: ${d.hero})`);
+  // D-52：钱一旦进了 2-of-2 地址，受托方就不能单方面退出——否则这组 UTXO 只认旧公钥，
+  // 新受托方接不了，委托方也拿不到退款签名。必须先结算或退款。
+  if (d.coin?.fundedAt || (Array.isArray(d.coin?.deposit) && d.coin.deposit.length > 0)) {
+    throw new Error('this deal already has coin funds frozen in the 2-of-2 address; settle or refund it first (the hero cannot walk away from locked funds)');
+  }
+  delete d.heroSig; // 接单签名随放弃失效（原始签名留在 log）
+  d.hero = null;
+  d.state = 'posted';
+  // 重开时刻：此前签发的接单卡一律作废（peer.js 导入时据此拒绝旧卡重放）。
+  // 这一行不是记录字段、不进签名快照、不进 recordHash——它只管本机的导入判断。
+  d.reopenedAt = new Date().toISOString();
+  const sig = signer ? walletSign(signer, dealSnapshot(d)) : null; // 放弃签名留痕
+  d.log.push({ at: new Date().toISOString(), event: 'relinquished by hero', by: h, ...(sig ? { sig } : {}) });
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
+// ===== D-56 期限动作：交付 → 确认期 → 自动放行 / 异议 =====
+
+// 受托方点“已交付”：确认期从这一刻开始。交付截止之后不能再点（委托方可以走取消退款）。
+export function deliverQuest(store, id, hero, opts = {}) {
+  const { mirrors = [], note = '' } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; delivery needs an accepted deal`);
+  if (typeof hero !== 'string' || hero.trim() === '') throw new Error('hero must be a non-empty string');
+  const h = hero.trim();
+  if (h !== d.hero) throw new Error(`only the current hero can mark this deal delivered (current hero: ${d.hero})`);
+  if (!d.deadlines) throw new Error('this deal has no deadlines; use the old evidence flow');
+  if (d.delivery) throw new Error('this deal is already marked delivered');
+  const now = Date.now();
+  if (now > Date.parse(d.deadlines.deliverBy)) {
+    throw new Error('交付截止已过：不能再标记交付；委托方可以取消并退款');
+  }
+  const at = new Date(now).toISOString();
+  const text = String(note ?? '').trim().slice(0, 2000);
+  d.delivery = { at, by: h, note: text };
+  d.review = {
+    startedAt: at,
+    deadline: new Date(now + d.deadlines.reviewSec * 1000).toISOString(),
+    objection: null,
+    autoReleasedAt: null,
+  };
+  d.evidence.push({
+    by: h, at, content: text || '已交付（未附说明）', kind: 'delivery',
+  });
+  d.log.push({ at, event: 'delivered', by: h });
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
+// 委托方在确认期内提出异议：转入复核。确认期一过就不能再提；异议必须写理由。
+export function objectQuest(store, id, client, reason, opts = {}) {
+  const { mirrors = [] } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; an objection needs an accepted, delivered deal`);
+  if (typeof client !== 'string' || client.trim() === '') throw new Error('client must be a non-empty string');
+  const c = client.trim();
+  if (c !== d.client) throw new Error('only the client can object to a delivery');
+  if (!d.delivery || !d.review) throw new Error('this deal has not been delivered yet');
+  if (d.review.objection) throw new Error('this deal already has an objection');
+  if (!d.deadlines) throw new Error('this deal has no deadlines; use the old evidence flow');
+  const now = Date.now();
+  if (now >= Date.parse(d.review.deadline)) {
+    throw new Error('确认期已过：不能再提出异议；到期规则已经生效');
+  }
+  const text = String(reason ?? '').trim();
+  if (!text) throw new Error('异议理由不能为空');
+  if (text.length > 2000) throw new Error('异议理由最多 2000 字');
+  const at = new Date(now).toISOString();
+  const respondBy = new Date(now + d.deadlines.objectionSec * 1000).toISOString();
+  d.review.objection = { by: c, at, reason: text, respondBy };
+  d.state = 'adjudicating';
+  d.evidence.push({ by: c, at, content: `异议：${text}`, kind: 'objection' });
+  d.log.push({ at, event: 'objection', by: c });
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
+// 确认期届满且没有异议：委托方本机按约定自动放行。
+// 注意：这是“委托方自己的软件签放行”，不是平台强制；委托方关机就顺延到下次启动。
+export async function autoConfirmQuest(store, id, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; auto-confirm needs an accepted deal`);
+  if (!d.delivery || !d.review) throw new Error('this deal has not been delivered yet');
+  if (d.review.objection) throw new Error('this deal has an objection; use the review path');
+  if (!d.deadlines?.autoConfirm) throw new Error('auto-confirm is disabled for this deal');
+  if (Date.now() < Date.parse(d.review.deadline)) {
+    throw new Error('the review window has not expired yet');
+  }
+  // 只有委托方自己的软件可以按约定放行；受托方不能替委托方确认。
+  const caller = String(opts.caller ?? '').trim();
+  if (caller !== d.client) throw new Error('only the client can auto-confirm this delivery');
+  const out = await settleQuest(store, id, 'manual', {
+    outcome: 'release',
+    reason: '确认期届满且无异议，委托方按约定自动放行',
+    party: d.client,
+    autoConfirmed: true,
+    signers: opts.signers ?? {},
+    mirrors: opts.mirrors ?? [],
+  });
+  return out;
+}
+
+
+// 双方提交交易证据（文本/哈希/引用）；failed 时全部焚毁。
+// D-23：同步写双方副本——先写发起方（store），再写对方（mirrors）
+export function submitEvidence(store, id, party, content, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not in evidence phase`);
+  if (party !== d.client && party !== d.hero) throw new Error('party not in deal');
+  d.evidence.push({ by: party, at: new Date().toISOString(), content: String(content) });
+  d.log.push({ at: new Date().toISOString(), event: 'evidence', by: party });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return d;
+}
+
+// ===== D-32 AI 追问（听审）：有限轮次 + 每轮有限问题 + 限时答复 =====
+// 用户定稿：AI 判决时可以追问委托方或受托方，综合判断（例如"委托方是否真的收到"），
+// 但绝不能无限追加——最多 2 轮、每轮最多 2 问、每轮答复限时 10 分钟。
+// 追问记录只存在于 deal 阶段（不进 record、不进 dealSnapshot），结算/退款时随证据一起清空。
+export const HEARING_MAX_ROUNDS = 2;
+export const HEARING_MAX_QUESTIONS = 2;
+export const HEARING_ANSWER_MS = 10 * 60 * 1000; // 每轮答复限时 10 分钟
+export const HEARING_MAX_ANSWER_CHARS = 1000;
+
+function currentHearingRound(d) {
+  const rounds = d.hearing && Array.isArray(d.hearing.rounds) ? d.hearing.rounds : [];
+  const last = rounds[rounds.length - 1];
+  return last && !last.closedAt ? last : null;
+}
+
+export function hearingRoundsUsed(d) {
+  return d.hearing && Array.isArray(d.hearing.rounds) ? d.hearing.rounds.length : 0;
+}
+
+export function hearingOpenRound(d) {
+  return currentHearingRound(d);
+}
+
+// AI 提出一轮问题（由 api.js 解析 AI 回复后调用）。同一时间只允许一轮未答复。
+export function askHearing(store, id, questions, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (!['accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not in hearing phase`);
+  if (!d.hero) throw new Error('deal has no hero yet');
+  if (currentHearingRound(d)) throw new Error('还有问题没答复，不能开始新一轮追问');
+  const rounds = (d.hearing && Array.isArray(d.hearing.rounds)) ? d.hearing.rounds : [];
+  if (rounds.length >= HEARING_MAX_ROUNDS) {
+    throw new Error(`最多追问 ${HEARING_MAX_ROUNDS} 轮，AI 必须直接裁定`);
+  }
+  const cleaned = (Array.isArray(questions) ? questions : [])
+    .map((q, i) => ({
+      id: `r${rounds.length + 1}q${i + 1}`,
+      to: q && q.to === 'hero' ? 'hero' : 'client',
+      text: String((q && q.text) || '').trim().slice(0, 200),
+    }))
+    .filter((q) => q.text)
+    .slice(0, HEARING_MAX_QUESTIONS);
+  if (!cleaned.length) throw new Error('at least one question is required');
+  const askedAt = new Date();
+  const round = {
+    round: rounds.length + 1,
+    askedAt: askedAt.toISOString(),
+    deadline: new Date(askedAt.getTime() + HEARING_ANSWER_MS).toISOString(),
+    questions: cleaned,
+    answers: [], // {qid, by, text, at}
+    closedAt: null,
+    timedOut: false,
+  };
+  d.hearing = { rounds: [...rounds, round] };
+  d.state = 'adjudicating';
+  d.log.push({ at: round.askedAt, event: 'hearing asked', by: 'adjudicator:ai', round: round.round, count: cleaned.length });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return d;
+}
+
+// 当事方答复（只能答问自己的；一问一答；超时/空/过长一律拒绝且不写任何状态）
+export function answerHearing(store, id, party, answers, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  const round = currentHearingRound(d);
+  if (!round) throw new Error('现在没有等待答复的问题');
+  if (Date.now() > Date.parse(round.deadline)) throw new Error('答复已超时，AI 将按现有材料裁定');
+  if (party !== d.client && party !== d.hero) throw new Error('party not in deal');
+  const role = party === d.client ? 'client' : 'hero';
+  const list = Array.isArray(answers) ? answers : [];
+  if (!list.length) throw new Error('answers is required');
+  for (const a of list) {
+    const q = round.questions.find((x) => x.id === (a && a.qid));
+    if (!q) throw new Error(`unknown question: ${a && a.qid}`);
+    if (q.to !== role) throw new Error('只能答复问自己的问题');
+    if (round.answers.some((x) => x.qid === q.id)) throw new Error('这个问题已经答复过了');
+    const text = String((a && a.text) || '').trim();
+    if (!text) throw new Error('答复不能为空');
+    if (text.length > HEARING_MAX_ANSWER_CHARS) throw new Error(`答复最多 ${HEARING_MAX_ANSWER_CHARS} 字`);
+    round.answers.push({ qid: q.id, by: party, text, at: new Date().toISOString() });
+  }
+  const allAnswered = round.questions.every((q) => round.answers.some((a) => a.qid === q.id));
+  if (allAnswered) round.closedAt = new Date().toISOString();
+  d.log.push({ at: new Date().toISOString(), event: allAnswered ? 'hearing answered (round closed)' : 'hearing answered', by: party, round: round.round });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return { deal: d, allAnswered };
+}
+
+// 答复超时 → 关闭本轮（按现有材料继续，AI 不再等待）。返回是否真的关闭了一轮。
+export function expireHearing(store, id, opts = {}) {
+  const d = store.get(id);
+  const round = currentHearingRound(d);
+  if (!round) return false;
+  if (Date.now() <= Date.parse(round.deadline)) return false;
+  round.closedAt = new Date().toISOString();
+  round.timedOut = true;
+  d.log.push({ at: round.closedAt, event: 'hearing timed out (round closed)', by: 'wallet', round: round.round });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return true;
+}
+
+// ===== 记录生成（RECORD-SPEC.md L1/L3 + D-23 修订）：结案生成简短规范记录 + SHA-256 哈希锁定 =====
+
+// 记录里只留公开摘要：缩略图字节（dataB64）不写进 record，只留哈希与尺寸。
+// 两边各自 buildRecord() 时都会剥掉同一字段，所以 recordHash 仍能逐字相同。
+function recordAsset(asset) {
+  if (!asset || typeof asset !== 'object') return asset;
+  const out = JSON.parse(JSON.stringify(asset));
+  if (out.preview) delete out.preview.dataB64;
+  return out;
+}
+
+export function buildRecord(deal) {
+  return {
+    dealId: deal.id,
+    date: deal.verdict.at,
+    title: deal.title,
+    parties: [deal.client, deal.hero], // [委托方钱包, 受托方钱包]（walletId）
+    asset: recordAsset(deal.asset),    // 钱文件（托管的是钱，不是交易物）
+    coin: deal.coinSummary ?? null,    // D-52：币类轨道的公开摘要（地址/公钥/冻结 UTXO）；非币类 = null
+    faceValue: deal.faceValue,         // 委托方声明的面值（v0.1 未验证）
+    value: normalizeValue(deal.value ?? null), // D-44：结构化面值（kind/amount/unit/minConf）
+    // D-44：「合适数量」由裁决算出来，不由轨道猜。退款记 0；不可拆资产的中间比例在这里就会抛错。
+    payAmount: deal.verdict?.outcome === 'release' ? releaseAmount(deal.value ?? null, deal.verdict.ratio) : '0',
+    outcome: deal.verdict.outcome,
+    ratio: deal.verdict.ratio ?? null,
+    reason: deal.verdict.reason,
+    rating: null,
+    // D-56/D-57：只有带期限的新单才写这些字段。旧单保持 0.2.0 的记录形状，
+    // 这样一新一旧两台机器算出的 recordHash 仍然逐字一致。
+    ...(deal.deadlines
+      ? {
+        deadlines: deal.deadlines,
+        deliveredAt: deal.delivery?.at ?? null,
+        autoConfirmed: !!deal.verdict?.autoConfirmed,
+        dispute: deal.review?.objection
+          ? {
+            by: deal.review.objection.by,
+            at: deal.review.objection.at,
+            reason: deal.review.objection.reason,
+          }
+          : null,
+      }
+      : { dispute: null }),
+    amlFlags: deal.verdict.amlFlags ?? [],
+    amlPromptVersion: AML_SYSTEM_PROMPT_VERSION,
+    // ===== D-23 修订增补（双签真实性）=====
+    clientSig: deal.clientSig ?? null, // client 签发布
+    heroSig: deal.heroSig ?? null,     // hero 签接单
+    test: !!deal.test,                 // 测试任务：不计信誉，real 恒 false
+    proto: deal.proto ?? 0,            // D-45：这张记录出自哪一代协议
+    appVersion: deal.appVersion ?? null, // 具体构建版本（旧记录没有这个字段 = 旧版本）
+  };
+}
+
+export function finalizeRecord(deal, signers = {}) {
+  const rec = buildRecord(deal);
+  const sigPayload = { ...rec }; // 双方确认签名的 payload：不含 settleConfirmedSig/real 的快照（签名与验签共用同一对象，防自我污染）
+  const conf = {};
+  if (signers.client) conf.client = walletSign(signers.client, sigPayload); // 结算时双方确认签名
+  if (signers.hero) conf.hero = walletSign(signers.hero, sigPayload);
+  rec.settleConfirmedSig = conf;
+  rec.real = !!rec.test
+    ? false // 测试任务 real 恒 false（D-23 ⑤）
+    : !!(conf.client && conf.hero
+      && verifyWithKey(signers.client.publicKey, sigPayload, conf.client)
+      && verifyWithKey(signers.hero.publicKey, sigPayload, conf.hero)); // 双签齐全且验签通过 = 已核实
+  rec.realLabel = rec.test ? '测试' : (rec.real ? '已核实' : '待对方核实'); // 缺任一签 = 待对方核实
+  deal.record = rec;
+  // 内容哈希锁定：含 AML 提示词版本+哈希 + 全部签名 → 改提示词/改记录/改签名 = 哈希不符 = 视为篡改
+  const canonical = JSON.stringify({ record: deal.record, amlPromptSha256: AML_SYSTEM_PROMPT_SHA256 });
+  deal.recordHash = createHash('sha256').update(canonical).digest('hex');
+}
+
+// 裁决 + 结算：结果确定——verdict 唯一且落库；兜底确定——超时即退还
+// release → settled（建记录 + 钱可解密给勇者）；refund → failed（阅后即焚 + 钱可解密退回委托方）
+// D-21 manual 路径：opts = {outcome, reason, party}——调用者必须是当事方（client 或 hero），
+// verdict.adjudicator 记 `manual:<当事方>`（责任确定：记录是谁自判的）；校验前置，绝不先写 'adjudicating'
+// D-23：opts.signers = {client, hero}（双方钱包对象，结算时双方确认签名）；opts.mirrors = 对方副本 store 列表
+export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}) {
+  const { signers = {}, mirrors = [] } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not settleable`);
+  // QA-P1-1：裁决器校验（含注册存在性）前置——未注册/名字错时绝不写 'adjudicating'
+  const adjudicator = getAdjudicator(adjudicatorName);
+  let byLabel = adjudicatorName;
+  if (adjudicatorName === 'manual') {
+    const party = String(opts.party ?? '').trim();
+    if (party !== d.client && party !== d.hero) throw new Error('only a deal party (client or hero) can adjudicate manually');
+    adjudicator.validate(opts); // outcome 缺失/非法 → 一句话错误，状态未动
+    byLabel = `manual:${party}`;
+  }
+  const prev = d.state;
+  d.state = 'adjudicating';
+  store.persist();
+  let verdict;
+  try {
+    verdict = await adjudicator.adjudicate(d, opts);
+  } catch (e) {
+    // QA-P1-1：裁决抛错（含 API 401/网络失败）→ 状态回滚 prev 并 persist，错误继续向上抛
+    // → settle 失败的单立即可重新 settle，fulfilled 证据不丢
+    d.state = prev;
+    d.log.push({ at: new Date().toISOString(), event: 'settle-failed', by: `adjudicator:${adjudicatorName}` });
+    syncMirrors(store, d, mirrors);
+    store.persist();
+    throw e;
+  }
+  // T14.1/T14.4（v0.1.1）：命题同一性 + 内容安全闸门——AI 判 release 但自检不过 → 强制 refund。
+  // 只对 AI 生效（manual 由当事方自担责任，mock 是确定性测试裁决器）；带 checks 的自定义裁决器同样适用。
+  // 方向只能是「更保守」：闸门只会把 release 降级为 refund，绝不把 refund 改成 release。
+  if (verdict.outcome === 'release' && (adjudicatorName === 'ai' || verdict.checks)) {
+    const gate = propositionGate(verdict);
+    if (!gate.ok) {
+      verdict = {
+        ...verdict,
+        outcome: 'refund',
+        ratio: 0,
+        reason: `proposition gate: ${gate.failures.join('; ')}${verdict.reason ? ` | AI: ${verdict.reason}` : ''}`,
+        gate: { original: 'release', failures: gate.failures },
+      };
+    }
+  }
+  const finalVerdict = { ...verdict, adjudicator: byLabel, at: new Date().toISOString() };
+  // D-56：自动放行要写进 record（两边从同一份裁决得到同一个 true/false）。
+  if (opts.autoConfirmed) finalVerdict.autoConfirmed = true;
+  // D-44：调轨道之前先算「合适数量」。不可拆资产出现 0.5 这类比例 → 当场拒，
+  // 而不是让轨道去猜怎么切；此时状态还没变，单子可以重新裁决。
+  let railAmount;
+  try {
+    railAmount = finalVerdict.outcome === 'release'
+      ? releaseAmount(d.value ?? null, finalVerdict.ratio)
+      : normalizeValue(d.value ?? null).amount; // 退款 = 全额退回委托方
+  } catch (e) {
+    d.state = prev;
+    d.log.push({ at: new Date().toISOString(), event: 'settle-rejected', by: `value:${e.message}` });
+    syncMirrors(store, d, mirrors);
+    store.persist();
+    throw e;
+  }
+  const railName = d.rail || 'file'; // 老数据没有 rail 字段 → 按 file 处理（向后兼容）
+  if (finalVerdict.outcome === 'release') {
+    // D-40：放行 = 把裁决交给轨道。轨道失败就回滚，绝不留下"记录已结算、钱没动"的状态。
+    let out;
+    try {
+      out = await railRelease(railName, { deal: d, verdict: finalVerdict, amount: railAmount, store });
+    } catch (e) {
+      d.state = prev;
+      d.log.push({ at: new Date().toISOString(), event: 'release-failed', by: `rail:${railName}` });
+      syncMirrors(store, d, mirrors);
+      store.persist();
+      throw e;
+    }
+    d.verdict = finalVerdict;
+    d.release = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, public: out?.public ?? null, at: finalVerdict.at };
+    d.state = 'settled'; // file 轨道：钱仍加密托管，勇者经 download 端点解密取走
+    d.log.push({ at: finalVerdict.at, event: 'settled', by: byLabel, rail: railName });
+    finalizeRecord(d, signers); // record 含双签 + 结算双方确认签名 + real/realLabel，recordHash 锁定全部
+    syncMirrors(store, d, mirrors); // 结算结果同步双方副本
+    store.persist();
+  } else {
+    let out;
+    try {
+      out = await railRefund(railName, { deal: d, verdict: finalVerdict, amount: railAmount, store });
+    } catch (e) {
+      d.state = prev;
+      d.log.push({ at: new Date().toISOString(), event: 'refund-failed', by: `rail:${railName}` });
+      syncMirrors(store, d, mirrors);
+      store.persist();
+      throw e;
+    }
+    d.verdict = finalVerdict;
+    d.refund = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, at: finalVerdict.at };
+    d.log.push({ at: finalVerdict.at, event: 'verdict refund', by: byLabel, rail: railName });
+    burnAndFail(store, d, byLabel, mirrors);
+  }
+  return d;
+}
+
+// 兜底确定：任何人可对超时未裁决的任务执行退还（failed = 阅后即焚 + 钱退回委托方）。
+// T10.3 取消语义：posted 且 caller = client 时无需等超时——立即退还（log 记 cancelled by client）；
+// 其余情况（accepted/adjudicating、或非委托方触发）仍要求超时已过。
+export async function refundQuest(store, id, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not refundable`);
+  const caller = opts.caller ?? null;
+  const now = Date.now();
+  let isCancel = false;
+  let cancelReason = '';
+  if (d.deadlines) {
+    // D-56：有期限的单子按期限规则退款；绝不自动退（除了 posted 到期无人接）。
+    if (d.state === 'posted') {
+      if (caller === d.client) {
+        isCancel = true;
+        cancelReason = 'cancelled by client — nobody took the quest';
+      } else if (now < Date.parse(d.deadlines.acceptBy)) {
+        throw new Error(`接单截止还没到（${d.deadlines.acceptBy}），不能退款`);
+      }
+    } else if (d.state === 'accepted') {
+      // 已交付 = 进入确认/复核流程，不能再走退款；未交付且过了交付截止 + 24h 缓冲，委托方可手动取消。
+      if (d.delivery) throw new Error('这张委托已经交付；请走确认收货或有异议流程');
+      const graceMs = (d.deadlines.deliveryGraceSec ?? 0) * 1000;
+      const base = Date.parse(d.deadlines.deliverBy) + graceMs;
+      if (now < base) {
+        throw new Error(`交付截止还没过（含 ${Math.round(graceMs / 3600000)} 小时缓冲，${new Date(base).toISOString()}），不能取消`);
+      }
+      if (caller !== d.client) throw new Error('交付截止已过，只有委托方可以手动取消并退款');
+      isCancel = true;
+      cancelReason = 'cancelled by client — hero missed the delivery deadline';
+    } else {
+      // adjudicating：异议复核期内不允许退款；复核时限过后才允许兜底退款。
+      const respondBy = d.review?.objection?.respondBy ? Date.parse(d.review.objection.respondBy) : null;
+      if (!respondBy || now < respondBy) throw new Error('异议复核还没结束，不能退款');
+    }
+  } else {
+    isCancel = d.state === 'posted' && caller != null && caller === d.client;
+    if (isCancel) cancelReason = 'cancelled by client — nobody took the quest';
+    if (!isCancel) {
+      const expiresAt = new Date(d.createdAt).getTime() + d.timeoutSec * 1000;
+      if (now < expiresAt) throw new Error(`deal ${id} not timed out`);
+    }
+  }
+  const at = new Date().toISOString();
+  const finalVerdict = isCancel
+    ? { outcome: 'refund', reason: cancelReason || 'cancelled by client', adjudicator: 'client:cancel', at }
+    : { outcome: 'refund', reason: 'timeout — fallback refund', adjudicator: 'fallback', at };
+  const railName = d.rail || 'file';
+  // D-40：退款同样是"放行"的一种，必须经轨道。轨道失败 → 状态不动、错误上抛，可重试。
+  let out;
+  try {
+    out = await railRefund(railName, { deal: d, verdict: finalVerdict, amount: normalizeValue(d.value ?? null).amount, store });
+  } catch (e) {
+    d.log.push({ at: new Date().toISOString(), event: 'refund-failed', by: `rail:${railName}` });
+    store.persist();
+    throw e;
+  }
+  d.verdict = finalVerdict;
+  d.refund = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, at };
+  d.log.push({ at, event: isCancel ? 'cancelled by client' : 'verdict refund', by: isCancel ? d.client : 'fallback:timeout', rail: railName });
+  burnAndFail(store, d, isCancel ? d.client : 'fallback:timeout', opts.mirrors ?? []);
+  return d;
+}

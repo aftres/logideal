@@ -1,0 +1,476 @@
+# LogiDeal — Manual
+
+> This is the manual. For the project overview, see the [repository README](../README.md).
+
+**A local-first quest wallet with encrypted escrow and AI adjudication.**
+
+Post a contract with the money locked in escrow, let another wallet accept it, submit proof, and an arbiter releases or refunds the money from the terms and the evidence. One wallet is one account and one identity. No third-party custody service, no npm dependencies. An optional Bitcoin 2-of-2 rail prepares the transaction; the software never broadcasts.
+
+> **Status:** v0.2.1 (December 2026), adding signed deadlines and automatic release. Windows-first local prototype; runs anywhere Node.js 18+ runs. Per the version-alignment rule (D-45/D-57), machines must run the same version to start a new trade; a newer build can finish an older in-flight deal, but an older build cannot read a newer deal or card.
+> **License:** AGPL-3.0-only. See [License](#license).
+
+---
+
+## What it is
+
+LogiDeal turns a promise into a small, verifiable transaction:
+
+1. **A client wallet posts a quest** and deposits one asset — the asset *is* the money. It is either an encrypted file, or BTC on the optional 2-of-2 coin rail.
+2. **A second wallet accepts** the quest and becomes the agent (the hero).
+3. **The agent submits proof** — a deliverable, a hash, a reference.
+4. **An arbiter settles**: the AI (or a party acting manually) releases the money to the agent, or refunds it to the client. Evidence is burned on failure.
+
+Posting, accepting and settlement are signed by the acting wallet; evidence is recorded but not separately signed. A settled record is only marked **verified** when both wallets' signatures are present and valid.
+
+The same core is exposed two ways:
+
+- a **single-file web UI** for people;
+- a **REST API + MCP server** for AI agents, with the same rules and the same data.
+
+---
+
+## Highlights
+
+- **Wallet = account = identity.** A wallet is an Ed25519 key pair; its ID is a fingerprint of the public key and never changes. Names are labels only.
+- **Encrypted escrow at rest.** AES-256-GCM with a per-wallet key. The plaintext is never written to disk; the deal exposes the file name, size and SHA-256. Ciphertext is burned after a successful claim.
+- **Dual-copy records.** A deal is mirrored into both wallets; evidence, verdict and burn state stay in sync.
+- **Dual-sign verification.** `clientSig` + `heroSig` + settlement confirmations. `record.real` is `true` only when both sides verify.
+- **Optional Bitcoin 2-of-2 rail.** Both wallets contribute a per-deal key; the client funds a P2WSH 2-of-2 address, the hero pre-signs a refund, and the release signature travels with the verdict card. The software prepares release/refund transactions and **never broadcasts**; after an external broadcast, a read-only observer verifies the real txid.
+- **Pluggable adjudication.** Deterministic `mock` (for tests), OpenAI-compatible `ai`, or `manual` self-adjudication by a deal party.
+- **Signed deadlines and auto-release.** The client signs accept-by, deliver-by and review-window terms. Delivery starts the review window; if it expires with no objection, the client's own software releases the money. The agent cannot force a release. A missed delivery can be cancelled by the client after a 24-hour grace period; delivered deals never auto-refund.
+- **AI-first interfaces.** Health/readiness hints, a machine-readable index (`/api`), an OpenAPI document, and 17 MCP tools — including wallet setup, deadlines, read-only chain checks, and the optional coin rail.
+- **Three-language UI.** English (default), Chinese, Japanese — with a separate manual for each of the two editions (logic / fantasy).
+- **Zero runtime dependencies.** Node.js standard library only.
+
+---
+
+## Requirements
+
+- **Node.js 18 or newer** (uses the built-in `fetch`, ESM and `node:crypto`).
+- Windows, macOS or Linux. `start.bat` is a Windows convenience; the CLI works everywhere.
+
+---
+
+## Quick start
+
+### Windows (double-click)
+
+Run **`start.bat`** in the `logideal` folder. It starts the server, opens <http://127.0.0.1:8787/> and keeps running in that window. Closing the window stops the server.
+
+### Command line
+
+```bash
+git clone https://github.com/aftres/logideal.git
+cd logideal/logideal          # inside the repository, the app lives in logideal/
+npm start                     # node bin/logideal.js — API + UI on http://127.0.0.1:8787
+```
+
+Useful flags and environment variables:
+
+```bash
+node bin/logideal.js --data ./my-data     # use a separate data directory (any shell)
+
+# macOS / Linux
+PORT=9000 npm start
+LOGIDEAL_DATA=./my-data npm start
+
+# Windows PowerShell
+$env:PORT=9000; npm start
+$env:LOGIDEAL_DATA='./my-data'; npm start
+
+# Windows CMD
+set PORT=9000 && npm start
+```
+
+The data directory defaults to `./data` next to the app. Deleting that directory resets the server-side state. The browser also keeps a local cache (deal text, reviews, settings including the AI key) in `localStorage`; clear the site data in your browser for a complete reset.
+
+---
+
+## First run
+
+The first time you open the UI, choose an edition (LOGIDEAL or MAGIDEAL); LogiDeal then asks you to **name your wallet** and explains the full flow. The first wallet is created automatically with the placeholder name `me`; onboarding lets you replace it (for example `Main` or `Studio`) and optionally create a **second wallet** right away. A deal needs two identities, because a wallet cannot accept its own quest.
+
+The same guidance is available to AI agents without any UI:
+
+- `logideal_health` returns `ready`, `firstRun`, `hint` and `next`.
+  - `ready: false` means only one wallet exists; `next` tells the agent to create a second one.
+- `logideal_wallet` creates, renames, switches or deletes wallets (`action: list | create | rename | default | delete`).
+- Errors are actionable one-liners: accepting your own quest says *“Create a second wallet … and accept with its wallet id or name.”*
+
+Naming rules:
+
+- The **wallet ID** (16 hex characters, derived from the public key) is permanent.
+- The **name** is only a label; renaming never affects the ID or any past signature.
+- The **default wallet** (used when `wallet` is omitted) is remembered explicitly in `data/config.json`. Creating a new wallet never silently changes it. Switch it with `POST /wallets/:id/default` or `logideal_wallet action=default`.
+
+---
+
+## Walk through one deal (REST)
+
+Two wallets, one complete flow. The examples assume the server is on `http://127.0.0.1:8787`.
+
+```bash
+# 1. Create two wallets (or use the UI / onboarding)
+curl -s 127.0.0.1:8787/wallets -H 'Content-Type: application/json' -d '{"name":"alice"}'
+curl -s 127.0.0.1:8787/wallets -H 'Content-Type: application/json' -d '{"name":"bob"}'
+
+# 2. alice posts a quest and deposits the money asset
+curl -s 127.0.0.1:8787/deals -H 'Content-Type: application/json' -d '{
+  "wallet": "alice",
+  "title": "Audit the escrow module",
+  "filePath": "/absolute/path/to/reward.png",
+  "faceValue": "100 picture coins",
+  "terms": "Submit a vulnerability report; evidence containing fulfilled releases the reward."
+}'
+
+# 3. bob accepts
+curl -s 127.0.0.1:8787/deals/<deal-id>/accept -H 'Content-Type: application/json' -d '{"wallet":"bob"}'
+
+# 4. bob submits proof
+curl -s 127.0.0.1:8787/deals/<deal-id>/evidence -H 'Content-Type: application/json' \
+  -d '{"wallet":"bob","content":"Report delivered. fulfilled."}'
+
+# 5. settle (mock is deterministic and intended for tests)
+curl -s 127.0.0.1:8787/deals/<deal-id>/settle -H 'Content-Type: application/json' \
+  -d '{"wallet":"alice","adjudicator":"mock"}'
+
+# 6. the winning side claims the decrypted asset
+curl -s "127.0.0.1:8787/deals/<deal-id>/download?party=bob" -o reward.png
+```
+
+What happens to the money:
+
+- **Release → `settled`**: a locked record is built with the client signature, the hero signature and both settlement confirmations. The agent downloads the decrypted asset; the ciphertext is burned after the claim.
+- **Refund / timeout → `failed`**: evidence is burned (only the log entry remains), and the client retrieves the refund through the same endpoint.
+
+`filePath` must be an **absolute** path to an existing readable file. Alternatively, pass `contentBase64` together with `filename` to deposit bytes you already hold in memory. `filePath` and `contentBase64` are mutually exclusive.
+
+> **Local trust model:** any file readable on this machine can be deposited. Never point `filePath` at keys, credentials or private documents.
+
+---
+
+## Bitcoin 2-of-2 coin deals (optional plugin)
+
+The file rail is the default. An optional **BTC 2-of-2 rail** lets the client escrow BTC instead of a file. It is loaded by `bin/logideal.js` and `bin/logideal-mcp.js`; set `LOGIDEAL_NO_BTC=1` to disable the whole Bitcoin plugin (the file and manual rails keep working).
+
+The flow, in plain terms:
+
+1. **Post without a file.** `POST /deals` with `"rail": "btc-coin"`, `"value": {"kind":"coin","amount":"50000","unit":"sat","minConf":1}`, and no `filePath` / `contentBase64`. The client wallet generates its per-deal secp256k1 key.
+2. **Accept.** The hero wallet generates its own per-deal key. The two public keys form a P2WSH 2-of-2 address; the payout and refund addresses are derived from the same two keys.
+3. **Fund.** `POST /deals/:id/fund` asks the read-only observer for UTXOs at the 2-of-2 address, freezes confirmed ones (minimum `minConf`, dust below 330 sat ignored), and builds two PSBTs: a release paying the hero, and a refund paying the client after the timeout.
+4. **Pre-sign the refund.** Export a `coin-presign-card`, let the hero recompute and sign the refund, then import the returned card. After the timeout the client can finalize the refund alone, even if the hero disappears.
+5. **Release.** On a `release` verdict, the client-signed release PSBT travels inside the verdict card. The hero adds the second signature and gets a finalized transaction hex. The software does **not** broadcast it.
+6. **Verify after broadcast.** Broadcast with an external wallet, then call `POST /deals/:id/verify-execution` with the real txid. The read-only observer checks that the transaction spends the frozen UTXOs, pays the agreed address and has enough confirmations. Only this receipt is `executable: true`.
+
+REST entry points: `POST /deals/:id/fund`, `POST /deals/:id/verify-execution`, `POST /deals/:id/export` (`kind:"coin-presign"`), `POST /deals/import` (`coin-presign-card`), and `GET /rails`. MCP entry point: `logideal_coin` (`fund`, `presign-export`, `presign-import`, `tx`, `verify-execution`).
+
+Honest limits:
+
+- **No UI for this rail in this release.** Use REST or MCP; there are no half-finished buttons in the web UI.
+- **No broadcast and no custody.** Funds sit at the on-chain 2-of-2 address; the software only prepares signatures. The observer (`mempool.space` by default) is a trust source and can be unavailable or wrong.
+- **Full release / full refund only.** Partial release is not wired into the coin rail yet.
+- **Pure 2-of-2 gaps.** A client can withhold the release signature after delivery; a hero can refuse to pre-sign the refund, leaving the client's funds locked. Solving both at once needs a different script (for example a timelocked single-party refund branch) or a third party; this release does not promise that.
+- **Per-deal keys are local.** Each key is encrypted with that wallet's `wallet.key`. Losing or leaking `wallet.key` loses or leaks the local half of the key.
+- **Mainnet only.** The read-only observer refuses testnet and non-Bitcoin networks.
+
+---
+
+## Two editions, three languages
+
+The UI ships with two voices for the same mechanism:
+
+| Edition | Vocabulary | Best for |
+|---|---|---|
+| **LOGIDEAL** | wallet → escrow → commission → accept → proof → AI ruling → release / refund | formal deals and outside readers |
+| **MAGIDEAL** | magic wallet → break the seal → accept quest → quest → offer proof → sage's ruling → unseal / return | first-time users and storytelling |
+
+Both editions include their own manual in Settings (“Edition · Two Faces”), and both explain the same flow. The interface is available in **English (default), Chinese and Japanese**; switch languages on the gate screen or in Settings.
+
+---
+
+## REST API
+
+API responses are JSON (the UI at `/` is HTML, and `download` returns the decrypted file bytes). Deal endpoints return the deal object; errors are `{ "error": "one line" }`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health` | Health plus readiness (`ready`, `firstRun`, `hint`, `next`) |
+| `GET` | `/api` | Machine-readable index: quickstart and endpoint list |
+| `GET` | `/openapi.json` | OpenAPI 3.0 document |
+| `GET` | `/meta` | Wallets, default wallet, first-run state, reputation, AI/crypto/connector state |
+| `GET` | `/wallets` | List wallets (one is marked `default`) |
+| `POST` | `/wallets` | Create a wallet: `{ name }` |
+| `PATCH` | `/wallets/:id` | Rename a wallet: `{ name }` (label only) |
+| `POST` | `/wallets/:id/default` | Make this wallet the default identity |
+| `POST` | `/wallets/:id/delete` | Delete a wallet and all its records: `{ confirmName }` |
+| `POST` | `/onboarding` | First-run: optionally name the first wallet, mark onboarding done |
+| `GET` | `/deals` | List deals; `?wallet=` scopes to one identity |
+| `GET` | `/deals/:id` | Deal detail (404 if unknown) |
+| `POST` | `/deals` | Post a quest and escrow one asset |
+| `POST` | `/deals/:id/accept` | Accept as the acting wallet |
+| `POST` | `/deals/:id/evidence` | Submit evidence |
+| `POST` | `/deals/:id/settle` | Adjudicate and settle (`mock` / `ai` / `manual`) |
+| `POST` | `/deals/:id/refund` | Refund after timeout, or cancel while posted |
+| `POST` | `/deals/:id/fund` | Coin rail: scan the 2-of-2 address, freeze UTXOs, pre-sign release/refund (no broadcast) |
+| `POST` | `/deals/:id/verify-execution` | Coin rail: after an external broadcast, verify the real txid (optional `phase`) |
+| `POST` | `/deals/:id/export` | Export a signed card; `kind:"coin-presign"` for the refund pre-sign |
+| `POST` | `/deals/import` | Import a signed card (`deal-card`, `accept-card`, `evidence-card`, `verdict-card`, `confirm-card`, `coin-presign-card`) |
+| `GET` | `/rails` | List registered asset rails and their honest capabilities |
+| `GET` | `/observers` | List read-only chain observers |
+| `POST` | `/verify/payment` | Read-only payment check: address, txid, amount in sat, `minConf` |
+| `POST` | `/verify/address/challenge` | Build a domain-separated address-ownership challenge |
+| `POST` | `/verify/address` | Verify a single-key address-ownership proof |
+| `GET` | `/deals/:id/verify` | Verify the escrow ciphertext against the public hash |
+| `GET` | `/deals/:id/download?party=` | Claim the money (`party` = wallet ID or name) |
+| `POST` | `/connectors` | Register a third-party connector |
+| `POST` | `/connectors/:id/deny` | Deny a registered connector |
+| `POST` | `/connectors/quarantine-scan` | Scan for quarantine candidates |
+| `POST` | `/config` | Save AI settings to `data/config.json` (the key is never echoed) |
+| `POST` | `/ai-draft` | Ask the configured AI to draft terms |
+
+Common request fields:
+
+- `wallet` — wallet ID or name; omitted means the default wallet.
+- `client` / `hero` / `party` — the acting identity; use `wallet` instead. `party` also accepts a wallet name.
+- `faceValue` — a declared, **unverified** string such as `"100 picture coins"`.
+- `value` — structured value `{kind, amount, unit, minConf?}`; amounts are integer strings in the smallest unit. `kind:"coin"` + `unit:"sat"` is required for the BTC rail.
+- `rail` — `"file"` (default) or `"btc-coin"`. The coin rail takes no file and no preview.
+- `test: true` — marks a test quest; its record is never counted as real.
+
+---
+
+## MCP server
+
+The MCP server speaks stdio JSON-RPC 2.0 (protocol `2025-06-18`) and shares the same core and data directory as the REST API.
+
+```bash
+node bin/logideal-mcp.js                  # default data directory ./data
+node bin/logideal-mcp.js --data <dir>     # explicit data directory
+```
+
+Example `opencode.json` (replace the absolute paths with your own):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "logideal": {
+        "type": "local",
+        "command": [
+          "node",
+          "<ABS_PATH>/logideal/bin/logideal-mcp.js",
+          "--data",
+          "<ABS_PATH>/logideal/data"
+        ]
+      }
+    }
+  }
+}
+```
+
+### Tools
+
+All tools return `{ ok, ... }` and read errors as one-line messages. Every deal tool accepts an optional `wallet` (ID or name); omitted means the default wallet.
+
+| Tool | Key inputs | Purpose |
+|---|---|---|
+| `logideal_health` | — | Readiness, wallets, default wallet, `firstRun`, `hint`, `next` |
+| `logideal_wallet` | `action: list \| create \| rename \| default \| delete` | First-run setup and identity changes |
+| `logideal_list_deals` | `state?` | Aggregated ledger; `state` is one of `posted / accepted / adjudicating / settled / failed` |
+| `logideal_get_deal` | `id` | Detail: terms, evidence, verdict, record, `recordHash`, log |
+| `logideal_create_deal` | `wallet?`, `title`, `filePath` **or** `contentBase64` + `filename` (omit both for `rail:"btc-coin"`), `faceValue`, `value?`, `terms?`, `deadlines?`, `timeoutSec?`, `connector?`, `rail?`, `test?` | Post and escrow; `deadlines` is an optional signed accept-by/deliver-by/review block |
+| `logideal_accept_deal` | `id`, `wallet?` | Accept as an agent (must differ from the client) |
+| `logideal_deliver_deal` | `id`, `wallet?`, `note?` | Mark delivered; starts the review window (deadline deals) |
+| `logideal_object_deal` | `id`, `wallet?`, `reason` | Client objects during the review window; moves to adjudicating |
+| `logideal_auto_confirm` | `id`, `wallet?` | Client software releases after the review window expires with no objection; the agent cannot call it |
+| `logideal_submit_evidence` | `id`, `wallet?`, `content` | Submit proof |
+| `logideal_settle` | `id`, `wallet?`, `adjudicator?`, `outcome?`, `reason?`, `party?` | Adjudicate; `manual` requires `outcome` |
+| `logideal_refund` | `id`, `wallet?` | Refund / cancel |
+| `logideal_download` | `id`, `party` | Claim after settlement (≤2 MB returned as base64; larger assets written to `data/exports/`) |
+| `logideal_connectors` | `wallet?`, `action` | Connector registry, deny list and quarantine scan |
+| `logideal_verify_payment` | `observer?`, `address`, `txid`, `vout?`, `amount` (sat integer string), `minConf?` | Read-only check: address format, mainnet genesis, confirmations, amount. No keys, no signing, no broadcast |
+| `logideal_verify_address` | `action: challenge \| verify`, `dealId?`, `nonce?`, `address`, `pubkey?`, `signature?`, `challenge?` | Address-ownership proof (P2PKH/P2WPKH only): proves key control, not identity |
+| `logideal_coin` | `action: fund \| presign-export \| presign-import \| tx \| verify-execution`, `id`, `wallet?`, `card?`, `phase?`, `txid?` | BTC 2-of-2 rail: fund, pre-sign the refund, return a finalized tx hex (never broadcast), verify the real txid after an external broadcast |
+
+A zero-context agent can complete a deal from `tools/list` alone:
+
+```text
+logideal_health
+→ logideal_wallet action=create {name:"hero"}      (only if ready=false)
+→ logideal_create_deal {title, filePath|contentBase64+filename, faceValue}
+→ logideal_accept_deal {id, wallet:"hero"}
+→ logideal_deliver_deal {id, wallet:"hero", note}   (deadline deals; starts the review window)
+→ logideal_submit_evidence {id, wallet:"hero", content}   (legacy flow, or extra proof)
+→ logideal_settle {id}                              (or let the review window expire: logideal_auto_confirm)
+→ logideal_download {id, party:"<hero>"}
+```
+
+For the optional coin rail, the same agent can use `logideal_create_deal {rail:"btc-coin", value:{kind:"coin",amount:"50000",unit:"sat"}}`, then `logideal_coin action=fund`, the `coin-presign-card` round-trip, and after settlement `logideal_coin action=tx` + `action=verify-execution`.
+
+`logideal_settle` returns a `next` hint with the exact download call.
+
+---
+
+## AI adjudication
+
+Three modes:
+
+| Mode | Behavior |
+|---|---|
+| `mock` (default) | Deterministic: hero evidence containing `fulfilled` releases the money. Intended for tests and demos. |
+| `ai` | Calls an OpenAI-compatible endpoint with the terms and evidence. |
+| `manual` | No AI. A deal party decides: `outcome` is `release` or `refund`, `reason` is recorded, and the verdict is attributed to `manual:<walletId>`. |
+
+Configure the AI by environment variable (highest priority) or by `data/config.json`:
+
+```bash
+# Environment
+set LOGIDEAL_AI_KEY=sk-...                 # Windows
+export LOGIDEAL_AI_KEY=sk-...              # macOS / Linux
+set LOGIDEAL_AI_BASE_URL=https://api.deepseek.com/v1
+set LOGIDEAL_AI_MODEL=deepseek-chat
+```
+
+```bash
+# Or save the same values locally (the key is never echoed back)
+curl -s 127.0.0.1:8787/config -H 'Content-Type: application/json' \
+  -d '{"aiKey":"sk-...","aiBaseUrl":"https://api.deepseek.com/v1","aiModel":"deepseek-chat"}'
+```
+
+If `adjudicator=ai` is requested without a key, LogiDeal says so explicitly and tells you where to configure it, or to use `mock` / `manual`.
+
+Before ruling, the AI may ask both sides up to **2 rounds of 2 questions**, with **10 minutes per round**. It cannot question forever.
+
+### Proposition checks (v0.1.1)
+
+Before money moves, the AI must return a structured self-check for each requirement: **subject** (who), **attribution** (self-statement vs reported speech), **form** (original / written / signed / photo), **negation**, and **time/state**. Each is `match`, `mismatch` or `unclear`.
+
+LogiDeal then runs a deterministic gate in the settlement layer: if the AI says `release` but any check is not `match` — or the model returns no checks at all — the release is downgraded to `refund`. The original AI outcome is kept in `verdict.gate` for audit. Reported speech ("he said", "they told me", "a screenshot mentions") never counts as a self-statement.
+
+Content safety is part of the same gate: a `dignity`, `illegal`, `fraud`, `laundering` or `minor_harm` flag forces a refund even if both sides agreed.
+
+The drafting assistant follows the same rule: acceptance criteria must be decidable propositions (who does what, in what form, by when, confirmed by whom), and a request that involves humiliation, illegality, fraud or harm is refused with a one-line reason instead of producing a draft.
+
+---
+
+## Security and trust model
+
+LogiDeal v0.2 is a **local prototype** and is honest about its boundaries.
+
+- **Local trust.** Wallet keys and data live on the same machine. Anyone who can read the data directory can decrypt the escrow and spend that wallet. This is a declared property, not a hidden flaw.
+- **Same-machine self-dealing.** Multiple wallets on one machine can sign for each other; dual signatures do not prove that two independent people were involved. For real transactions, each party should run their own instance. Cross-machine deal cards and dual signatures are implemented, but they prove key control, not real-world identity.
+- **Declared value.** `faceValue` is a free-form string; the structured `value` field records the asset kind, amount, unit and confirmation target. Neither proves that the asset is genuine, legally sourced, or worth a particular amount in another currency.
+- **Coin rail trust.** The Bitcoin rail keeps one per-deal secp256k1 key on each machine, encrypted with that wallet's `wallet.key`. Losing `wallet.key` loses that half of the key. The read-only observer (default `mempool.space`) is a trust source. A pure 2-of-2 script cannot simultaneously prevent a client from withholding the release signature and a hero from refusing to pre-sign the refund; the manual documents both gaps.
+- **AI semantics.** The AI still interprets meaning. v0.1.1 requires it to declare subject / attribution / form / negation / time checks and downgrades any non-matching release to a refund, but the model can mislabel its own checks. Write acceptance criteria as checkable text or artifacts, and keep human review for high-stakes deals.
+- **Escrow location.** File ciphertext lives in the posting wallet's directory. Coin funds live at the on-chain 2-of-2 address, not in the data directory; deleting local data does not move on-chain funds, but it can lose the local per-deal key needed to sign. Back up the data directory if you care about the records.
+
+What *is* enforced:
+
+- One wallet cannot accept its own quest.
+- Only the client or the hero can act on a deal.
+- Money is claimable only after settlement, by the correct party, and only once.
+- A record is `real: true` only when both signatures verify.
+- Unknown deals return `404`; errors are one line and do not leak stack traces or filesystem internals.
+
+---
+
+## Data layout
+
+```
+data/
+  config.json                 # defaultWallet, AI settings, onboarding flag, crypto choice
+  wallets/
+    <walletId>/
+      profile.json            # name, createdAt, walletId
+      id.key                  # Ed25519 private key (PEM)
+      wallet.key              # per-wallet AES seal key
+      store.json              # this wallet's deals
+      escrow/                 # ciphertext files (.enc)
+```
+
+`.gitignore` excludes `data/`, `.demo/`, `node_modules/`, keys, secrets and logs. **Never commit `data/`** — it contains identities and transaction history.
+
+---
+
+## Tests
+
+```bash
+cd logideal
+node test/run.js          # core smoke tests: wallets, dual-sign, escrow, crypto, i18n, onboarding copy
+node test/value.js        # structured value: integer amounts, partial release, indivisible assets
+node test/schema.js       # card/record schemas + canonicalize
+node test/identify.js     # local file identification: magic bytes, size, SHA-256, preview binding
+node test/peer.js         # two independent stores, signed cards, version gate, receipts
+node test/observer.js     # read-only BTC observer: addresses, confirmations, UTXOs, ownership proof
+node test/psbt.js         # offline 2-of-2 PSBT engine: build, sign, verify, finalize
+node test/receipt.js      # uniform receipts: sha256 / txid / none, record-body binding
+node test/coin.js         # BTC 2-of-2 rail: post, fund, presign, release, refund, verify
+node test/rail.js         # verdict -> asset rail seam (release/refund/failure rollback)
+node test/api.js          # REST end-to-end (port 8799/8794)
+node test/mcp.js          # MCP end-to-end over stdio
+node test/connector.js    # connector gates
+node test/deadline.js     # signed deadlines, delivery, auto-release, objection/review, version takeover
+```
+
+All fourteen suites are dependency-free and offline (the chain and AI tests use fakes).
+
+---
+
+## Architecture
+
+```
+src/
+  wallet.js       wallet = account = identity; keys, IDs, default wallet, host
+  deal.js         state machine, JSON persistence, mirror sync, dual-signed records
+  escrow.js       intake / verify / release / burn orchestration (per-wallet key)
+  identify.js     local asset identification (magic bytes, size, SHA-256, preview)
+  value.js        structured value, partial release, indivisible assets
+  crypto.js       algorithm registry; default AES-256-GCM implementation
+  adjudicator.js  mock / manual / OpenAI-compatible adjudicators + AML prompt layer
+  connector.js    connector registry, allow/deny list, quarantine
+  rail.js         asset-rail registry and optional hooks (file / manual / btc-coin)
+  receipt.js      uniform receipts (sha256 / txid / none, executable flag)
+  observer.js     read-only chain-observer registry
+  peer.js         signed cross-machine cards and record verification
+  api.js          REST API (node:http, zero dependencies)
+  mcp.js          MCP server (stdio JSON-RPC 2.0)
+  index.js        public exports
+  plugins/
+    btc-readonly.js   read-only BTC observer (optional)
+    btc-psbt.js       offline 2-of-2 PSBT engine (optional)
+    btc-keys.js       per-deal secp256k1 keys, encrypted with wallet.key
+    btc-coin-rail.js  BTC 2-of-2 coin rail (optional)
+ui/
+  index.html      single-file UI (no build step)
+```
+
+Every module can be imported independently. That is also how an agent can reuse the core without the HTTP shell.
+
+---
+
+## Known limitations and roadmap
+
+- Cross-machine signed cards and dual signatures are implemented; device sync and a public reputation layer are not.
+- Escrow is local for files; the optional coin rail uses an on-chain 2-of-2 address but does not broadcast. There is no platform custody.
+- The AI arbiter's semantic reasoning is not formally verifiable. v0.1.1 adds a deterministic proposition gate, but it only enforces the checks the model reports.
+- The coin rail has no web-UI flow in this release; use REST or MCP. It supports full release / full refund on mainnet only.
+- Legacy single-wallet `data/` layouts are not migrated. Delete the directory for a clean instance.
+- The UI is a single HTML file by design; there is no build pipeline.
+
+---
+
+## License
+
+LogiDeal is released under the **GNU Affero General Public License v3.0 only (AGPL-3.0-only)**. The full text is in [`LICENSE`](../LICENSE).
+
+- You may use, modify and distribute it. Modified versions must remain AGPL-3.0.
+- **Providing it as a network service counts as distribution** (AGPL §13): you must offer the corresponding source to users.
+- No warranty (AGPL §§15–16). Evaluate the risks before using real assets.
+
+---
+
+## 中文 / 日本語
+
+- **中文**：LogiDeal 是一个本机优先的「委托钱包」：委托方把报酬加密托管，受托方接单并提交证明，AI 或当事人裁决后放款或退款。界面支持中文 / English / 日本語（默认英语），首次进入会引导你给钱包取名并说明完整流程。快速开始：双击 `logideal\start.bat`，或 `npm start` 后打开 <http://127.0.0.1:8787/>。AI 接入见 `logideal_health`、`/api` 与 `/openapi.json`。
+- **日本語**：LogiDeal はローカル優先の「依頼ウォレット」です。依頼者が報酬を暗号化して預託し、受託者が履行証明を提出、AI または当事者が裁定して支払い／返金します。UI は英語（既定）・中文・日本語に対応し、初回は財布の命名と一連の流れを案内します。`logideal\start.bat` をダブルクリックするか、`npm start` のあと <http://127.0.0.1:8787/> を開いてください。
