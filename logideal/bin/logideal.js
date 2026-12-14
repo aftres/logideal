@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import {
   startApi, readLocalConfig, DEFAULT_CRYPTO, registerCrypto, getCrypto, listCryptos, setActiveCrypto,
+  loadTransportPlugin, loadConfiguredTransportPlugin,
 } from '../src/index.js';
 import { registerBtcReadonly } from '../src/plugins/btc-readonly.js';
 import { registerBtcCoinRail } from '../src/plugins/btc-coin-rail.js';
@@ -66,6 +67,18 @@ if (cryptoPath) {
     die(`数据目录要求加密算法「${wanted}」，但本次启动未提供 --crypto <模块路径>；为避免静默降级已停止启动`);
   }
   setActiveCrypto(wanted || DEFAULT_CRYPTO);
+}
+
+// 传输通道插件（T16.x）：--transport <path> 优先，否则读 config.json 的 transportPlugin。
+// 通道是可选的（不配也能用导出/导入卡片），所以加载失败只报一句，不拦启动；但绝不装作加载成功。
+{
+  const transportPath = arg('transport');
+  try {
+    if (transportPath) await loadTransportPlugin(transportPath);
+    else await loadConfiguredTransportPlugin(root);
+  } catch (e) {
+    console.error(`[logideal] 传输通道插件没加载：${oneLine(e)}`);
+  }
 }
 
 startApi({ port, root });

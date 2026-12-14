@@ -13,6 +13,7 @@ import {
 import { escrow } from './escrow.js';
 import { listCryptos, activeCryptoName, setActiveCrypto } from './crypto.js';
 import { listRails, getRail } from './rail.js';
+import { listTransports, effectiveTransportSettings, probeRelay } from './transports.js';
 import { listObservers, verifyPayment as verifyChainPayment, verifyAddressProof as verifyChainAddressProof, buildAddressChallenge as buildChainChallenge } from './observer.js';
 import { openWalletHost, walletIdShort, legacyStructureNotice, renameWallet } from './wallet.js';
 import {
@@ -771,6 +772,17 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           });
         }
       }
+      // 传输通道（T16.x）：列出已注册的通道 + 本机配置的中继地址，顺手探活。
+      // 跟 AI 配置一样：地址由用户自己填，我们不托管任何中继。
+      if (req.method === 'GET' && url.pathname === '/transports') {
+        const eff = effectiveTransportSettings(root);
+        const relay = eff.relayUrl ? await probeRelay(eff.relayUrl, 2000) : { ok: false, error: 'not configured' };
+        return ok(res, {
+          transports: listTransports(),
+          configured: { relayUrl: eff.relayUrl, transportPlugin: eff.transportPlugin },
+          relay,
+        });
+      }
       // T9.3 AI 配置：保存到 data/config.json（只写此文件；key 不回显）
       // A2（P1 配置被抹）：留空语义统一——aiKey/aiBaseUrl/aiModel 空字符串或 undefined = 保持已有值，只有非空才覆盖
       if (req.method === 'POST' && url.pathname === '/config') {
@@ -784,13 +796,22 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
         keepIfEmpty('aiKey');
         keepIfEmpty('aiBaseUrl');
         keepIfEmpty('aiModel');
+        // 传输通道（T16.x）：relayUrl = 你自己开的中继地址；transportPlugin = 自定义通道插件文件。
+        // 空 = 不改；显式 null = 清空（关掉这个通道）。
+        const relayUrl = String(body.relayUrl ?? '').trim();
+        if (relayUrl && !/^https?:\/\//i.test(relayUrl)) throw new Error('relayUrl must start with http:// or https://');
+        for (const k of ['relayUrl', 'transportPlugin']) {
+          if (Object.prototype.hasOwnProperty.call(body, k) && body[k] === null) delete next[k];
+          else keepIfEmpty(k);
+        }
         // T13 Step 3：加密方式下拉（只列已注册算法）。切换只影响“新封印”，旧 asset 按自身 crypto 解。
         const cryptoName = String(body.crypto ?? '').trim();
         if (cryptoName) { setActiveCrypto(cryptoName); next.crypto = cryptoName; }
         await writeFile(join(root, 'config.json'), JSON.stringify(next, null, 2));
         ensureAiAdjudicator(root); // 保存即生效，无需重启
         const eff = effectiveAiSettings(root);
-        return ok(res, { saved: true, aiKeySet: !!next.aiKey || !!eff.aiKey, aiBaseUrl: next.aiBaseUrl || '', aiModel: next.aiModel || '', crypto: activeCryptoName() });
+        const tr = effectiveTransportSettings(root);
+        return ok(res, { saved: true, aiKeySet: !!next.aiKey || !!eff.aiKey, aiBaseUrl: next.aiBaseUrl || '', aiModel: next.aiModel || '', crypto: activeCryptoName(), relayUrl: tr.relayUrl });
       }
       // T10.2 一键对接本机 opencode：把 logideal MCP 写入 ~/.config/opencode/opencode.jsonc（或 .json）
       // 注释安全 merge：有注释做文本级插入（保留注释），无注释走 JSON.parse；
@@ -1009,7 +1030,7 @@ function apiIndex() {
       'POST /deals/:id/export {wallet,kind}', 'POST /deals/import {wallet,card}',
       'GET /peers', 'GET /peers/card', 'POST /peers {wallet,card}',
       'POST /connectors', 'POST /connectors/:id/deny', 'POST /connectors/quarantine-scan',
-      'POST /config', 'POST /ai-draft', 'POST /setup-opencode',
+      'POST /config', 'GET /transports', 'POST /ai-draft', 'POST /setup-opencode',
       'GET /observers', 'POST /verify/payment', 'POST /verify/address', 'POST /verify/address/challenge',
     ],
     mcp: 'stdio: node bin/logideal-mcp.js --data <dir>',

@@ -49,5 +49,14 @@ export {
   capsuleCommit, fileKeyAad, CARD_ENCRYPTION_ALG, FILE_KEY_CAPSULE_ALG,
 } from './filekey.js';
 export { createDealFileKey, readDealFileKey, hasDealFileKey } from './deal-filekey.js';
+export {
+  MAX_BOX_BYTES, createTransportIdentity, transportPublicFromB64, mailboxIdOf,
+  issueToken, verifyToken, sealBox, openBox,
+} from './transport.js';
+export {
+  registerTransport, getTransport, listTransports, transportFor,
+  sendBox, receiveBoxes, ackBoxes, relayChannel, folderChannel,
+  effectiveTransportSettings, probeRelay, loadTransportPlugin, loadConfiguredTransportPlugin,
+} from './transports.js';
 export { startMcp, PROTOCOL_VERSION } from './mcp.js';
 export { ConnectorRegistry, QUARANTINE } from './connector.js';
