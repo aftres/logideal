@@ -1,0 +1,52 @@
+{
+  "name": "logideal",
+  "version": "0.2.3",
+  "description": "LogiDeal — deterministic AI-adjudicated quest wallet core (v0.1: encrypted money escrow + minimal API)",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "logideal": "bin/logideal.js",
+    "logideal-mcp": "bin/logideal-mcp.js",
+    "logideal-relay": "bin/logideal-relay.js",
+    "logideal-transport": "bin/logideal-transport.js"
+  },
+  "scripts": {
+    "start": "node bin/logideal.js",
+    "relay": "node bin/logideal-relay.js",
+    "test": "node test/run.js",
+    "test:schema": "node test/schema.js",
+    "test:value": "node test/value.js",
+    "test:identify": "node test/identify.js",
+    "test:peer": "node test/peer.js",
+    "test:observer": "node test/observer.js",
+    "test:psbt": "node test/psbt.js",
+    "test:receipt": "node test/receipt.js",
+    "test:coin": "node test/coin.js",
+    "test:deadline": "node test/deadline.js",
+    "test:filekey": "node test/filekey.js",
+    "test:transport": "node test/transport.js",
+    "test:nostr": "node test/nostr.js",
+    "test:courier": "node test/courier.js",
+    "test:api-courier": "node test/api-courier.js"
+  },
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aftres/logideal.git"
+  },
+  "homepage": "https://github.com/aftres/logideal#readme",
+  "bugs": {
+    "url": "https://github.com/aftres/logideal/issues"
+  },
+  "keywords": [
+    "escrow",
+    "wallet",
+    "ai",
+    "mcp",
+    "local-first",
+    "agpl"
+  ]
+}
