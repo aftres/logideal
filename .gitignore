@@ -1,0 +1,39 @@
+# LogiDeal .gitignore
+
+# dependencies
+node_modules/
+
+# secrets & keys — 永不入库
+.env
+.env.*
+*.key
+*.pem
+secrets/
+wallet-*.json
+hardhat.config.local.*
+
+# build artifacts
+dist/
+build/
+cache/
+artifacts/
+coverage/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# logs
+*.log
+npm-debug.log*
+
+# runtime data & demos（交易数据属于运行时产物，不入库）
+data/
+.demo/
+
+# graphify 知识图谱重建前可忽略缓存（graphify-out/ 本体入库）
+graphify-out/.cache/
+# graphify update 会在更新前备份旧图，备份不重复入库
+graphify-out/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
