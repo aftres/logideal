@@ -1,0 +1,45 @@
+{
+  "$id": "logideal/verdict@0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "outcome": { "enum": ["release", "refund"] },
+    "ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+    "reason": { "type": "string", "maxLength": 1000 },
+    "amlFlags": { "type": "array", "items": { "type": "string" } },
+    "proposition": { "type": "string", "maxLength": 500 },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subject": { "enum": ["match", "mismatch", "unclear"] },
+        "attribution": { "enum": ["match", "mismatch", "unclear"] },
+        "form": { "enum": ["match", "mismatch", "unclear"] },
+        "negation": { "enum": ["match", "mismatch", "unclear"] },
+        "time": { "enum": ["match", "mismatch", "unclear"] }
+      },
+      "required": ["subject", "attribution", "form", "negation", "time"]
+    },
+    "adjudicator": { "type": "string" },
+    "at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "gate": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "original": { "enum": ["release"] },
+            "failures": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["original", "failures"]
+        }
+      ]
+    }
+  },
+  "required": ["outcome", "ratio", "reason", "amlFlags"]
+}
