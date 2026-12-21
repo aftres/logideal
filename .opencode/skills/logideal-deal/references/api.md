@@ -1,0 +1,98 @@
+# LogiDeal REST API Cheatsheet (v0.2.6)
+
+All bodies are JSON. `wallet` accepts a wallet id or wallet name; omit it to
+use the default wallet. Errors are `{ "error": "..." }` with HTTP 400/403/404.
+
+## Health and Wallets
+
+| Method | Path | Body | Notes |
+| --- | --- | --- | --- |
+| GET | `/health` | — | `{ ok, version, wallets, defaultWallet, ready, hint }`. `ready:true` requires at least two wallets (same-machine flow). A single-wallet machine is fine for a cross-machine party. |
+| GET | `/wallets` | — | Array of `{ walletId, short, name, createdAt, default }`. |
+| POST | `/wallets` | `{ name }` | Create a wallet; returns `{ walletId, name, ... }`. |
+| POST | `/wallets/:id/default` | `{}` | Set the default wallet. |
+
+## Pairing and Transport
+
+| Method | Path | Body | Notes |
+| --- | --- | --- | --- |
+| GET | `/peers/card?wallet=` | — | Lazily creates the transport identity if missing. Returns `{ wallet, card, pair, invite, transport:{ kind, mailboxId, relays, path } }`. `card` is a JSON string (pair-card); `pair` is the same card as a one-line invite token (`logideal-pair:v1:...`). |
+| POST | `/peers` | `{ wallet, card }` | Import the peer pair card. `card` accepts the one-line invite token, the legacy pair-card JSON string, or the parsed object. If this wallet has armed undelivered deals, the matching newest one is auto-pushed to the new peer. Returns `{ ok, walletId, name, isNew, transport, dispatched? }`. |
+| GET | `/peers?wallet=` | — | `{ ok, wallet, peers:[{ walletId, name, transport }] }`. |
+| GET | `/transport/status?wallet=` | — | `{ ok, wallet, ready, identity:{ pub, mailboxId }, relays, inbox, peers, watch }`. Read-only; does not create an identity. `watch` reports the live receive watcher. |
+| POST | `/transport/configure` | `{ wallet?, probe?: true\|false, relays?: [url] }` | Save explicit relays, or (when `probe:true`) probe reachable relays and keep the working ones. Does not probe unless called. |
+| POST | `/transport/pull` | `{ wallet, after? }` | Manual pull (debug only). Normal flow receives through the live watch (folder `fs.watch` / Nostr subscription) plus startup pull; a 30-second poll is only a fallback. |
+| POST | `/transport/send` | `{ wallet, to, card }` | Push an already-produced card string to a peer (manual resend). |
+
+### Channels
+
+- The default inbox is `nostr`: public relays listed on the transport identity,
+  sealed box limited to 40,000 bytes, no ACK or delete, and relay retention
+  commonly 1–7 days.
+- `folder`: a directory both machines can read (`inbox.kind = "folder"`, `path`).
+  Suitable for large files, LAN, or synced folders.
+- Prefer `ld.mjs init` (or `POST /transport/configure { probe: true }`) so only
+  reachable relays end up in the pair card. Manual relay setup before creating
+  the identity:
+
+  ```
+  node bin/logideal-transport.js invite --data <data-dir> \
+    --relay wss://relay.nostr.net --relay wss://relay.fountain.fm --no-probe
+  ```
+
+  This creates `transport/identity.json` with only those relays.
+- Switch the inbox to a shared folder (before generating pair cards) from the
+  app directory:
+
+  ```
+  node --input-type=module -e "import { setCourierInbox } from './src/courier.js'; console.log(JSON.stringify(setCourierInbox('<abs data dir>', { kind:'folder', path:'<shared dir>' })))"
+  ```
+
+## Deals
+
+| Method | Path | Body | Notes |
+| --- | --- | --- | --- |
+| GET | `/deals?wallet=` | — | Array of deals visible to the wallet (own deals plus designated posted deals). |
+| GET | `/deals/:id?wallet=` | — | Full deal copy. |
+| POST | `/deals` | `{ wallet, title, terms, faceValue?, filePath? \| (filename + contentBase64), designatedHero?, pushTo?, deadlines?, rail? }` | Client posts. `filePath` must be absolute. `deadlines = { acceptBy, deliverBy, reviewSec, objectionSec, deliveryGraceSec, autoConfirm }` (ISO date strings and seconds). Auto-pushes the deal card to `designatedHero` (or `pushTo`). Returns deal fields plus `push`. |
+| POST | `/deals/:id/accept` | `{ wallet }` | Hero accepts. Auto-pushes the accept card to the client; the client then automatically pushes the encrypted file-card back (or, on the same machine, the ciphertext is imported into the hero wallet directly). Returns the deal plus `push`. |
+| POST | `/deals/:id/task-code` | `{ wallet }` | Client only, posted deals only. Arms the deal for auto-delivery and returns `{ dealId, wallet, title, hero, armedAt, pair, code }`. `code` is the combined one-line task code (`logideal-task:v1:...`) carrying the signed pair card + deal id; `pair` is the ordinary pair invite token. Sending this one code to the hero is enough: no separate invite paste is needed. |
+| POST | `/tasks/import` | `{ code, wallet?, waitSec? }` | Paste/scan a combined task code. Auto-picks the matching local wallet (explicit `wallet` → token `hero` if local → existing non-client copy → default non-client wallet), imports the poster pair card, auto-returns this wallet's pair card, and waits up to `waitSec` (default 20, clamp 0–60) for the signed deal card. Returns `{ ok, dealId, wallet, walletName, peer, returned, delivered, waitedSec, deal }`. `POST /deals/import { card, wallet?, waitSec? }` also recognizes task codes and delegates here. |
+| POST | `/deals/:id/export` | `{ wallet, kind: "file" \| "deal" \| "accept" \| "deliver" \| "verdict" \| "confirm" \| ..., push?: false, to? }` | Generates a signed card and, unless `push:false`, pushes it to the peer. Since v0.2.7 `kind:"file"` is pushed automatically when the accept card arrives (and imported locally on the same machine); this endpoint remains for resends and manual fallback. |
+| POST | `/deals/:id/deliver` | `{ wallet, note? }` | Hero marks the deal delivered (starts the review window). Auto-pushes the deliver card. |
+| POST | `/deals/:id/object` | `{ wallet, reason }` | Client objects during the review window. Auto-pushes the objection card. |
+| POST | `/deals/:id/settle` | `{ wallet, adjudicator:"manual", outcome:"release"\|"refund", reason, party: wallet }` | Client or hero settles. Auto-pushes the verdict card (release includes the key capsule). Returns the deal plus `push`. |
+| POST | `/deals/:id/confirm` | `{ wallet }` | Hero confirms after the verdict card arrives, completing the record (`real:true`), and pushes the confirm card to the client. Returns `{ dealId, recordHash, real, push }`. |
+| GET | `/deals/:id/download?party=` | — | One-shot: returns 200 with decrypted bytes for the hero when `settled`, or the client when `failed`; otherwise 403. A second call returns 403 because the ciphertext is burned. |
+| GET | `/deals/:id/receipt?wallet=` | — | `{ ok, receipt, verification }` for a settled release (client or hero only; 403 otherwise, 400 if not settled). Schema `logideal-deal-receipt@1`: record + party public keys + recordHash. No private keys, plaintext or local paths. |
+| GET | `/deals/:id/proof?wallet=` | — | `{ ok, proof, verification }` full-chain Deal Proof (`logideal-deal-proof@1`): signed posted/accepted snapshots + receipt + rail release receipt. Client wallet only (hero/third party 403). Verify offline with `logideal-verify` or MCP. |
+
+## Push Result Shape
+
+`push` is `null` only when `push:false` was requested; otherwise:
+
+```
+{ ok: true|false, to: "<walletId>", transport: "nostr"|"folder"|..., bytes: N, ref: "...", duplicate: false, error?: "..." }
+```
+
+If `push.ok` is false, the local action still happened (the card was signed and
+saved). Use `resend --kind <kind>` after fixing connectivity.
+
+## Common Errors
+
+- `403 forbidden: money is downloadable only after settle (hero) or fail (client)` — normal before the verdict.
+- `403 ... already retrieved ...` — expected on a second download.
+- `only the hero can confirm this deal` or `only the client can export the file card` — wrong wallet or role.
+- `deal is accepted, cannot take a delivery` (and similar) — out-of-order step.
+- `channel max ... box ...` — sealed box exceeds 40 KB on Nostr; use folder or relay, configured before pair cards are exchanged.
+- `timed out waiting ...` — the peer has not acted yet or its API is stopped; keep the API running on both sides. The live watch imports cards near real time (startup pull covers offline time; 30 s poll is only a fallback).
+
+## Offline verification
+
+- `logideal-verify <receipt-or-proof.json> [--json]` (or `-` for stdin) auto-detects
+  `logideal-deal-receipt@1` / `logideal-deal-proof@1`; exit 0 valid, 1 invalid.
+- MCP: `logideal_deal_receipt {id, wallet?}`, `logideal_verify_receipt {receipt}`,
+  `logideal_deal_proof {id, wallet?}`, `logideal_verify_proof {proof}`.
+- A valid receipt/proof confirms consistency of signed records, settlement
+  confirmations and rail receipt; it does not prove on-chain movement, off-line
+  delivery, or real-world identity. Test deals export with verification `ok:false`.
