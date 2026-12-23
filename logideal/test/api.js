@@ -852,6 +852,49 @@ assert.equal(auto.state, 'settled', 'D-56: auto-confirm settles after the review
 assert.equal(auto.record.autoConfirmed, true, 'D-56: record is marked auto-confirmed');
 assert.ok(auto.record.deadlines, 'D-56: record carries the signed deadlines');
 
+// v0.2.8：默认 reviewSec=0 = 交付即放行；同机委托方副本在本机时由委托方软件立即签放行。
+const nowMsImm = Date.now();
+const defaultDeadlineDeal = await post('/deals', {
+  wallet: alice.walletId, title: '立即放行默认 API', filename: 'coins.png',
+  contentBase64: Buffer.from('fake-money-bytes-immediate-default').toString('base64'),
+  faceValue: '1 图片币', terms: '交付即放行',
+  deadlines: {
+    acceptBy: new Date(nowMsImm + 3600 * 1000).toISOString(),
+    deliverBy: new Date(nowMsImm + 2 * 3600 * 1000).toISOString(),
+  },
+});
+assert.equal(defaultDeadlineDeal.deadlines.reviewSec, 0, 'v0.2.8: omitted reviewSec defaults to 0');
+await post(`/deals/${defaultDeadlineDeal.id}/accept`, { wallet: carol.walletId });
+const instantDeliver = await post(`/deals/${defaultDeadlineDeal.id}/deliver`, { wallet: carol.walletId, note: '立即交付' });
+assert.equal(instantDeliver.state, 'settled', 'v0.2.8: reviewSec=0 delivery releases immediately when the client copy is local');
+assert.equal(instantDeliver.verdict.autoConfirmed, true, 'v0.2.8: immediate release is marked auto-confirmed');
+assert.equal(instantDeliver.record.autoConfirmed, true, 'v0.2.8: immediate-release record carries autoConfirmed');
+assert.equal(instantDeliver.record.real, true, 'v0.2.8: both local signers verify the immediate release');
+const instantAgain = await post(`/deals/${defaultDeadlineDeal.id}/auto-confirm`, { wallet: alice.walletId });
+assert.ok(instantAgain.error, 'v0.2.8: an already settled immediate deal cannot be auto-confirmed twice');
+
+// autoConfirm=false：即使 reviewSec=0 也不自动放行，由委托方手动确认。
+const noAutoDeal = await post('/deals', {
+  wallet: alice.walletId, title: '立即放行关闭 API', filename: 'coins.png',
+  contentBase64: Buffer.from('fake-money-bytes-immediate-off').toString('base64'),
+  faceValue: '1 图片币', terms: '需要手动确认',
+  deadlines: {
+    acceptBy: new Date(nowMsImm + 3600 * 1000).toISOString(),
+    deliverBy: new Date(nowMsImm + 2 * 3600 * 1000).toISOString(),
+    reviewSec: 0, autoConfirm: false,
+  },
+});
+await post(`/deals/${noAutoDeal.id}/accept`, { wallet: carol.walletId });
+const noAutoDeliver = await post(`/deals/${noAutoDeal.id}/deliver`, { wallet: carol.walletId, note: '手动确认' });
+assert.equal(noAutoDeliver.state, 'accepted', 'v0.2.8: autoConfirm=false keeps an immediate deal delivered');
+assert.equal(noAutoDeliver.review.deadline, noAutoDeliver.delivery.at, 'v0.2.8: reviewSec=0 deadline equals delivery time');
+const noAutoEarly = await post(`/deals/${noAutoDeal.id}/auto-confirm`, { wallet: alice.walletId });
+assert.ok(String(noAutoEarly.error).includes('disabled'), 'v0.2.8: auto-confirm reports disabled when autoConfirm=false');
+const noAutoObject = await post(`/deals/${noAutoDeal.id}/object`, { wallet: alice.walletId, reason: '太晚了' });
+assert.ok(String(noAutoObject.error).includes('不能再提出异议'), 'v0.2.8: no objection window exists for reviewSec=0');
+const noAutoManual = await post(`/deals/${noAutoDeal.id}/settle`, { wallet: alice.walletId, adjudicator: 'manual', outcome: 'release', reason: '手动确认放行' });
+assert.equal(noAutoManual.state, 'settled', 'v0.2.8: client can still confirm receipt manually when autoConfirm=false');
+
 const objectionDeal = await post('/deals', {
   wallet: alice.walletId, title: '异议 API', filename: 'coins.png',
   contentBase64: Buffer.from('fake-money-bytes-objection-api').toString('base64'),

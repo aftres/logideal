@@ -63,11 +63,14 @@ try {
     assert.throws(() => normalizeDeadlines({ acceptBy: iso(Date.now() - 1000), deliverBy: iso(Date.now() + HOUR) }, now), /future/, 'acceptBy must be in the future');
     assert.throws(() => normalizeDeadlines({ acceptBy: iso(Date.now() + HOUR), deliverBy: iso(Date.now() + 500) }, now), /after/, 'deliverBy must be after acceptBy');
     assert.throws(() => normalizeDeadlines({ acceptBy: iso(Date.now() + HOUR), deliverBy: iso(Date.now() + 2 * HOUR), reviewSec: DEADLINE_LIMITS.reviewSecMax + 1 }), /7 days/, 'review window is capped at 7 days');
+    assert.throws(() => normalizeDeadlines({ acceptBy: iso(Date.now() + HOUR), deliverBy: iso(Date.now() + 2 * HOUR), reviewSec: -1 }), /between 0/, 'negative review window is rejected');
     assert.throws(() => normalizeDeadlines({ acceptBy: iso(Date.now() + HOUR), deliverBy: iso(Date.now() + 2 * HOUR), objectionSec: DEADLINE_LIMITS.objectionSecMax + 1 }), /3 days/, 'objection window is capped at 3 days');
     const d = normalizeDeadlines({ acceptBy: iso(Date.now() + HOUR), deliverBy: iso(Date.now() + 2 * HOUR) }, now);
-    assert.equal(d.reviewSec, 48 * 3600, 'default review window = 48h');
+    assert.equal(d.reviewSec, 0, 'default review window = 0 (immediate release on delivery)');
     assert.equal(d.objectionSec, 24 * 3600, 'default objection window = 24h');
     assert.equal(d.autoConfirm, true, 'auto-confirm defaults on');
+    const custom = normalizeDeadlines({ acceptBy: iso(Date.now() + HOUR), deliverBy: iso(Date.now() + 2 * HOUR), reviewSec: 3600 }, now);
+    assert.equal(custom.reviewSec, 3600, 'custom review window is accepted');
   }
 
   // ===== 2. 挂单：期限进签名快照 =====
@@ -125,6 +128,33 @@ try {
     const heroCopy = w.heroStore.get(d.id);
     assert.equal(heroCopy.state, 'settled', 'mirror is settled too');
     assert.equal(heroCopy.recordHash, settled.recordHash, 'both sides hash the same record');
+    rmSync(w.client.dir, { recursive: true, force: true });
+    rmSync(w.hero.dir, { recursive: true, force: true });
+  }
+
+  // ===== 4b. reviewSec=0：交付即到期，委托方软件立刻放行 =====
+  {
+    const w = wallets();
+    const d = await newDeal(w, { deadlineOverrides: { reviewSec: 0 } });
+    assert.equal(d.deadlines.reviewSec, 0, 'signed snapshot records zero review window');
+    acceptQuest(w.clientStore, d.id, w.hero.walletId, { signer: w.hero, mirrors: [w.heroStore] });
+    const delivered = deliverQuest(w.clientStore, d.id, w.hero.walletId, { mirrors: [w.heroStore], note: '立即放行' });
+    assert.equal(delivered.review.deadline, delivered.delivery.at, 'review window is already expired at delivery');
+    assert.throws(() => objectQuest(w.clientStore, d.id, w.client.walletId, '来不及了'), /确认期已过/, 'no objection window for immediate release');
+    await assert.rejects(
+      () => autoConfirmQuest(w.clientStore, d.id, { caller: w.hero.walletId }),
+      /only the client/,
+      'the hero still cannot force immediate release',
+    );
+    const settled = await autoConfirmQuest(w.clientStore, d.id, {
+      caller: w.client.walletId,
+      signers: { client: w.client, hero: w.hero },
+      mirrors: [w.heroStore],
+    });
+    assert.equal(settled.state, 'settled', 'immediate release settles without waiting');
+    assert.equal(settled.record.autoConfirmed, true, 'immediate release is marked auto-confirmed');
+    assert.equal(settled.record.deliveredAt, delivered.delivery.at, 'record carries delivery time');
+    assert.equal(w.heroStore.get(d.id).state, 'settled', 'hero mirror is settled too');
     rmSync(w.client.dir, { recursive: true, force: true });
     rmSync(w.hero.dir, { recursive: true, force: true });
   }

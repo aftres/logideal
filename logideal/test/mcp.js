@@ -179,6 +179,37 @@ assert.ok(String(manualBad.error).includes('only a deal party'), 'one-line rejec
   const auto = await call('logideal_auto_confirm', { id: dAc.deal.id, wallet: 'alice' });
   assert.equal(auto.deal.state, 'settled', 'D-56: auto-confirm after the review deadline');
   assert.equal(auto.deal.record.autoConfirmed, true, 'D-56: record is marked autoConfirmed');
+
+  // v0.2.8：省略 reviewSec = 默认 0，同机双钱包交付即由委托方软件放行。
+  const nowMs2 = Date.now();
+  const mkInstant = (extra = {}) => ({
+    acceptBy: new Date(nowMs2 + 3600 * 1000).toISOString(),
+    deliverBy: new Date(nowMs2 + 2 * 3600 * 1000).toISOString(),
+    objectionSec: 3600, deliveryGraceSec: 86400, autoConfirm: true, ...extra,
+  });
+  const dInst = await call('logideal_create_deal', {
+    wallet: 'alice', title: 'MCP立即放行', filePath: join(root, 'coins.png'), faceValue: '1 图片币', deadlines: mkInstant(),
+  });
+  assert.equal(dInst.deal.deadlines.reviewSec, 0, 'v0.2.8: MCP create defaults reviewSec to 0');
+  await call('logideal_accept_deal', { id: dInst.deal.id, wallet: 'bob' });
+  const instDelivered = await call('logideal_deliver_deal', { id: dInst.deal.id, wallet: 'bob', note: '立即交付' });
+  assert.equal(instDelivered.ok, true, 'v0.2.8: MCP deliver succeeds');
+  assert.equal(instDelivered.deal.state, 'settled', 'v0.2.8: MCP delivery releases immediately when the client wallet is local');
+  assert.equal(instDelivered.deal.record.autoConfirmed, true, 'v0.2.8: MCP immediate release record is auto-confirmed');
+  assert.ok(String(instDelivered.next).includes('logideal_download'), 'v0.2.8: immediate release tells the agent to download');
+
+  const dNoAuto = await call('logideal_create_deal', {
+    wallet: 'alice', title: 'MCP手动确认', filePath: join(root, 'coins.png'), faceValue: '1 图片币',
+    deadlines: mkInstant({ autoConfirm: false }),
+  });
+  await call('logideal_accept_deal', { id: dNoAuto.deal.id, wallet: 'bob' });
+  const noAutoDel = await call('logideal_deliver_deal', { id: dNoAuto.deal.id, wallet: 'bob' });
+  assert.equal(noAutoDel.deal.state, 'accepted', 'v0.2.8: MCP deliver stays accepted when autoConfirm=false');
+  const noAutoConfirm = await call('logideal_auto_confirm', { id: dNoAuto.deal.id, wallet: 'alice' });
+  assert.equal(noAutoConfirm.ok, false, 'v0.2.8: MCP auto-confirm refuses when disabled');
+  assert.ok(String(noAutoConfirm.error).includes('disabled'), 'v0.2.8: MCP auto-confirm explains disabled');
+  const manualDone = await call('logideal_settle', { id: dNoAuto.deal.id, wallet: 'alice', adjudicator: 'manual', outcome: 'release', reason: '手动确认' });
+  assert.equal(manualDone.deal.state, 'settled', 'v0.2.8: client can settle manually when autoConfirm=false');
 }
 
 // 3.6 D-23 测试任务：test:true → record.real 恒 false「测试」

@@ -38,7 +38,7 @@
           "properties": {
             "acceptBy": { "type": "string" },
             "deliverBy": { "type": "string" },
-            "reviewSec": { "type": "integer", "minimum": 1, "maximum": 604800 },
+            "reviewSec": { "type": "integer", "minimum": 0, "maximum": 604800 },
             "objectionSec": { "type": "integer", "minimum": 1, "maximum": 259200 },
             "deliveryGraceSec": { "type": "integer", "minimum": 0, "maximum": 86400 },
             "autoConfirm": { "type": "boolean" }

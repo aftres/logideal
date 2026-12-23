@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
-const BOOL_FLAGS = new Set(['auto-confirm', 'public', 'help', 'first-line', 'no-deadlines', 'default', 'no-return', 'no-probe', 'probe', 'accept', 'no-task']);
+const BOOL_FLAGS = new Set(['auto-confirm', 'no-auto-confirm', 'public', 'help', 'first-line', 'no-deadlines', 'default', 'no-return', 'no-probe', 'probe', 'accept', 'no-task']);
 const argv = process.argv.slice(2);
 const flags = {};
 const pos = [];
@@ -269,7 +269,7 @@ async function runCommand(c) {
           'task <task-code> [--wait-sec 30] [--accept]   (hero: auto-pick wallet + pair + wait for deal; --accept takes it)',
           'list', 'show <dealId>', 'verify <dealId>',
           'wait <dealId> --for <cond> [--timeout 300] [--interval 3]',
-          'post --title T --terms T (--file /abs/path | --content "text" --filename f.txt) [--hero W] [--to W] [--face "1 unit"] [--accept-in 3600] [--deliver-in 7200] [--review 3600] [--objection 3600] [--grace 86400] [--auto-confirm] [--no-task]',
+          'post --title T --terms T (--file /abs/path | --content "text" --filename f.txt) [--hero W] [--to W] [--face "1 unit"] [--accept-in 3600] [--deliver-in 7200] [--review 0] [--objection 3600] [--grace 86400] [--no-auto-confirm] [--no-task]  (default review 0 = immediate release on delivery; --review >0 sets a custom confirmation window)',
           'accept <dealId>',
           'send-file <dealId>',
           'deliver <dealId> [--note "..."]',
@@ -591,10 +591,10 @@ async function runCommand(c) {
         body.deadlines = {
           acceptBy: iso(now + acceptIn * 1000),
           deliverBy: iso(now + deliverIn * 1000),
-          reviewSec: num(flags.review, 3600),
+          reviewSec: num(flags.review, 0),
           objectionSec: num(flags.objection, 3600),
           deliveryGraceSec: num(flags.grace, 86400),
-          autoConfirm: !!flags['auto-confirm'],
+          autoConfirm: !flags['no-auto-confirm'],
         };
       }
       const r = await api('POST', '/deals', body);

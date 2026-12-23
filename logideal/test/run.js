@@ -436,6 +436,20 @@ assert.ok(uiSrc.includes('data-act="verdict"'), 'T9.7: manual verdict buttons re
   }
 }
 
+// ===== v0.2.8：已发布委托回看任务码/二维码 + 默认立即放行 / 自定义确认时间 =====
+{
+  assert.ok(uiSrc.includes('data-act="showTaskCode"'), 'v0.2.8: an own posted deal offers task code / QR re-open');
+  assert.ok(uiSrc.includes("S.lastCode=r.code") && uiSrc.includes("S.view='pubdone'"), 'v0.2.8: re-open reuses the QR page with the fresh code');
+  assert.ok(uiSrc.includes('/task-code`'), 'v0.2.8: re-open requests a combined task code from the API');
+  assert.ok(uiSrc.includes('id="fReviewMode"') && uiSrc.includes('value="instant" selected'), 'v0.2.8: create form defaults to immediate release');
+  assert.ok(uiSrc.includes('let reviewSec=0') && uiSrc.includes('reviewSec,objectionSec'), 'v0.2.8: default create payload uses reviewSec 0');
+  assert.ok(uiSrc.includes("t('dlReviewMode')") && uiSrc.includes("t('dlReviewCustom')") && uiSrc.includes("t('dlReviewTime')") && uiSrc.includes("t('dlReviewCustomNote')"), 'v0.2.8: custom confirmation window controls and explanation are rendered');
+  assert.ok(uiSrc.includes("7*86400") && uiSrc.includes("t('dlCustomBad')"), 'v0.2.8: custom confirmation window is validated and capped at 7 days');
+  assert.ok(uiSrc.includes("t('dlClientConfirming')") && uiSrc.includes("t('dlClientConfirmUntil')") && uiSrc.includes("t('dlClientConfirmNote')"), 'v0.2.8: hero is told the client is confirming the delivery with the deadline');
+  assert.ok(uiSrc.includes("t('dlInstantDone')") && uiSrc.includes("t('dlWaitInstant')") && uiSrc.includes("t('dlDeliveredCustom')"), 'v0.2.8: immediate-release and custom-window delivery feedback is wired');
+  assert.ok(uiSrc.includes('const d=r&&(r.deal||r)'), 'v0.2.8: deliver toast reads the flattened deliver response (live-test fix)');
+}
+
 // ===== T11.6 UI 洁癖（新 UI 版）：同功能单一入口；身份管理只在设置页 =====
 {
   const fn = (name) => {

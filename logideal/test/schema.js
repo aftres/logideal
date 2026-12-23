@@ -98,6 +98,14 @@ for (const name of ['envelope', 'deal-card', 'evidence-card', 'verdict', 'record
   bad.deadlines.reviewSec = 99999999;
   assert.ok(!validate('record', bad).ok, 'reviewSec above 7 days is rejected');
   cases++;
+  const zero = JSON.parse(JSON.stringify(rec));
+  zero.deadlines.reviewSec = 0;
+  assert.ok(validate('record', zero).ok, 'reviewSec 0 (immediate release) is accepted');
+  cases++;
+  const neg = JSON.parse(JSON.stringify(rec));
+  neg.deadlines.reviewSec = -1;
+  assert.ok(!validate('record', neg).ok, 'negative reviewSec is rejected');
+  cases++;
 }
 
 // 2c) D-56 deadline deal-card: new optional block validates; bad values fail

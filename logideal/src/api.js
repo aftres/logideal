@@ -80,9 +80,17 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
   };
   // v0.2.7：委托方收到接单卡后自动把加密文件卡推给受托方（先密文、后裁决钥匙胶囊）。
   // 不改卡片格式/签名；失败不记已发送，下一次拉取/定时扫描会重试。
+  // v0.2.8：委托方收到交付卡后，若该单是立即放行（reviewSec=0），马上由委托方软件
+  // 自动确认并推送裁决/钥匙胶囊；自定义确认期则交给定时器到期处理。
   const onCardImported = async ({ result }) => {
-    if (!result || result.type !== 'accept-card' || !result.dealId) return null;
-    try { return await autoSendFileForDeal(result.dealId); } catch { return null; }
+    if (!result || !result.dealId) return null;
+    if (result.type === 'accept-card') {
+      try { return await autoSendFileForDeal(result.dealId); } catch { return null; }
+    }
+    if (result.type === 'deliver-card') {
+      try { return await enforceDeadlines({ dealId: result.dealId }); } catch { return null; }
+    }
+    return null;
   };
   const ensureWatch = () => {
     if (courierWatcher) return courierWatcher;
@@ -351,22 +359,28 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
     };
   }
 
-  // D-56：确认期届满且无异议 → 委托方自己的软件签放行。
+  // D-56/v0.2.8：确认期届满且无异议 → 委托方自己的软件签放行。
+  // reviewSec=0 的单在交付时刻即到期，因此委托方软件一收到交付就立即放行。
   // 只处理“委托方钱包在这台机器上”的单；委托方关机就顺延到下次启动。
   // 受托方不能替委托方确认，所以这里绝不使用 hero-only 的副本。
-  async function enforceDeadlines() {
+  const deadlineReleasing = new Set();
+  async function enforceDeadlines({ dealId = null } = {}) {
+    const onlyId = dealId ? String(dealId) : null;
     let deals;
     try { deals = host.aggregate(); } catch { return; }
     for (const d of deals) {
+      if (onlyId && d.id !== onlyId) continue;
       if (!d.deadlines?.autoConfirm) continue;
       if (d.state !== 'accepted' || !d.delivery || !d.review || d.review.objection) continue;
       if (Date.now() < Date.parse(d.review.deadline)) continue;
+      if (deadlineReleasing.has(d.id)) continue;
       let copies;
       try { copies = host.locate(d.id); } catch { continue; }
       const clientCopy = copies.find((c) => c.deal.client === c.session.wallet.walletId);
       if (!clientCopy) continue; // 委托方钱包不在本机 → 不是它该自动放行的单
-      const parties = partySessions(clientCopy.deal);
+      deadlineReleasing.add(d.id);
       try {
+        const parties = partySessions(clientCopy.deal);
         const settled = await autoConfirmQuest(clientCopy.session.store, d.id, {
           caller: clientCopy.session.wallet.walletId,
           signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
@@ -386,6 +400,8 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
         }
       } catch {
         // 轨道失败/文件被占用 → 下一轮再试；状态不由这里强行改
+      } finally {
+        deadlineReleasing.delete(d.id);
       }
     }
   }
@@ -812,6 +828,9 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           }
           case 'deliver-card': {
             const r = importDeliverCard(w.store, w.wallet, env);
+            if (r.deal?.deadlines?.autoConfirm && Number(r.deal.deadlines.reviewSec) === 0) {
+              try { await enforceDeadlines({ dealId: r.deal.id }); } catch { /* auto release failure never fails import */ }
+            }
             return ok(res, { ok: true, type: 'deliver-card', dealId: r.deal.id, skipped: r.skipped });
           }
           case 'objection-card': {
@@ -1056,7 +1075,21 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           });
           const push = body.push === false ? null
             : await tryPushCard(caller.wallet, delivered, 'deliver', makeDeliverCard(caller.wallet, delivered, pushCardOpts(caller.wallet, delivered, 'deliver', caller.wallet.walletId)));
-          return ok(res, { ...annotate({ deal: delivered, wallet: caller.wallet }), push });
+          // v0.2.8：reviewSec=0 的立即放行单。委托方副本也在本机时，交付即由委托方软件放行；
+          // 跨机时由委托方收到 deliver-card 后立即放行（onCardImported / enforceDeadlines）。
+          const immediate = Number(delivered.deadlines?.reviewSec) === 0;
+          if (immediate && delivered.deadlines?.autoConfirm) {
+            try { await enforceDeadlines({ dealId: id }); } catch { /* timer will retry */ }
+          }
+          let outDeal = delivered;
+          if (immediate) {
+            try {
+              const copies = host.locate(id);
+              const mine = copies.find((c) => c.session.wallet.walletId === caller.wallet.walletId);
+              if (mine?.deal) outDeal = mine.deal;
+            } catch { /* keep the delivered copy */ }
+          }
+          return ok(res, { ...annotate({ deal: outDeal, wallet: caller.wallet }), push });
         }
         if (parts[2] === 'object') {
           // D-56：委托方在确认期内提出异议 → 复核
@@ -1560,9 +1593,9 @@ function apiIndex() {
       'POST /deals {wallet,title,filePath|contentBase64+filename,faceValue,terms}',
       'POST /deals/:id/accept {wallet}',
       'POST /deals/:id/evidence {wallet,content}',
-      'POST /deals/:id/deliver {wallet,note} (D-56: hero marks delivered)',
-      'POST /deals/:id/object {wallet,reason} (D-56: client objects in review window)',
-      'POST /deals/:id/auto-confirm {wallet} (D-56: client-side release after review window)',
+      'POST /deals/:id/deliver {wallet,note} (D-56: hero marks delivered; reviewSec=0 releases immediately)',
+      'POST /deals/:id/object {wallet,reason} (D-56: client objects in a custom review window)',
+      'POST /deals/:id/auto-confirm {wallet} (D-56/v0.2.8: client-side release after review window; immediate when reviewSec=0)',
       'POST /deals/:id/settle {wallet,adjudicator?}',
       'GET /deals/:id/download?party=<wallet> (settled hero / failed client)',
     ],
@@ -1607,9 +1640,9 @@ function openapiSpec() {
       '/deals/{id}': { get: { summary: 'Deal detail (404 if unknown)', responses: { 200: res, 404: res } } },
       '/deals/{id}/accept': { post: { summary: 'Accept as hero wallet (must differ from client)', responses: { 200: res } } },
       '/deals/{id}/evidence': { post: { summary: 'Submit evidence', responses: { 200: res } } },
-      '/deals/{id}/deliver': { post: { summary: 'D-56: hero marks the deal delivered; starts the client review window', responses: { 200: res } } },
-      '/deals/{id}/object': { post: { summary: 'D-56: client objects within the review window; moves the deal to adjudicating', responses: { 200: res } } },
-      '/deals/{id}/auto-confirm': { post: { summary: 'D-56: client-side release after the review window expires with no objection', responses: { 200: res } } },
+      '/deals/{id}/deliver': { post: { summary: 'D-56/v0.2.8: hero marks the deal delivered; starts the client review window (reviewSec=0 releases immediately when the client copy is local)', responses: { 200: res } } },
+      '/deals/{id}/object': { post: { summary: 'D-56: client objects within a custom review window; moves the deal to adjudicating', responses: { 200: res } } },
+      '/deals/{id}/auto-confirm': { post: { summary: 'D-56/v0.2.8: client-side release after the review window expires with no objection; immediate-release deals have reviewSec=0', responses: { 200: res } } },
       '/deals/{id}/task-code': { post: { summary: 'v0.2.6: arm a posted deal and return one combined task code (logideal-task:v1:..., carries the signed pair card + deal id) so the hero pairs and receives the deal in one paste/scan', responses: { 200: res, 400: res } } },
       '/tasks/import': { post: { summary: 'v0.2.6: paste a combined task code; auto-selects the matching local wallet, pairs the peer, auto-returns your pair card, and waits briefly for the deal card (body: {code, wallet?, waitSec?})', responses: { 200: res, 400: res } } },
       '/deals/{id}/settle': { post: { summary: 'Adjudicate and settle (adjudicator=mock|ai|manual)', responses: { 200: res } } },

@@ -89,7 +89,7 @@ const TOOLS = [
         terms: { type: 'string', description: 'Judging criteria as text, e.g. "hero submits evidence containing fulfilled -> release"' },
         deadlines: {
           type: 'object',
-          description: 'D-56 optional signed deadlines: {acceptBy:"<ISO>", deliverBy:"<ISO>", reviewSec?:1..604800 (default 172800), objectionSec?:1..259200 (default 86400), deliveryGraceSec?:0..86400, autoConfirm?:true}. All times are UTC ISO strings and are signed into the deal snapshot. Omit for the legacy flow.',
+          description: 'D-56/v0.2.8 optional signed deadlines: {acceptBy:"<ISO>", deliverBy:"<ISO>", reviewSec?:0..604800 (default 0 = immediate release on delivery; use >0 for a custom confirmation window, max 7 days), objectionSec?:1..259200 (default 86400), deliveryGraceSec?:0..86400, autoConfirm?:true}. All times are UTC ISO strings and are signed into the deal snapshot. Omit for the legacy flow.',
           properties: {
             acceptBy: { type: 'string' },
             deliverBy: { type: 'string' },
@@ -119,7 +119,7 @@ const TOOLS = [
   },
   {
     name: 'logideal_deliver_deal',
-    description: 'D-56 Step 3a: the hero wallet marks a deadline deal delivered. Starts the client review window (delivery.at + deadlines.reviewSec). Only the current hero can call it, and only before deadlines.deliverBy. The delivery note becomes evidence. After this the client can confirm receipt, object, or let the review window expire and auto-release.',
+    description: 'D-56/v0.2.8 Step 3a: the hero wallet marks a deadline deal delivered. Starts the client confirmation window (delivery.at + deadlines.reviewSec). With the default reviewSec=0 the client software releases immediately on delivery; with a custom reviewSec>0 the hero UI shows that the client is confirming the delivery until review.deadline. Only the current hero can call it, and only before deadlines.deliverBy. The delivery note becomes evidence. After a custom delivery the client can confirm receipt, object, or let the review window expire and auto-release.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -145,7 +145,7 @@ const TOOLS = [
   },
   {
     name: 'logideal_auto_confirm',
-    description: 'D-56: the client software releases a delivered deadline deal after the review window expired with no objection. Only the client wallet may call this, and only after review.deadline; the hero cannot force it. The record is marked autoConfirmed:true. If the client machine was offline, it runs on the next start.',
+    description: 'D-56/v0.2.8: the client software releases a delivered deadline deal after the review window expired with no objection. For reviewSec=0 deals the window is already expired at delivery, so this is the immediate-release call. Only the client wallet may call this, and only after review.deadline; the hero cannot force it. The record is marked autoConfirmed:true. If the client machine was offline, it runs on the next start.',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'string', description: 'Quest id' }, wallet: WALLET_PARAM },
@@ -562,6 +562,25 @@ async function callTool(name, args, { host }) {
         const deal = deliverQuest(loc.primary.session.store, args.id, hero.wallet.walletId, {
           note: args.note ?? '', mirrors: loc.mirrors,
         });
+        // v0.2.8：reviewSec=0 且委托方钱包也在本机时，交付即由委托方软件放行。
+        if (deal.deadlines?.autoConfirm && Number(deal.deadlines.reviewSec) === 0) {
+          try {
+            const copies = host.locate(deal.id);
+            const clientCopy = copies.find((c) => c.deal.client === c.session.wallet.walletId);
+            if (clientCopy) {
+              const parties = {
+                client: host.resolve(deal.client),
+                hero: host.resolve(deal.hero),
+              };
+              const settled = await autoConfirmQuest(clientCopy.session.store, deal.id, {
+                caller: clientCopy.session.wallet.walletId,
+                signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
+                mirrors: copies.filter((c) => c !== clientCopy).map((c) => c.session.store),
+              });
+              return { ok: true, deal: annotateDeal(settled, hero.wallet), next: `logideal_download {id:"${settled.id}", party:"${settled.hero}"}` };
+            }
+          } catch { /* leave delivered; logideal_auto_confirm can retry */ }
+        }
         return { ok: true, deal: annotateDeal(deal, hero.wallet), next: `logideal_get_deal {id:"${deal.id}"} (client confirms, objects, or waits for auto-release)` };
       }
       case 'logideal_object_deal': {

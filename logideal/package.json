@@ -1,6 +1,6 @@
 {
   "name": "logideal",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "LogiDeal — deterministic AI-adjudicated quest wallet core (v0.1: encrypted money escrow + minimal API)",
   "type": "module",
   "main": "src/index.js",

@@ -6,7 +6,7 @@
 
 Post a contract with the money locked in escrow, let another wallet accept it, submit proof, and an arbiter releases or refunds the money from the terms and the evidence. One wallet is one account and one identity. No third-party custody service, no npm dependencies. An optional Bitcoin 2-of-2 rail prepares the transaction; the software never broadcasts.
 
-> **Status:** v0.2.7 (December 2026). The client automatically sends the encrypted file-card as soon as a hero accepts (cross-machine or same-machine), and older UI cache state is discarded so stale demo tasks and records never reappear. Builds on v0.2.6's one combined task code (`logideal-task:v1:...`), v0.2.5's verifiable deal receipts (`logideal-deal-receipt@1`), full-chain Deal Proof v1 (`logideal-deal-proof@1`), 25 MCP tools, and actionable UI error hints. Since v0.2.4, pairing is a one-line invite token (`logideal-pair:v1:...`), cards travel automatically over pluggable channels (live receive watch, startup pull, 30-second fallback), and `ld.mjs init` gives zero-config startup. Built-in channels are a shared folder, a self-hosted relay, and free public Nostr relays for small packages (sealed box ≤ 40 KB). Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets. The version-alignment rule (D-45/D-57) still applies: machines should run the same version to start a new trade; a newer build can finish an older in-flight deal, but an older build cannot read a newer deal or card.
+> **Status:** v0.2.8 (December 2026). Delivery releases immediately by default (`reviewSec=0`): the client's own software signs the release as soon as delivery arrives (same-machine on the hero's deliver call, cross-machine when the deliver card reaches the client), and the hero UI for an optional custom confirmation window clearly shows that the client is confirming the delivery with the exact deadline. Posted deals can reopen their task code and QR page from the detail view at any time. Builds on v0.2.7's automatic encrypted file-card delivery and clean UI cache, v0.2.6's one combined task code (`logideal-task:v1:...`), v0.2.5's verifiable deal receipts (`logideal-deal-receipt@1`), full-chain Deal Proof v1 (`logideal-deal-proof@1`), 25 MCP tools, and actionable UI error hints. Since v0.2.4, pairing is a one-line invite token (`logideal-pair:v1:...`), cards travel automatically over pluggable channels (live receive watch, startup pull, 30-second fallback), and `ld.mjs init` gives zero-config startup. Built-in channels are a shared folder, a self-hosted relay, and free public Nostr relays for small packages (sealed box ≤ 40 KB). Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets. The version-alignment rule (D-45/D-57) still applies: machines should run the same version to start a new trade; a newer build can finish an older in-flight deal, but an older build cannot read a newer deal or card.
 > **License:** AGPL-3.0-only. See [License](#license).
 
 ---
@@ -39,7 +39,7 @@ The same core is exposed two ways:
 - **Dual-sign verification.** `clientSig` + `heroSig` + settlement confirmations. `record.real` is `true` only when both sides verify.
 - **Optional Bitcoin 2-of-2 rail.** Both wallets contribute a per-deal key; the client funds a P2WSH 2-of-2 address, the hero pre-signs a refund, and the release signature travels with the verdict card. The software prepares release/refund transactions and **never broadcasts**; after an external broadcast, a read-only observer verifies the real txid.
 - **Pluggable adjudication.** Deterministic `mock` (for tests), OpenAI-compatible `ai`, or `manual` self-adjudication by a deal party.
-- **Signed deadlines and auto-release.** The client signs accept-by, deliver-by and review-window terms. Delivery starts the review window; if it expires with no objection, the client's own software releases the money. The agent cannot force a release. A missed delivery can be cancelled by the client after a 24-hour grace period; delivered deals never auto-refund.
+- **Signed deadlines and auto-release.** The client signs accept-by, deliver-by and review-window terms. By default `reviewSec = 0`: delivery releases immediately through the client's own software (same-machine at delivery, cross-machine when the deliver card reaches the client, or on its next startup/timer). An optional custom confirmation window (`0 < reviewSec ≤ 7 days`) starts on delivery; the hero UI states that the client is confirming the delivery and shows the exact deadline. The client can confirm or object during that window; if it expires with no objection, the client software releases the money. The agent cannot force a release. A missed delivery can be cancelled by the client after a 24-hour grace period; delivered deals never auto-refund.
 - **AI-first interfaces.** Health/readiness hints, a machine-readable index (`/api`), an OpenAPI document, and 25 MCP tools — including pairing/transport, wallet setup, deadlines, read-only chain checks, receipts and Deal Proof, and the optional coin rail.
 - **Verifiable deal receipts and Deal Proof.** A settled deal can be exported as a self-contained receipt (`logideal-deal-receipt@1`, client or hero) or a full-chain proof (`logideal-deal-proof@1`, client only). `logideal-verify` checks them offline: public-key fingerprints, `recordHash`, settlement confirmations, `real`, `clientSig`/`heroSig` snapshot bindings and consistency, and the rail release receipt/body binding. A receipt or proof confirms consistency of signed records and receipts; it does not prove on-chain movement, off-line delivery, or real-world identity.
 - **Actionable failures.** The UI maps common failures (not paired, no channel, file too large, version mismatch, offline, timeout, not yet downloadable) to short English/Chinese/Japanese next steps in both editions; unknown errors show the shortened original message.
@@ -86,7 +86,7 @@ $env:LOGIDEAL_DATA='./my-data'; npm start
 set PORT=9000 && npm start
 ```
 
-The data directory defaults to `./data` next to the app. Deleting that directory resets the server-side state. The browser also keeps a local cache (deal text, reviews, settings including the AI key) in `localStorage`; clear the site data in your browser for a complete reset.
+The data directory defaults to `./data` next to the app. Deleting that directory resets the server-side state. The browser only keeps theme, language, API/AI settings and the selected wallet id in `localStorage`; deals and reviews are always reloaded from the local service. Clear the site data in your browser for a complete reset.
 
 ---
 
@@ -191,6 +191,17 @@ Copy cards between machines with any channel (chat, USB, clipboard); do not edit
 
 When the counterparty is a known peer, accept / file / verdict / confirm cards are encrypted to that peer by default. An explicit `to` recipient is strict: if the peer is missing, the export fails instead of falling back to plaintext. By default `export` also pushes the card over the peer's channel; pass `push:false` to only get the text.
 
+### Release after delivery (v0.2.8)
+
+Every signed `deadlines` block includes `reviewSec`. The default is `0`, meaning **immediate release**:
+
+- **Same machine:** `POST /deals/:id/deliver {wallet:"hero"}` releases the deal through the client wallet's own software in the same call; the hero copy settles with `autoConfirmed:true`.
+- **Across machines:** the hero's deliver card reaches the client's software, which immediately signs the release and pushes the verdict card (with the key capsule); no 48-hour wait and no manual settle call is needed. If the client is offline, its next startup or minute timer completes the release.
+- **Custom confirmation window (`0 < reviewSec ≤ 7 days`):** delivery starts the confirmation period. The hero UI shows **“The client is confirming the delivery”** with the exact deadline and a countdown, so the hero knows the client is reviewing the delivery. The client can confirm receipt, object (one review), or let the window expire; with no objection the client software releases automatically. `autoConfirm:false` disables automatic release and requires a manual confirmation.
+- `logideal_auto_confirm` / `POST /deals/:id/auto-confirm` remains the client-only call that performs the release once the window has expired; immediate-release deals are already expired at delivery. The hero can never call it.
+
+Posting a deal from the UI defaults to immediate release; choose **Custom confirmation time** in the create form to set minutes, hours or days (up to 7 days). Any posted deal still has a **Show task code / QR** button in its detail view that regenerates the task code and reopens the QR page.
+
 `test/l3.mjs` is a thin REST client for this flow (`init`, `pair`, `import`, `post`, `accept`, `settle`, `export`, `show`, `version`); set `L3_BASE` and `L3_WALLET` per machine.
 
 Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets.
@@ -256,12 +267,12 @@ API responses are JSON (the UI at `/` is HTML, and `download` returns the decryp
 | `GET` | `/deals/:id` | Deal detail (404 if unknown) |
 | `POST` | `/deals` | Post a quest and escrow one asset (auto-pushes the deal card to a known recipient) |
 | `POST` | `/deals/:id/accept` | Accept as the acting wallet (auto-pushes the accept card) |
-| `POST` | `/deals/:id/task-code` | Client only, posted deals: arm the deal for auto-delivery and return the one-line combined task code (`logideal-task:v1:...`) carrying the signed pair card + deal id |
+| `POST` | `/deals/:id/task-code` | Client only, posted deals: arm the deal for auto-delivery and return the one-line combined task code (`logideal-task:v1:...`) carrying the signed pair card + deal id; the UI's "Show task code / QR" reopens the QR page for any posted deal |
 | `POST` | `/tasks/import` | Paste/scan a combined task code: `{code, wallet?, waitSec?}` auto-selects the matching hero wallet, pairs once, returns your card and waits for the signed deal card |
 | `POST` | `/deals/:id/evidence` | Submit evidence |
-| `POST` | `/deals/:id/deliver` | Hero marks a deadline deal delivered: `{wallet, note?}` |
-| `POST` | `/deals/:id/object` | Client objects during the review window: `{wallet, reason}` |
-| `POST` | `/deals/:id/auto-confirm` | Client releases after the review window expires with no objection |
+| `POST` | `/deals/:id/deliver` | Hero marks a deadline deal delivered: `{wallet, note?}`. With default `reviewSec=0` (and `autoConfirm=true`) the client software releases immediately when the client copy is local or once the deliver card is imported; a custom window only starts the confirmation period |
+| `POST` | `/deals/:id/object` | Client objects during a custom review window (`reviewSec>0`): `{wallet, reason}` |
+| `POST` | `/deals/:id/auto-confirm` | Client releases after the review window expires with no objection (immediate when `reviewSec=0`, now on delivery); the hero cannot call it |
 | `POST` | `/deals/:id/confirm` | Hero adds its confirmation signature after the verdict card arrives (pushes the confirm card back) |
 | `POST` | `/deals/:id/settle` | Adjudicate and settle (`mock` / `ai` / `manual`) |
 | `POST` | `/deals/:id/refund` | Refund after timeout, or cancel while posted |
@@ -343,11 +354,11 @@ All tools return `{ ok, ... }` and read errors as one-line messages. Every deal 
 | `logideal_wallet` | `action: list \| create \| rename \| default \| delete` | First-run setup and identity changes |
 | `logideal_list_deals` | `state?` | Aggregated ledger; `state` is one of `posted / accepted / adjudicating / settled / failed` |
 | `logideal_get_deal` | `id` | Detail: terms, evidence, verdict, record, `recordHash`, log |
-| `logideal_create_deal` | `wallet?`, `title`, `filePath` **or** `contentBase64` + `filename` (omit both for `rail:"btc-coin"`), `faceValue`, `value?`, `terms?`, `deadlines?`, `timeoutSec?`, `connector?`, `rail?`, `test?` | Post and escrow; `deadlines` is an optional signed accept-by/deliver-by/review block |
+| `logideal_create_deal` | `wallet?`, `title`, `filePath` **or** `contentBase64` + `filename` (omit both for `rail:"btc-coin"`), `faceValue`, `value?`, `terms?`, `deadlines?`, `timeoutSec?`, `connector?`, `rail?`, `test?` | Post and escrow; `deadlines` is an optional signed accept-by/deliver-by/review block (`reviewSec` defaults to `0` = immediate release) |
 | `logideal_accept_deal` | `id`, `wallet?` | Accept as an agent (must differ from the client) |
-| `logideal_deliver_deal` | `id`, `wallet?`, `note?` | Mark delivered; starts the review window (deadline deals) |
-| `logideal_object_deal` | `id`, `wallet?`, `reason` | Client objects during the review window; moves to adjudicating |
-| `logideal_auto_confirm` | `id`, `wallet?` | Client software releases after the review window expires with no objection; the agent cannot call it |
+| `logideal_deliver_deal` | `id`, `wallet?`, `note?` | Mark delivered; default `reviewSec=0` releases immediately (same call when the client copy is local), custom `reviewSec>0` starts the confirmation window |
+| `logideal_object_deal` | `id`, `wallet?`, `reason` | Client objects during a custom review window (`reviewSec>0`); moves to adjudicating |
+| `logideal_auto_confirm` | `id`, `wallet?` | Client software releases after the review window expires with no objection (immediate for `reviewSec=0`); the agent cannot call it |
 | `logideal_submit_evidence` | `id`, `wallet?`, `content` | Submit proof |
 | `logideal_settle` | `id`, `wallet?`, `adjudicator?`, `outcome?`, `reason?`, `party?` | Adjudicate; `manual` requires `outcome` |
 | `logideal_refund` | `id`, `wallet?` | Refund / cancel |
@@ -372,9 +383,9 @@ logideal_health
 → logideal_wallet action=create {name:"hero"}      (only if ready=false)
 → logideal_create_deal {title, filePath|contentBase64+filename, faceValue}
 → logideal_accept_deal {id, wallet:"hero"}
-→ logideal_deliver_deal {id, wallet:"hero", note}   (deadline deals; starts the review window)
+→ logideal_deliver_deal {id, wallet:"hero", note}   (default reviewSec=0 releases immediately; custom window starts confirmation)
 → logideal_submit_evidence {id, wallet:"hero", content}   (legacy flow, or extra proof)
-→ logideal_settle {id}                              (or let the review window expire: logideal_auto_confirm)
+→ logideal_settle {id}                              (manual/custom release; or wait for auto-release: logideal_auto_confirm)
 → logideal_download {id, party:"<hero>"}
 ```
 
@@ -516,7 +527,7 @@ node test/rail.js         # verdict -> asset rail seam (release/refund/failure r
 node test/api.js          # REST end-to-end (port 8799/8794)
 node test/mcp.js          # MCP end-to-end over stdio
 node test/connector.js    # connector gates
-node test/deadline.js     # signed deadlines, delivery, auto-release, objection/review, version takeover
+node test/deadline.js     # signed deadlines, default immediate release, custom window, objection/review, version takeover
 node test/filekey.js      # cross-machine: per-deal key, encrypted file card, key capsule on release
 node test/transport.js    # channels, tokens, box binding, local relay, folder, plugin loading
 node test/nostr.js        # BIP-340 vectors, event ids, invite, limits (offline)

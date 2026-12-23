@@ -29,7 +29,7 @@ export const STATES = ['posted', 'accepted', 'adjudicating', 'settled', 'failed'
 export const DEADLINE_LIMITS = {
   acceptByMaxSec: 30 * 86400,      // 接单截止最远 30 天
   deliverByMaxSec: 30 * 86400,     // 交付截止最远 30 天
-  reviewSecMin: 1,                 // 测试可用 1 秒；界面默认 48 小时
+  reviewSecMin: 0,                 // 0 = 交付后立刻放行；自定义确认期最长 7 天
   reviewSecMax: 7 * 86400,         // 确认期最长 7 天
   objectionSecMin: 1,
   objectionSecMax: 3 * 86400,      // 异议回应最长 3 天
@@ -49,7 +49,7 @@ export function normalizeDeadlines(input, now = new Date(), { allowPast = false 
   if (typeof input !== 'object' || Array.isArray(input)) throw new Error('deadlines must be an object');
   const acceptBy = isoDate(input.acceptBy, 'deadlines.acceptBy');
   const deliverBy = isoDate(input.deliverBy, 'deadlines.deliverBy');
-  const reviewSec = Number(input.reviewSec ?? 48 * 3600);
+  const reviewSec = Number(input.reviewSec ?? 0); // v0.2.8：默认立即放行（0 秒确认期）
   const objectionSec = Number(input.objectionSec ?? 24 * 3600);
   const deliveryGraceSec = Number(input.deliveryGraceSec ?? DEADLINE_LIMITS.deliveryGraceSec);
   const autoConfirm = input.autoConfirm == null ? true : !!input.autoConfirm;

@@ -270,6 +270,21 @@ try {
       assert.ok(posted.code, 'post returns combined task code by default');
       assert.ok(posted.code.startsWith(TASK_TOKEN_PREFIX), 'post code is a combined task code');
       assert.equal(posted.taskCode.code, posted.code);
+      assert.equal(posted.deal.deadlines.reviewSec, 0, 'v0.2.8: ld.mjs post defaults to immediate release');
+      assert.equal(posted.deal.deadlines.autoConfirm, true, 'v0.2.8: ld.mjs post enables autoConfirm by default');
+      const customPosted = await runLd([
+        'post', '--title', 'ld custom', '--terms', 'deliver', '--content', 'custom', '--filename', 'custom.txt',
+        '--review', '3600', '--no-task',
+      ], env);
+      assert.equal(customPosted.ok, true, JSON.stringify(customPosted));
+      assert.equal(customPosted.deal.deadlines.reviewSec, 3600, 'v0.2.8: ld.mjs --review sets a custom confirmation window');
+      const manualPosted = await runLd([
+        'post', '--title', 'ld manual', '--terms', 'deliver', '--content', 'manual', '--filename', 'manual.txt',
+        '--no-auto-confirm', '--no-task',
+      ], env);
+      assert.equal(manualPosted.ok, true, JSON.stringify(manualPosted));
+      assert.equal(manualPosted.deal.deadlines.reviewSec, 0, 'v0.2.8: manual-confirm post still defaults reviewSec=0');
+      assert.equal(manualPosted.deal.deadlines.autoConfirm, false, 'v0.2.8: ld.mjs --no-auto-confirm disables auto release');
       const took = await runLd(['task', posted.code, '--wait-sec', '5', '--accept'], env);
       assert.equal(took.ok, true, JSON.stringify(took));
       assert.equal(took.dealId, posted.dealId);

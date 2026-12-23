@@ -530,6 +530,9 @@ logi:{zh:{
  dlDeliverBtn:'标记已交付',dlDeliverPh:'交付说明（可选）',dlConfirmBtn:'确认收货 · 放行',dlObjectBtn:'有异议',dlObjectPh:'说明哪里不对（最多 2000 字）',dlObjectSubmit:'提交异议 · 进入复核',
  dlWaitDelivery:'等待受托方交付',dlWaitReview:'等待委托方确认收货',dlAutoNote:'确认期届满且无异议，委托方软件自动放行',dlCancelBtn:'取消并退款',dlCancelAsk:'取消这笔委托并退回托管资产？只有委托方在到期后可以这样做。',
  dlReviewT:'异议复核',dlReviewBtn:'提交复核裁定',dlObjReason:'异议理由',dlConfirmed:'确认收货',dlAutoDone:'已确认收货，托管资产已放行',dlDelivered:'已标记交付，进入确认期',dlObjectDone:'异议已提交，进入复核',dlPast:'接单截止必须晚于现在',dlOrder:'交付截止必须晚于接单截止',
+  pdShowCode:'显示任务码 / 二维码',dlReviewMode:'交付后放行方式',dlReviewInstant:'立即放行（默认）',dlReviewCustom:'自定义确认时间',dlReviewTime:'确认时长（受托方交付后）',unitMin:'分钟',unitHour:'小时',unitDay:'天',
+  dlReviewCustomNote:'受托方交付后，委托方可在设定时间内确认或提出异议；受托方界面会显示「委托方正在确认交付」及截止时间，期满无异议自动放行。',dlCustomBad:'确认时长须大于 0 且不超过 7 天',
+  dlWaitInstant:'已交付，等待委托方软件立即放行',dlClientConfirming:'委托方正在确认交付',dlClientConfirmUntil:'确认截止：{time}',dlClientConfirmNote:'确认期内委托方可提出异议；到期无异议，委托方软件自动放行。',dlDeliveredCustom:'已交付；委托方正在确认，截止 {time}',dlInstantDone:'已交付并立即放行',
  gateIn:'进入',
  trT:'连接',trLead:'和对方交换一次邀请串；之后卡片会自动收发。',trNote:'跨机传输只搬运已签名卡片与可验证收据；不是托管，LogiDeal 不运营传输服务，也不托管资产。公共 Nostr 中继为第三方尽力而为（通常保留 1–7 天、密封盒 ≤ 40 KB）。',trMine:'我的邀请串',trPastePh:'粘贴对方的邀请串或旧名片',trPairBtn:'添加对方',trPull:'立即收件',trSendFile:'把加密文件发给受托方',trConfirm:'确认收件',
  errPeer:'还没和对方互认：到「设置 → 连接」粘贴对方的邀请串。',errChannel:'对方名片没有收件通道：双方升级到同一版本后重新交换邀请串。',errBig:'这个文件对方一次收不下：双方改用共享文件夹或中继后再重新配对。',errVersion:'两台电脑版本不一致：请升到同一版本后再试。',errOffline:'连不上本机服务：请确认 LogiDeal 程序还在运行。',errTimeout:'等待超时：让对方保持程序运行，稍后再点「立即收件」。',errNotReady:'现在还不能取件：等裁决放行并双方确认后再下载。',
@@ -572,6 +575,9 @@ logi:{zh:{
  dlDeliverBtn:'Mark Delivered',dlDeliverPh:'Delivery note (optional)',dlConfirmBtn:'Confirm Receipt · Release',dlObjectBtn:'Object',dlObjectPh:'Say what is wrong (max 2000 chars)',dlObjectSubmit:'Submit Objection · Review',
  dlWaitDelivery:'Waiting for the agent to deliver',dlWaitReview:'Waiting for the client to confirm receipt',dlAutoNote:'If no objection by the deadline, the client software releases automatically',dlCancelBtn:'Cancel & Refund',dlCancelAsk:'Cancel this deal and return the escrowed assets? Only the client can do this after the deadline.',
  dlReviewT:'Objection Review',dlReviewBtn:'Submit Review Verdict',dlObjReason:'Objection reason',dlConfirmed:'Receipt confirmed',dlAutoDone:'Receipt confirmed — escrowed assets released',dlDelivered:'Marked delivered — the review window has started',dlObjectDone:'Objection filed — the deal is under review',dlPast:'Accept-by must be in the future',dlOrder:'Deliver-by must be after accept-by',
+  pdShowCode:'Show task code / QR',dlReviewMode:'Release after delivery',dlReviewInstant:'Immediate release (default)',dlReviewCustom:'Custom confirmation time',dlReviewTime:'Confirmation window (after delivery)',unitMin:'minutes',unitHour:'hours',unitDay:'days',
+  dlReviewCustomNote:'After delivery the client can confirm or object within this window. The hero sees "The client is confirming the delivery" and the exact deadline; with no objection, the client software releases automatically.',dlCustomBad:'Confirmation window must be greater than 0 and at most 7 days',
+  dlWaitInstant:'Delivered — waiting for the client software to release immediately',dlClientConfirming:'The client is confirming the delivery',dlClientConfirmUntil:'Confirmation deadline: {time}',dlClientConfirmNote:'The client can object before the deadline; with no objection, the client software releases automatically.',dlDeliveredCustom:'Delivered — the client is confirming until {time}',dlInstantDone:'Delivered and released immediately',
  gateIn:'ENTER',
  trT:'Connection',trLead:'Exchange one invite token once. After that, cards travel by themselves.',trNote:'Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets. Public Nostr relays are third-party and best-effort (commonly kept 1–7 days, sealed box ≤ 40 KB).',trMine:'My invite token',trPastePh:'Paste their invite token or old pair card',trPairBtn:'Add this peer',trPull:'Check mail now',trSendFile:'Send the sealed file to the hero',trConfirm:'Confirm receipt',
  errPeer:'Not paired with this peer yet: open Settings, Connection and paste their invite token.',errChannel:'Their card has no delivery channel: update both sides to the same version and exchange tokens again.',errBig:'This file is too large for the current channel: switch both sides to a shared folder or relay, then pair again.',errVersion:'The two machines run different versions: update both to the same version and retry.',errOffline:'Cannot reach the local service: make sure the LogiDeal app is still running.',errTimeout:'Timed out: keep the app running on both sides, then click Check mail now again.',errNotReady:'Not downloadable yet: wait for the verdict and both confirmations, then download.',
@@ -614,6 +620,9 @@ logi:{zh:{
  dlDeliverBtn:'納品済みにする',dlDeliverPh:'納品の説明（任意）',dlConfirmBtn:'受取確認 · 解放',dlObjectBtn:'異議あり',dlObjectPh:'どこが違うか書いてください（2000 文字まで）',dlObjectSubmit:'異議を提出 · 再検討へ',
  dlWaitDelivery:'受託者の納品を待っています',dlWaitReview:'依頼者の受取確認を待っています',dlAutoNote:'確認期限までに異議がなければ、依頼者のソフトが自動で解放します',dlCancelBtn:'取消して返金',dlCancelAsk:'この依頼を取り消し、預託資産を戻しますか？期限後に依頼者だけが行えます。',
  dlReviewT:'異議の再検討',dlReviewBtn:'再検討の裁定を提出',dlObjReason:'異議の理由',dlConfirmed:'受取確認',dlAutoDone:'受取確認済み。預託資産を解放しました',dlDelivered:'納品済みにしました。確認期間が始まります',dlObjectDone:'異議を提出しました。再検討に入ります',dlPast:'受取期限は現在より後にしてください',dlOrder:'納品期限は受取期限より後にしてください',
+  pdShowCode:'タスクコード / QR を表示',dlReviewMode:'納品後の解放方式',dlReviewInstant:'即時解放（既定）',dlReviewCustom:'確認時間を指定',dlReviewTime:'確認時間（納品後）',unitMin:'分',unitHour:'時間',unitDay:'日',
+  dlReviewCustomNote:'納品後、設定した時間内に依頼者が確認または異議を出せます。受託者の画面には「依頼者が納品を確認中」と期限が表示され、期限内に異議がなければ依頼者のソフトが自動で解放します。',dlCustomBad:'確認時間は 0 より長く、7 日以内にしてください',
+  dlWaitInstant:'納品済み。依頼者のソフトによる即時解放を待っています',dlClientConfirming:'依頼者が納品を確認中です',dlClientConfirmUntil:'確認期限：{time}',dlClientConfirmNote:'確認期限内は依頼者が異議を出せます。期限までに異議がなければ、依頼者のソフトが自動で解放します。',dlDeliveredCustom:'納品済み。依頼者が {time} まで確認中です',dlInstantDone:'納品済み · 即時解放しました',
  gateIn:'入る',
  trT:'接続',trLead:'一度だけ招待コードを交換します。以後はカードが自動で届きます。',trNote:'マシン間の転送は署名済みカードと検証可能なレシートを運ぶだけです。カストディではなく、LogiDeal は転送サービスも資産の預託も運営しません。公開 Nostr リレーは第三者のベストエフォート（通常 1–7 日保持、封緘ボックス 40 KB 以下）です。',trMine:'私の招待コード',trPastePh:'相手の招待コードまたは旧名刺を貼り付け',trPairBtn:'相手を追加',trPull:'今すぐ受信',trSendFile:'封印ファイルを勇者へ送る',trConfirm:'受領を確認',
  errPeer:'まだ相手と互認していません：「設定 → 接続」で相手の招待コードを貼り付けてください。',errChannel:'相手の名刺に受信チャネルがありません：両方を同じバージョンに上げて招待コードを交換し直してください。',errBig:'このファイルは今のチャネルでは大きすぎます：両方を共有フォルダーか中継に切り替えてから、もう一度ペアリングしてください。',errVersion:'2 台のバージョンが違います：同じバージョンに上げてから再試行してください。',errOffline:'ローカルサービスに接続できません：LogiDeal が起動しているか確認してください。',errTimeout:'待機がタイムアウトしました：両方のアプリを起動したまま、あとで「今すぐ受信」を押してください。',errNotReady:'まだ取り出せません：裁定と双方の確認が終わってからダウンロードしてください。',
@@ -657,6 +666,9 @@ magi:{zh:{
  dlDeliverBtn:'标记已交付',dlDeliverPh:'交付说明（可以不写）',dlConfirmBtn:'确认收到 · 解封酬劳',dlObjectBtn:'有异议',dlObjectPh:'说清哪里不对（最多 2000 字）',dlObjectSubmit:'提出异议 · 请贤者复核',
  dlWaitDelivery:'等待勇者交付',dlWaitReview:'等待村民确认收到',dlAutoNote:'查验期满且无人异议，委托方软件自动解封',dlCancelBtn:'取消并退回',dlCancelAsk:'取消这份契约并退回封印的酬劳？只有委托方在期满后能这样做。',
  dlReviewT:'异议复核',dlReviewBtn:'呈上复核裁定',dlObjReason:'异议理由',dlConfirmed:'确认收到',dlAutoDone:'已确认收到，酬劳已解封',dlDelivered:'已标记交付，开始查验',dlObjectDone:'异议已提出，贤者开始复核',dlPast:'接取期限要晚于现在',dlOrder:'交付期限要晚于接取期限',
+  pdShowCode:'显示契约之印 / 二维码',dlReviewMode:'交付后解封方式',dlReviewInstant:'立即解封（默认）',dlReviewCustom:'自定义确认时间',dlReviewTime:'确认时长（勇者交付后）',unitMin:'分钟',unitHour:'小时',unitDay:'天',
+  dlReviewCustomNote:'勇者交付后，村民在设定时间内确认或提出异议；勇者界面会显示「村民（委托方）正在确认交付」及截止时间，期满无异议自动解封。',dlCustomBad:'确认时长须大于 0 且不超过 7 天',
+  dlWaitInstant:'已交付，等待村民软件立即解封',dlClientConfirming:'村民（委托方）正在确认交付',dlClientConfirmUntil:'确认截止：{time}',dlClientConfirmNote:'确认期内可提出异议；到期无异议，村民软件自动解封。',dlDeliveredCustom:'已交付；村民正在确认，截止 {time}',dlInstantDone:'已交付并立即解封',
  gateIn:'进入',
  trT:'连接',trLead:'和同伴交换一次信物；之后卡片会自动往来。',trNote:'跨机往来只搬运已签名的信物与可验证凭据；不是保管，LogiDeal 不运营传递服务，也不保管酬劳。公共信使为第三方尽力而为（通常留存 1–7 天、封盒 ≤ 40 KB）。',trMine:'我的信物',trPastePh:'粘贴同伴的信物',trPairBtn:'添加同伴',trPull:'立即收件',trSendFile:'把封印的文件送给勇者',trConfirm:'确认收到',
  errPeer:'还没和同伴互认：到「设置 → 连接」粘贴同伴的信物。',errChannel:'同伴的信物没有收件通道：双方升到同一版本后重新交换信物。',errBig:'这份文件同伴一次收不下：双方改用共享文件夹或中继后再重新结契。',errVersion:'两台电脑版本不一致：请升到同一版本后再试。',errOffline:'连不上本机服务：请确认 LogiDeal 还在运行。',errTimeout:'等待超时：让同伴保持程序运行，稍后再点「立即收件」。',errNotReady:'现在还不能取件：等裁决放行并双方确认后再下载。',
@@ -699,6 +711,9 @@ magi:{zh:{
  dlDeliverBtn:'Mark Delivered',dlDeliverPh:'Delivery note (optional)',dlConfirmBtn:'Confirm Receipt · Unseal Reward',dlObjectBtn:'Object',dlObjectPh:'Say what is wrong (max 2000 chars)',dlObjectSubmit:'File Objection · Sage Review',
  dlWaitDelivery:'Waiting for the hero to deliver',dlWaitReview:'Waiting for the villager to confirm receipt',dlAutoNote:'If nobody objects by the deadline, the client software unseals automatically',dlCancelBtn:'Cancel & Return',dlCancelAsk:'Cancel this pact and return the sealed reward? Only the client can do this after the deadline.',
  dlReviewT:'Objection Review',dlReviewBtn:'Deliver Review Verdict',dlObjReason:'Objection reason',dlConfirmed:'Receipt confirmed',dlAutoDone:'Receipt confirmed — reward unsealed',dlDelivered:'Marked delivered — inspection has begun',dlObjectDone:'Objection filed — the sage is reviewing',dlPast:'Take-by must be in the future',dlOrder:'Deliver-by must be after take-by',
+  pdShowCode:'Show seal / QR',dlReviewMode:'Release after delivery',dlReviewInstant:'Immediate release (default)',dlReviewCustom:'Custom confirmation time',dlReviewTime:'Confirmation window (after delivery)',unitMin:'minutes',unitHour:'hours',unitDay:'days',
+  dlReviewCustomNote:'After delivery the villager can confirm or object within this window. The hero sees "The villager (client) is confirming the delivery" and the exact deadline; with no objection, the client software releases automatically.',dlCustomBad:'Confirmation window must be greater than 0 and at most 7 days',
+  dlWaitInstant:'Delivered — waiting for the villager software to release immediately',dlClientConfirming:'The villager (client) is confirming the delivery',dlClientConfirmUntil:'Confirmation deadline: {time}',dlClientConfirmNote:'The client can object before the deadline; with no objection, the client software releases automatically.',dlDeliveredCustom:'Delivered — the villager is confirming until {time}',dlInstantDone:'Delivered and released immediately',
  gateIn:'ENTER',
  trT:'Bond',trLead:'Exchange a token once. After that, cards travel by themselves.',trNote:'Cross-machine travel only moves signed tokens and verifiable receipts; it is not a vault, and LogiDeal runs no messenger or vault service. Public couriers are third-party and best-effort (commonly kept 1–7 days, sealed box ≤ 40 KB).',trMine:'My token',trPastePh:'Paste their token',trPairBtn:'Add this companion',trPull:'Check mail now',trSendFile:'Send the sealed file to the hero',trConfirm:'Confirm receipt',
  errPeer:'Not bonded with this companion yet: open Settings, Bond and paste their token.',errChannel:'Their card carries no channel: update both sides to the same version and exchange tokens again.',errBig:'This file is too large for the current channel: switch both sides to a shared folder or relay, then bond again.',errVersion:'The two machines run different versions: update both to the same version and retry.',errOffline:'Cannot reach the local service: make sure the LogiDeal app is still running.',errTimeout:'Timed out: keep the app running on both sides, then click Check mail now again.',errNotReady:'Not downloadable yet: wait for the verdict and both confirmations, then download.',
@@ -741,6 +756,9 @@ magi:{zh:{
  dlDeliverBtn:'納品済みにする',dlDeliverPh:'納品の説明（任意）',dlConfirmBtn:'受取確認 · 報酬を解く',dlObjectBtn:'異議あり',dlObjectPh:'どこが違うか記せ（2000 文字まで）',dlObjectSubmit:'異議を唱える · 賢者の再検分',
  dlWaitDelivery:'勇者の納品を待っておる',dlWaitReview:'村人の受取確認を待っておる',dlAutoNote:'検分期限まで異議がなければ、依頼者のソフトが自動で解く',dlCancelBtn:'取り消して返す',dlCancelAsk:'この契約を取り消し、封じた報酬を返すか？期限後に依頼者だけができる。',
  dlReviewT:'異議の再検分',dlReviewBtn:'再検分の裁定を捧げる',dlObjReason:'異議の理由',dlConfirmed:'受取確認',dlAutoDone:'受取確認済み。報酬を解いた',dlDelivered:'納品済みにした。検分が始まる',dlObjectDone:'異議を唱えた。賢者が再検分しておる',dlPast:'受取期限は今より後にせよ',dlOrder:'納品期限は受取期限より後にせよ',
+  pdShowCode:'契約の印 / QR を表示',dlReviewMode:'納品後の解封方式',dlReviewInstant:'即時解封（既定）',dlReviewCustom:'確認時間を指定',dlReviewTime:'確認時間（勇者の納品後）',unitMin:'分',unitHour:'時間',unitDay:'日',
+  dlReviewCustomNote:'勇者が納品した後、設定した時間内に村人が確認または異議を出せます。勇者の画面には「村人（依頼者）が納品を確認中」と期限が表示され、期限内に異議がなければ依頼者のソフトが自動で解封します。',dlCustomBad:'確認時間は 0 より長く、7 日以内にしてください',
+  dlWaitInstant:'納品済み。村人のソフトによる即時解封を待っておる',dlClientConfirming:'村人（依頼者）が納品を確認中です',dlClientConfirmUntil:'確認期限：{time}',dlClientConfirmNote:'確認期限内は異議を出せます。期限までに異議がなければ、依頼者のソフトが自動で解封します。',dlDeliveredCustom:'納品済み。村人が {time} まで確認中です',dlInstantDone:'納品済み · 即時解封しました',
  gateIn:'入る',
  trT:'つながり',trLead:'一度だけ証を交換します。以後はカードが自動で届きます。',trNote:'マシン間の往来は署名済みの証と検証可能な受領書を運ぶだけです。保管ではなく、LogiDeal は伝達サービスも報酬の保管も行いません。公開の伝達役は第三者のベストエフォート（通常 1–7 日保存、封緘ボックス 40 KB 以下）です。',trMine:'私の証',trPastePh:'相手の証を貼り付け',trPairBtn:'仲間を追加',trPull:'今すぐ受信',trSendFile:'封印ファイルを勇者へ送る',trConfirm:'受領を確認',
  errPeer:'まだ仲間と互認していません：「設定 → 接続」で仲間の証を貼り付けてください。',errChannel:'仲間の証に受信チャネルがありません：両方を同じバージョンに上げて証を交換し直してください。',errBig:'このファイルは今のチャネルでは大きすぎます：両方を共有フォルダーか中継に切り替えてから、もう一度つながってください。',errVersion:'2 台のバージョンが違います：同じバージョンに上げてから再試行してください。',errOffline:'ローカルサービスに接続できません：LogiDeal が起動しているか確認してください。',errTimeout:'待機がタイムアウトしました：両方のアプリを起動したまま、あとで「今すぐ受信」を押してください。',errNotReady:'まだ取り出せません：裁定と双方の確認が終わってからダウンロードしてください。',
@@ -905,9 +923,17 @@ function vCreate(){
  <h2>${t('dlT')}</h2>
  <div class="field"><label>${t('dlAccept')}</label><input type="datetime-local" id="fAcceptBy" value="${localDT(Date.now()+24*36e5)}"></div>
  <div class="field"><label>${t('dlDeliver')}</label><input type="datetime-local" id="fDeliverBy" value="${localDT(Date.now()+72*36e5)}"></div>
- <div class="field"><label>${t('dlReview')}</label><select id="fReviewSec">
-  <option value="24">24h</option><option value="48" selected>48h</option><option value="72">72h</option><option value="168">7d</option>
+ <div class="field"><label>${t('dlReviewMode')}</label><select id="fReviewMode">
+  <option value="instant" selected>${t('dlReviewInstant')}</option>
+  <option value="custom">${t('dlReviewCustom')}</option>
  </select></div>
+ <div class="field" id="fCustomWrap" style="display:none"><label>${t('dlReviewTime')}</label>
+  <div class="row" style="display:flex;gap:8px">
+   <input type="number" id="fReviewNum" min="1" step="1" value="24" style="flex:2">
+   <select id="fReviewUnit" style="flex:1"><option value="60">${t('unitMin')}</option><option value="3600" selected>${t('unitHour')}</option><option value="86400">${t('unitDay')}</option></select>
+  </div>
+  <div class="small muted" style="margin-top:8px">${t('dlReviewCustomNote')}</div>
+ </div>
  <label class="small muted" style="display:flex;gap:8px;align-items:flex-start;margin:4px 0 10px"><input type="checkbox" id="fAutoConfirm" checked style="margin-top:2px"> <span>${t('dlAutoNote')}</span></label>
  <div class="action-box"><div class="row">
   <button class="btn primary" data-act="publish">${t('publish')}</button>
@@ -1015,7 +1041,7 @@ function vDetail(){
    // T12：视角驱动——委托方看到的是「收回委托」，不是假的自接单按钮（核心 API 禁止自接）
    const expired=!!(q.deadline&&q.deadline.ok);
    action = isMine_c
-    ? `<div class="small muted">${t('waitOpen')}</div>${expired?`<div class="small muted">${t('dlOver')}</div>`:''}<button class="btn ghost" data-act="reclaim">${t('reclaim')}</button>`
+    ? `<div class="small muted">${t('waitOpen')}</div>${expired?`<div class="small muted">${t('dlOver')}</div>`:''}<div class="row" style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn ghost" data-act="reclaim">${t('reclaim')}</button>${online()?`<button class="btn primary" data-act="showTaskCode">${t('pdShowCode')}</button>`:''}</div>`
     : expired
      ? `<div class="small muted">${t('dlOver')}</div>`
      : (q.designatedHero && (!me||q.designatedHero!==me.code))
@@ -1045,12 +1071,21 @@ function vDetail(){
     if(deliveryExpired&&isMine_c)action += `<button class="btn danger" style="margin-top:10px" data-act="cancelDeal">${t('dlCancelBtn')}</button>`;
    }
   }else if(hasDl&&q.storeState==='accepted'&&delivered&&!objection){
+   const customReview=Number(q.deadlines.reviewSec)>0;
+   const autoConfirm=!!q.deadlines.autoConfirm;
+   const reviewUntil=q.review&&q.review.deadline?fmt(Date.parse(q.review.deadline)):'';
+   const reviewLeft=q.review&&q.review.deadline?' · '+dlLeft(q.review.deadline):'';
+   const clientNote=customReview?(autoConfirm?t('dlAutoNote'):t('dlWaitReview')):(autoConfirm?t('dlWaitInstant'):t('dlWaitReview'));
    action = isMine_c
-     ? `<textarea id="objIn" style="min-height:56px" placeholder="${t('dlObjectPh')}"></textarea>
+     ? (customReview
+        ? `<textarea id="objIn" style="min-height:56px" placeholder="${t('dlObjectPh')}"></textarea>
         <div class="row"><button class="btn primary" data-act="confirmReceipt">${t('dlConfirmBtn')}</button>
-        <button class="btn danger" data-act="objection">${t('dlObjectBtn')}</button></div>
-        <div class="small muted" style="margin-top:8px">${t('dlAutoNote')}</div>`
-     : `<div class="small muted">${t('dlWaitReview')}</div>`;
+        <button class="btn danger" data-act="objection">${t('dlObjectBtn')}</button></div>`
+        : `<div class="row"><button class="btn primary" data-act="confirmReceipt">${t('dlConfirmBtn')}</button></div>`)
+       + `<div class="small muted" style="margin-top:8px">${clientNote}</div>`
+     : customReview
+      ? `<div class="panel" style="margin-bottom:8px"><div style="font-size:13px;color:var(--accent);font-weight:600">${t('dlClientConfirming')}</div><div class="small muted" style="margin-top:4px">${t('dlClientConfirmUntil').replace('{time}',reviewUntil)}${reviewLeft}</div>${autoConfirm?`<div class="small muted" style="margin-top:4px">${t('dlClientConfirmNote')}</div>`:''}</div>`
+      : `<div class="small muted">${autoConfirm?t('dlWaitInstant'):t('dlWaitReview')}</div>`;
   }else{
    action = (q.evidence&&canJudge&&!q.verdict)
     ? `<div class="small muted">${t('needJudge')}</div>
@@ -1402,6 +1437,8 @@ function setFile(f){
 }
 function bindCreate(){
  const nm=$('#fName'),inp=$('#fFile'),dz=$('#dropZone');
+ const mode=$('#fReviewMode'),wrap=$('#fCustomWrap');
+ if(mode&&wrap)mode.onchange=()=>{wrap.style.display=mode.value==='custom'?'':'none'};
  if(nm)nm.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();ACT.publish()}};
  if(!inp||!dz)return;
  inp.onchange=e=>{const f=e.target.files&&e.target.files[0];if(f)setFile(f)};
@@ -1541,6 +1578,17 @@ const ACT={
  back(){S.modal=null;back()},
  goSettings(){loadTransport(true).catch(()=>{}).then(()=>nav('settings'))},goBoard(){S.stack=[];S.view='board';render()},
  goCreate(){S.pendingFile=null;S.pendingFileObj=null;nav('create')},goAccept(){S.pending=null;S.lastParsed='';nav('accept')},
+ async showTaskCode(){
+  if(!online()){toast(t('modeOffline'));return}
+  const id=S.detailId;if(!id)return;
+  S.busy=true;render();
+  try{
+   const r=await API.post(`/deals/${encodeURIComponent(id)}/task-code`,{wallet:S.meId});
+   if(!r||!r.code)throw new Error(t('acBad'));
+   S.lastCode=r.code;S.busy=false;
+   await refresh();S.view='pubdone';render();
+  }catch(e){S.busy=false;render();toast(errHuman(e))}
+ },
  pickFile(){$('#fFile').click()},
  openDetail(el){S.detailId=el.dataset.id;nav('detail')},
  async aiDraft(el){
@@ -1589,8 +1637,16 @@ const ACT={
    if(acceptBy.getTime()<=Date.now()){toast(t('dlPast'));return}
    if(deliverBy.getTime()<=acceptBy.getTime()){toast(t('dlOrder'));return}
    const autoEl=$('#fAutoConfirm');
+   const mode=(($('#fReviewMode')||{}).value)||'instant';
+   let reviewSec=0;
+   if(mode==='custom'){
+    const num=Number((($('#fReviewNum')||{}).value)||0);
+    const unit=Number((($('#fReviewUnit')||{}).value)||3600);
+    reviewSec=Math.floor(num*unit);
+    if(!Number.isFinite(reviewSec)||reviewSec<1||reviewSec>7*86400){toast(t('dlCustomBad'));return}
+   }
    deadlines={acceptBy:acceptBy.toISOString(),deliverBy:deliverBy.toISOString(),
-    reviewSec:Number(g('#fReviewSec')||48)*3600,objectionSec:24*3600,deliveryGraceSec:24*3600,
+    reviewSec,objectionSec:24*3600,deliveryGraceSec:24*3600,
     autoConfirm:autoEl?!!autoEl.checked:true};
   }
   if(online()){
@@ -1707,8 +1763,15 @@ const ACT={
   const q=S.quests.find(x=>x.id===S.detailId);if(!q)return;
   const note=(($('#dlNote')||{}).value||'').trim();
   if(online()){
-   try{await API.post(`/deals/${encodeURIComponent(q.id)}/deliver`,{wallet:S.meId,note});await refresh();render();toast(t('dlDelivered'))}
-   catch(e){toast(errHuman(e))}
+   try{
+    const r=await API.post(`/deals/${encodeURIComponent(q.id)}/deliver`,{wallet:S.meId,note});
+    await refresh();render();
+    const d=r&&(r.deal||r);
+    if(d&&d.state==='settled')toast(t('dlInstantDone'));
+    else if(d&&d.deadlines&&Number(d.deadlines.reviewSec)===0&&d.deadlines.autoConfirm)toast(t('dlWaitInstant'));
+    else if(d&&d.deadlines&&Number(d.deadlines.reviewSec)>0&&d.review&&d.review.deadline)toast(t('dlDeliveredCustom').replace('{time}',fmt(Date.parse(d.review.deadline))));
+    else toast(t('dlDelivered'));
+   }catch(e){toast(errHuman(e))}
    return;
   }
   q.delivery={at:Date.now()};q.review={deadline:Date.now()+48*36e5};q.log.push({k:'e',ts:Date.now()});save();render();toast(t('dlDelivered'));

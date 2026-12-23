@@ -1,6 +1,6 @@
 ---
 name: logideal-deal
-description: Operate a LogiDeal deal end to end as client or hero — from v0.2.7 the encrypted file-card is sent automatically when a hero accepts and one combined task code auto-pairs the matching wallet and delivers the deal (pair-card invites still work); post, accept, deliver, settle, confirm, verify recordHash and one-shot download. Use when the user asks to run, accept, or verify a LogiDeal deal, pastes or scans a LogiDeal task code or pair card, or works with this repo or a LogiDeal release.
+description: Operate a LogiDeal deal end to end as client or hero — since v0.2.8 delivery releases immediately by default (reviewSec=0) or after an optional custom confirmation window, and v0.2.7+ sends the encrypted file-card automatically when a hero accepts; one combined task code auto-pairs the matching wallet and delivers the deal (pair-card invites still work); posted deals can reopen their task code/QR; post, accept, deliver, settle, confirm, verify recordHash and one-shot download. Use when the user asks to run, accept, or verify a LogiDeal deal, pastes or scans a LogiDeal task code or pair card, or works with this repo or a LogiDeal release.
 ---
 
 # LogiDeal Deal Operator
@@ -124,11 +124,16 @@ delivery.
    `H post --title "..." --terms "..." --file /abs/path --hero <heroWalletId>`
    (or use `--content "text" --filename note.txt`; add `--face`,
    `--accept-in`, `--deliver-in`, `--review`, `--objection`, `--grace`, or
-   `--auto-confirm` as needed). `ld.mjs post` arms the deal and prints the
-   combined **`code`** (`logideal-task:v1:...`) plus `taskCode`; send that one
-   line to the hero. Record `dealId`. If the hero later needs the code again,
-   run `H task-code <dealId>`. Only if no combined code is wanted, pass
-   `--no-task`.
+   `--no-auto-confirm` as needed). `--review` defaults to `0`, so by default the
+   client software releases immediately when delivery arrives. Pass
+   `--review <seconds>` (1 second to 7 days) for a custom confirmation window;
+   the hero UI then shows that the client is confirming the delivery with the
+   exact deadline. `--no-auto-confirm` requires a manual client confirmation.
+   `ld.mjs post` arms the deal and prints the combined **`code`**
+   (`logideal-task:v1:...`) plus `taskCode`; send that one line to the hero.
+   Record `dealId`. If the hero later needs the code again, run
+   `H task-code <dealId>` (the UI shows "Show task code / QR" on any posted deal).
+   Only if no combined code is wanted, pass `--no-task`.
 2. Wait for the accept card:
    `H wait <dealId> --for state=accepted --timeout 600`
    and confirm `hero` equals the peer's walletId.
@@ -140,9 +145,16 @@ delivery.
    `H resend <dealId> --kind file`). Require `pushed.ok:true` when you do.
 4. Wait for delivery: `H wait <dealId> --for delivery.at --timeout 600`.
 5. Settle release:
-   `H settle <dealId> --outcome release --reason "..."`
-   Expect `state=settled` and `push.ok:true`. Use `--outcome refund` to refund,
-   or `H object <dealId> --reason "..."` during the review window to object.
+   - **Immediate release (default, `reviewSec=0`):** as soon as the deliver
+     card reaches the client (or the hero delivers on the same machine), the
+     client software automatically settles and pushes the verdict card with the
+     key capsule. Wait for `H wait <dealId> --for state=settled --timeout 600` —
+     do not call `settle` for this.
+   - **Custom window (`reviewSec>0`):** either `H settle <dealId> --outcome release --reason "..."`
+     during the window, or object with `H object <dealId> --reason "..."`. If
+     nobody objects, the client software releases when the window expires.
+   - **Manual confirmation (`autoConfirm=false`):** the client must settle
+     manually with `H settle ... --outcome release`.
 6. Wait for the hero's confirm card:
    `H wait <dealId> --for record.real=true --timeout 600`.
 7. Report `recordHash` (have the hero confirm it matches), `real:true`, and
@@ -172,7 +184,10 @@ delivery.
    retry it.
 4. Run `H deliver <dealId> --note "..."`. Require `push.ok:true`.
 5. Wait for the verdict card:
-   `H wait <dealId> --for state=settled --timeout 600`.
+   `H wait <dealId> --for state=settled --timeout 600`. With the default
+   immediate release this happens automatically once the client software
+   receives the deliver card; a custom confirmation window stays `accepted`
+   until the client confirms, objects, or the deadline passes.
 6. Run `H confirm <dealId>`. It returns `recordHash` and `real:true`; require
    `push.ok:true`.
 7. Run `H download <dealId> --out /abs/result.bin`. Require status 200 and
@@ -206,13 +221,16 @@ delivery.
 
 ## UI Alternative (for Non-Technical Users)
 
-The same flow is available in the web UI: post a deal, then copy its single
-task code (or QR) and send it to the hero. The hero pastes or scans that one
-code on the Accept page; the app auto-selects the matching wallet, pairs once,
-and receives the deal. Hero accepts; the client's software sends the sealed file
-to the hero automatically (manual "Send the sealed file to the hero" remains as
-a fallback). Hero clicks "Confirm receipt" after the verdict, then downloads
-once. Settings → Connection still supports the older pair-token paste and also
+The same flow is available in the web UI: post a deal (release after delivery
+defaults to immediate; choose a custom confirmation window if needed), then copy
+its single task code (or QR) and send it to the hero. Any posted deal can reopen
+that task-code/QR page from its detail view ("Show task code / QR"). The hero
+pastes or scans that one code on the Accept page; the app auto-selects the
+matching wallet, pairs once, and receives the deal. Hero accepts; the client's
+software sends the sealed file to the hero automatically (manual "Send the
+sealed file to the hero" remains as a fallback). Hero clicks "Confirm receipt"
+after the verdict, then downloads once. With a custom confirmation window the
+hero sees that the client is confirming the delivery and the exact deadline. Settings → Connection still supports the older pair-token paste and also
 auto-returns your own card automatically. The UI refreshes quietly, so no card
 copying is needed after that.
 

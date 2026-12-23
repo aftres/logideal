@@ -67,6 +67,10 @@ Posting a deal now produces one **task code** (`logideal-task:v1:...`) that bund
 
 When the hero accepts a deal, the client's software now automatically sends the encrypted **file-card** (the sealed transaction asset) to the hero — over the courier channel across machines, or directly into the hero wallet's copy on the same machine. It is sent before any verdict key capsule, retries during periodic pulls if a channel is briefly unavailable, and never changes the card format, signatures, `recordHash` or wallet/key formats. The UI no longer caches old quests, reviews or demo tasks in `localStorage`: only theme/language/API preferences persist, live data is always reloaded from the local service, offline sample data is regenerated in the current language, and the page keeps retrying the local service until it reconnects.
 
+### New in 0.2.8: Immediate Release by Default, Custom Confirmation Time, and Re-openable Task QR
+
+Delivery now releases immediately by default (`reviewSec=0`): when both wallets share a machine, the client's own software signs the release on the hero's deliver call; across machines, it signs and pushes the verdict card (with the key capsule) as soon as the deliver card arrives, or on its next startup/timer if it was offline. To keep a review period, choose **Custom confirmation time** (`0 < reviewSec ≤ 7 days`) when posting: the hero UI then clearly shows **“The client is confirming the delivery”** with the exact deadline and countdown, and the client can confirm, object once, or let the window expire (auto-release when `autoConfirm` is on). Any posted deal can reopen its task-code/QR page from the detail view (**Show task code / QR**). Card format, signatures, `recordHash`, wallet/key formats and the legacy no-deadline flow are unchanged.
+
 ### Built for Web 3.0 & the Agentic Economy
 
 ![Web 2.0 Tollbooths vs. Web 3.0 Agentic Economy](docs/assets/what-future.jpg)
@@ -199,6 +203,10 @@ Help me make a safe deal using https://github.com/aftres/logideal.git — instal
 
 受托方接单后，委托方软件现在会自动把加密的**文件密文卡**（被封存的交易物）发给受托方——跨机走既有的收件通道，同机直接写入受托方钱包副本。顺序仍是先密文、后裁决钥匙胶囊；通道暂时不可用时会在后续定时拉取中自动重试。卡片格式、签名、`recordHash`、钱包与密钥格式都不变。界面也不再在 `localStorage` 里缓存历史任务、评价或示例数据：本地只保留主题/语言/AI 接口等偏好，真实任务每次从本机服务重新拉取，离线示例按当前语言重新生成，并会持续重试连接本机服务直到恢复在线。
 
+#### 0.2.8 新功能：默认交付即放行 + 自定义确认时间 + 已发布委托可回看任务码/二维码
+
+现在交付默认**立即放行**（`reviewSec=0`）：同机双钱包时，受托方点交付即由委托方自己的软件签放行；跨机时，委托方的软件一收到交付卡就自动签放行并推送裁决卡（含文件钥匙胶囊），离线则顺延到下次启动/定时检查。想保留确认期，挂单时选**自定义确认时间**（大于 0 且不超过 7 天）：受托方界面会明确显示**「委托方正在确认交付」**以及确切截止时间和倒计时；确认期内委托方可确认收货、提出一次异议，或由确认期届满后软件自动放行（`autoConfirm` 关闭时需手动确认）。已发布的委托可随时在详情页点**「显示任务码 / 二维码」**重新生成任务码并回到二维码页面。卡片格式、签名、`recordHash`、钱包/密钥格式与没有期限的旧流程均保持不变。
+
 #### 面向 Web 3.0 与 AI 经济
 
 ![Web 2.0 平台收费站 vs Web 3.0 自由 AI 经济](docs/assets/what-future.jpg)
@@ -321,6 +329,10 @@ npm start
 #### 0.2.7 の新機能：暗号化ファイルの自動送信と UI キャッシュの整理
 
 受託者が依頼を受注すると、依頼者側のソフトが暗号化済みの**ファイルカード**（封じられた取引物）を自動で受託者へ送るようになりました。マシン間では既存の受信チャネルを使い、同じマシンでは受託者ウォレットのコピーへ直接取り込みます。順序は従来どおり「先に暗号文、後に判定用の鍵カプセル」で、チャネルが一時的に使えない場合は次の定期取り込みで自動再試行します。カード形式・署名・`recordHash`・ウォレット/鍵の形式は変わりません。UI は `localStorage` に過去の依頼・評価・サンプルデータを保存しなくなり、テーマ・言語・AI 設定などの好みだけを保持します。実データは毎回ローカルサービスから取得し、オフラインのサンプルは現在の言語で再生成され、サービスへ再接続するまで再試行を続けます。
+
+#### 0.2.8 の新機能：既定の即時解放・確認時間の指定・投稿済み依頼のタスクコード/QR 再表示
+
+納品は既定で**即時解放**（`reviewSec=0`）になりました。同じマシンに両方のウォレットがある場合は受託者の納品操作で依頼者側のソフトがそのまま解放を署名し、マシン間では依頼者側のソフトが納品カードを受け取った時点で自動的に解放を署名して判定カード（鍵カプセル付き）を送ります。オフラインなら次回起動または定期タイマーで実行されます。確認期間を残したい場合は投稿時に**確認時間を指定**（0 より長く 7 日以内）します。受託者の画面には**「依頼者が納品を確認中です」**と正確な期限・残り時間が表示され、依頼者は確認、一度だけの異議、期限満了時の自動解放（`autoConfirm` が有効な場合）を選べます。投稿済みの依頼は詳細画面の**「タスクコード / QR を表示」**からいつでも再生成して QR 画面を開けます。カード形式・署名・`recordHash`・ウォレット/鍵の形式・期限なしの旧フローは変わりません。
 
 #### Web 3.0 とエージェント経済へ向けて
 
