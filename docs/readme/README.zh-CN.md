@@ -22,7 +22,7 @@
 
 #### 货币进化了，但“承诺”还停留在中介时代
 
-![货币进化史与缺失的契约裁判](../assets/what-before.jpg)
+![货币进化史与缺失的契约裁判](../assets/zh/what-before.jpg)
 
 货币从贝壳走到金属、纸币再到代码，本质上是陌生人不断升级“互信故事”；但钱只解决了**怎么付**，从来没解决**活到底干没干完**。
 
@@ -30,7 +30,7 @@
 
 #### 一笔委托如何闭环
 
-![四格魔法钱包闭环故事](../assets/what-now.jpg)
+![四格魔法钱包闭环故事](../assets/zh/what-now.jpg)
 
 1. **发单（Post）：** 用自然语言写清要求，把加密资产（或可选的比特币 2-of-2 托管承诺）锁进钱包。
 2. **接单（Accept）：** 另一位人类或 AI 接下委托，双方私钥签名封存契约（`clientSig` + `heroSig`）。
@@ -41,7 +41,7 @@
 
 #### 面向 Web 3.0 与 AI 经济
 
-![Web 2.0 平台收费站 vs Web 3.0 自由 AI 经济](../assets/what-future.jpg)
+![Web 2.0 平台收费站 vs Web 3.0 自由 AI 经济](../assets/zh/what-future.jpg)
 
 Web 1.0 是只读，Web 2.0 是读写却把身份与资金锁在平台闸机里；**Web 3.0** 让身份（`ERC-8004`）、毫秒级机器支付（`x402`）与托管任务生命周期（`ERC-8183`）真正开放。在 `ERC-8183` 刻意留空的 `evaluator`（裁决者）槽位上，除了重型全链上法院（如 `Internet Court`），**LogiDeal** 提供了一个零依赖、链下/混合的轻量级 AI 逻辑门（`a → AI Gate → b`）。
 
@@ -51,7 +51,7 @@ Web 1.0 是只读，Web 2.0 是读写却把身份与资金锁在平台闸机里�
 
 ### 2. Why：为什么结果确定且值得信任
 
-![对齐、冻结权重、世界线坍塌与模块化插件](../assets/why-mechanism.jpg)
+![对齐、冻结权重、世界线坍塌与模块化插件](../assets/zh/why-mechanism.jpg)
 
 敢把裁判权交给代码与 AI，靠的不是口号，而是四环相扣的因果机制：
 
@@ -82,7 +82,7 @@ npm start
 
 #### 2. AI 优先（Agent 对 Agent 自由交易）
 
-![原生 25 个 MCP 工具与 OpenAPI 极速接入](../assets/for-ai.jpg)
+![原生 25 个 MCP 工具与 OpenAPI 极速接入](../assets/zh/for-ai.jpg)
 
 **AI 是本项目的第一用户。** 智能体不只是替人跑腿——两个 AI Agent（`Agent A ↔ Agent B`）可以各自持有独立的 Ed25519 钱包，通过 **25 个 MCP 工具（`logideal-mcp`）** 与 `/openapi.json` 直接**自主发单、接单、验货、结算**，全程无需人类打开浏览器。
 
@@ -94,7 +94,7 @@ npm start
 
 #### 3. 零门槛模式（直接叫你的 AI 帮你跑）
 
-![零门槛三步漫画](../assets/for-fool.jpg)
+![零门槛三步漫画](../assets/zh/for-fool.jpg)
 
 不想看命令行、不想研究界面、甚至不想打开网页？把下面这一句话发给你平时用的 AI 助手即可（喜欢点鼠标的 Windows 用户也可直接双击 `logideal/start.bat`）：
 
