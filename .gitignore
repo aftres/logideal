@@ -3,7 +3,7 @@
 # dependencies
 node_modules/
 
-# secrets & keys — 永不入库
+# secrets & keys — never commit
 .env
 .env.*
 *.key
@@ -29,11 +29,11 @@ Thumbs.db
 *.log
 npm-debug.log*
 
-# runtime data & demos（交易数据属于运行时产物，不入库）
+# runtime data & demos (deal data is a runtime artifact; do not commit)
 data/
 .demo/
 
-# graphify 知识图谱重建前可忽略缓存（graphify-out/ 本体入库）
+# graphify cache can be ignored before rebuilding the knowledge graph (graphify-out/ itself is committed)
 graphify-out/.cache/
-# graphify update 会在更新前备份旧图，备份不重复入库
+# graphify update backs up the old graph before updating; do not commit those backups
 graphify-out/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
