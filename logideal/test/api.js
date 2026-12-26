@@ -10,6 +10,8 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { startApi } from '../src/api.js';
+import { makeRevocationCard } from '../src/peer.js';
+import { openWalletHost } from '../src/wallet.js';
 import { registerBtcReadonly } from '../src/plugins/btc-readonly.js';
 
 // §10 第 3 步：REST 冒烟也显式加载只读观察者（生产入口 bin/logideal.js 同样加载）。
@@ -206,9 +208,15 @@ const apiIndex = await get('/api');
 assert.equal(apiIndex.ok, true, 'GET /api returns a machine-readable index');
 assert.ok(Array.isArray(apiIndex.quickstart) && apiIndex.quickstart.length >= 5, 'index lists the quickstart flow');
 assert.ok(apiIndex.endpoints.includes('POST /onboarding'), 'index advertises onboarding');
+assert.ok(apiIndex.endpoints.includes('POST /deals/:id/revoke-agent'), 'index advertises the authority revocation endpoint');
+assert.ok(apiIndex.endpoints.some((e) => e.includes('revocation-card')), 'index advertises revocation-card import');
 const spec = await get('/openapi.json');
 assert.equal(spec.openapi, '3.0.3', 'GET /openapi.json serves an OpenAPI document');
 assert.ok(spec.paths['/deals/{id}/download'], 'OpenAPI documents the download endpoint');
+assert.ok(spec.paths['/deals/{id}/revoke-agent']?.post, 'OpenAPI documents POST /deals/{id}/revoke-agent');
+assert.ok(String(spec.paths['/deals/{id}/revoke-agent'].post.responses[200].description).includes('gateScope'), 'OpenAPI documents gateScope');
+assert.ok(spec.paths['/deals/import']?.post, 'OpenAPI documents POST /deals/import');
+assert.ok(String(spec.paths['/deals/import'].post.summary).includes('revocation-card'), 'OpenAPI lists revocation-card');
 assert.ok(spec.paths['/verify/payment'], 'OpenAPI documents the read-only payment verifier');
 // §10 第 3 步：只读观察者清单与核验端点（不联网的失败路径先验）
 const obs = await get('/observers');
@@ -917,6 +925,157 @@ const reviewApi = await post(`/deals/${objectionDeal.id}/settle`, {
 });
 assert.equal(reviewApi.state, 'settled', 'D-56: review settles the deal');
 assert.equal(reviewApi.record.dispute.reason, '文件内容不对', 'D-56: record carries the dispute');
+
+// ===== v0.2.9 授权撤销入口：正常撤销（client/hero 两侧）/ 非授权方被拒 / 自撤被拒 / 缺 agent 被拒 =====
+{
+  const revDeal = await post('/deals', {
+    wallet: alice.walletId, title: '撤销入口 API', filename: 'coins.png',
+    contentBase64: Buffer.from('revocation-api-bytes').toString('base64'), faceValue: '1 图片币',
+  });
+  await post(`/deals/${revDeal.id}/accept`, { wallet: carol.name });
+  const revAgent = 'agent-client-api-01';
+  const revoked = await post(`/deals/${revDeal.id}/revoke-agent`, {
+    wallet: alice.walletId, agent: revAgent, principal: 'client',
+    reason: 'owner withdrew agent authority', authorityRecordRef: 'caar:verdict-api',
+  });
+  assert.equal(revoked.ok, true, 'client wallet revokes a client-side agent');
+  assert.equal(revoked.deal.authorityRevocations.length, 1);
+  const entry = revoked.deal.authorityRevocations[0];
+  assert.equal(entry.by, alice.walletId, 'by = resolved wallet');
+  assert.equal(entry.agent, revAgent);
+  assert.equal(entry.principal, 'client');
+  assert.equal(entry.reason, 'owner withdrew agent authority');
+  assert.equal(entry.authorityRecordRef, 'caar:verdict-api');
+  assert.ok(typeof entry.pub === 'string' && entry.pub.length > 0, 'revocation records signer pub');
+  assert.ok(typeof entry.sig === 'string' && entry.sig.length > 0, 'revocation records wallet signature');
+  assert.ok((revoked.deal.log || []).some((l) => l.event === 'authority revoked'), 'log records the revocation');
+  assert.equal((await get(`/deals/${revDeal.id}`)).authorityRevocations.length, 1, 'revocation synced to the other local copy');
+  // gateScope 诚实标注：非钱包 agent ID 不触发履约门禁，不伪称所有 agent 都被拦截
+  assert.equal(revoked.gateScope.agentIsPartyWallet, false, 'gateScope: non-wallet agent is not the party wallet');
+  assert.equal(revoked.gateScope.partyRole, null, 'gateScope: no party role for non-wallet agent');
+  assert.deepEqual(revoked.gateScope.gatedActions, [], 'gateScope: no fulfilment gate for a non-wallet agent ID');
+  assert.equal(revoked.gateScope.autoConfirmBlocked, true, 'gateScope: auto-confirm still blocked');
+  assert.equal(revoked.gateScope.settlementReleaseDowngraded, false, 'gateScope: client-side revocation does not downgrade release');
+  assert.ok(/cannot fire|not the/i.test(String(revoked.gateScope.note)), 'gateScope note states the boundary honestly');
+
+  const revokedHero = await post(`/deals/${revDeal.id}/revoke-agent`, {
+    wallet: carol.name, agent: 'agent-hero-api-01', principal: 'hero',
+  });
+  assert.equal(revokedHero.ok, true, 'hero wallet revokes a hero-side agent');
+  assert.equal(revokedHero.deal.authorityRevocations.length, 2);
+  assert.equal(revokedHero.deal.authorityRevocations[1].by, carol.walletId);
+  assert.equal(revokedHero.gateScope.settlementReleaseDowngraded, true, 'hero-side revocation downgrades release');
+  assert.deepEqual(revokedHero.gateScope.gatedActions, [], 'non-wallet hero-side agent has no fulfilment gates');
+
+  // v2.1 根因入口：owner(client) 撤销 hero 侧 agent，agent 直接等于 hero 钱包（Tymofii 原始场景）
+  const ownerRevokesHeroWallet = await post(`/deals/${revDeal.id}/revoke-agent`, {
+    wallet: alice.walletId, principal: 'hero', agent: carol.walletId,
+    reason: 'owner revoked the entrusted hero agent',
+  });
+  assert.equal(ownerRevokesHeroWallet.ok, true, 'owner can revoke a hero-side agent whose id equals the hero wallet');
+  const heroEntry = ownerRevokesHeroWallet.deal.authorityRevocations.at(-1);
+  assert.equal(heroEntry.by, alice.walletId, 'by = revoking client wallet (decoupled from principal)');
+  assert.equal(heroEntry.agent, carol.walletId, 'agent = hero wallet id');
+  assert.equal(heroEntry.principal, 'hero', 'principal explicitly passed and preserved');
+  assert.ok(typeof heroEntry.pub === 'string' && typeof heroEntry.sig === 'string' && heroEntry.sig.length > 0, 'revoker signs the entry');
+  assert.equal(ownerRevokesHeroWallet.gateScope.agentIsPartyWallet, true, 'gateScope: agent equals the principal party wallet');
+  assert.equal(ownerRevokesHeroWallet.gateScope.partyRole, 'hero', 'gateScope: partyRole = hero');
+  assert.deepEqual(
+    ownerRevokesHeroWallet.gateScope.gatedActions,
+    ['deliver', 'submit evidence', 'answer hearing', 'manual adjudication'],
+    'gateScope: all 4 fulfilment gates are reachable for agent = hero wallet',
+  );
+  assert.equal(ownerRevokesHeroWallet.gateScope.autoConfirmBlocked, true, 'gateScope: auto-confirm blocked');
+  assert.equal(ownerRevokesHeroWallet.gateScope.settlementReleaseDowngraded, true, 'gateScope: release downgraded to refund');
+  assert.equal((await get(`/deals/${revDeal.id}`)).authorityRevocations.length, 3, 'owner-initiated hero revocation synced to hero copy');
+
+  const rawPost = (p, b) => fetch(base + p, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b ?? {}),
+  });
+  const badPrincipal = await rawPost(`/deals/${revDeal.id}/revoke-agent`, { wallet: alice.walletId, agent: 'agent-x', principal: 'nobody' });
+  assert.equal(badPrincipal.status, 400, 'invalid principal maps to 400 (not 403)');
+  assert.ok(String((await badPrincipal.json()).error).includes('principal'), 'invalid principal → one-line error');
+  const heroRevokesClient = await rawPost(`/deals/${revDeal.id}/revoke-agent`, { wallet: carol.name, principal: 'client', agent: 'agent-x' });
+  assert.equal(heroRevokesClient.status, 403, 'hero revoking client-side agent is out of the permission matrix (403)');
+  assert.ok(/only the|forbidden/i.test(String((await heroRevokesClient.json()).error)), 'permission matrix refusal is one line');
+  const foreign = await rawPost(`/deals/${revDeal.id}/revoke-agent`, { wallet: defWallet.walletId, agent: 'agent-x' });
+  assert.equal(foreign.status, 403, 'uninvolved wallet is forbidden (403)');
+  assert.ok(/only (a deal party|the)/.test(String((await foreign.json()).error)), 'one-line human error for non-party');
+  const self = await rawPost(`/deals/${revDeal.id}/revoke-agent`, { wallet: alice.walletId, agent: alice.walletId });
+  assert.equal(self.status, 400, 'self-revocation rejected (400)');
+  assert.ok(String((await self.json()).error).includes('self-revocation'), 'self-revocation named in error');
+  const noAgent = await rawPost(`/deals/${revDeal.id}/revoke-agent`, { wallet: alice.walletId });
+  assert.equal(noAgent.status, 400, 'missing agent rejected (400)');
+  assert.ok(String((await noAgent.json()).error).includes('agent is required'), 'missing agent → one-line error');
+  const dup = await rawPost(`/deals/${revDeal.id}/revoke-agent`, { wallet: alice.walletId, agent: revAgent });
+  assert.equal(dup.status, 409, 'duplicate (agent, principal) revocation → 409');
+  assert.ok(String((await dup.json()).error).includes('already revoked'));
+}
+
+// ===== v0.2.9 跨机撤销卡：POST /deals/import 分发到 peer.js importRevocationCard =====
+{
+  const rootRevA = mkdtempSync(join(tmpdir(), 'logideal-rev-a-'));
+  const rootRevB = mkdtempSync(join(tmpdir(), 'logideal-rev-b-'));
+  const srvRevA = startApi({ port: 8790, root: rootRevA, opencodeProbe: async () => '1.18.11' });
+  const srvRevB = startApi({ port: 8791, root: rootRevB, opencodeProbe: async () => '1.18.11' });
+  await new Promise((r) => setTimeout(r, 300));
+  const apiRevA = {
+    get: (p) => fetch('http://127.0.0.1:8790' + p).then((r) => r.json()),
+    post: (p, b) => fetch('http://127.0.0.1:8790' + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b ?? {}) }).then((r) => r.json()),
+  };
+  const apiRevB = {
+    get: (p) => fetch('http://127.0.0.1:8791' + p).then((r) => r.json()),
+    post: (p, b) => fetch('http://127.0.0.1:8791' + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b ?? {}) }).then((r) => r.json()),
+  };
+  try {
+    const wA = await apiRevA.post('/wallets', { name: 'rev-owner' });
+    const wB = await apiRevB.post('/wallets', { name: 'rev-hero' });
+    const pairA = await apiRevA.get(`/peers/card?wallet=${wA.walletId}`);
+    const pairB = await apiRevB.get(`/peers/card?wallet=${wB.walletId}`);
+    await apiRevA.post('/peers', { wallet: wA.walletId, card: pairB.card });
+    await apiRevB.post('/peers', { wallet: wB.walletId, card: pairA.card });
+
+    const cardDeal = await apiRevA.post('/deals', {
+      wallet: wA.walletId, title: '跨机撤销卡 API', filename: 'coins.png',
+      contentBase64: Buffer.from('revocation-card-api-bytes').toString('base64'),
+      faceValue: '1 图片币', designatedHero: wB.walletId,
+    });
+    const dealCard = await apiRevA.post(`/deals/${cardDeal.id}/export`, { wallet: wA.walletId, kind: 'deal', encrypt: false });
+    assert.equal((await apiRevB.post('/deals/import', { wallet: wB.walletId, card: dealCard.card })).dealId, cardDeal.id);
+    await apiRevB.post(`/deals/${cardDeal.id}/accept`, { wallet: wB.walletId });
+    const acceptCard = await apiRevB.post(`/deals/${cardDeal.id}/export`, { wallet: wB.walletId, kind: 'accept', encrypt: false });
+    assert.equal((await apiRevA.post('/deals/import', { wallet: wA.walletId, card: acceptCard.card })).dealId, cardDeal.id);
+
+    const ownerCard = await apiRevA.post(`/deals/${cardDeal.id}/revoke-agent`, {
+      wallet: wA.walletId, principal: 'hero', agent: wB.walletId,
+      reason: 'owner revoked hero agent for cross-machine delivery',
+    });
+    assert.equal(ownerCard.ok, true, 'owner revokes hero wallet before exporting revocation-card');
+    const revEntry = ownerCard.deal.authorityRevocations.at(-1);
+    const walletA = openWalletHost(rootRevA).resolve(wA.walletId).wallet;
+    const card = makeRevocationCard(walletA, ownerCard.deal, { revocation: revEntry, encrypt: false });
+    assert.equal(card.type, 'revocation-card', 'makeRevocationCard emits a revocation-card envelope');
+    const imported = await apiRevB.post('/deals/import', { wallet: wB.walletId, card: JSON.stringify(card) });
+    assert.equal(imported.ok, true, 'POST /deals/import accepts revocation-card');
+    assert.equal(imported.type, 'revocation-card', 'dispatch returns the revocation-card type');
+    assert.equal(imported.dealId, cardDeal.id, 'dispatch returns the target dealId');
+    assert.equal(imported.skipped, false, 'first revocation-card import applies the revocation');
+    const onB = await apiRevB.get(`/deals/${cardDeal.id}`);
+    assert.equal(onB.authorityRevocations.length, 1, 'revocation-card wrote the entry into the remote copy');
+    assert.equal(onB.authorityRevocations[0].by, wA.walletId, 'revocation-card preserves by');
+    assert.equal(onB.authorityRevocations[0].agent, wB.walletId, 'revocation-card preserves agent');
+    const importedAgain = await apiRevB.post('/deals/import', { wallet: wB.walletId, card: JSON.stringify(card) });
+    assert.equal(importedAgain.ok, true, 'duplicate revocation-card is idempotent (no state change)');
+    assert.equal(importedAgain.skipped, true, 'duplicate revocation-card reports skipped=true');
+    assert.equal((await apiRevB.get(`/deals/${cardDeal.id}`)).authorityRevocations.length, 1, 'revocation-card did not duplicate the entry');
+  } finally {
+    srvRevA.close();
+    srvRevB.close();
+    await new Promise((r) => setTimeout(r, 100));
+    rmSync(rootRevA, { recursive: true, force: true });
+    rmSync(rootRevB, { recursive: true, force: true });
+  }
+}
 
 // ===== T16.0 / T16.0a / T16.0b / T16.0c：双机独立 HTTP 服务完整走通密文+胶囊交付 =====
 const rootPeerA = mkdtempSync(join(tmpdir(), 'logideal-api-peer-a-'));

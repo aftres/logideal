@@ -1,4 +1,4 @@
-# LogiDeal REST API Cheatsheet (v0.2.8)
+# LogiDeal REST API Cheatsheet (v0.2.9)
 
 All bodies are JSON. `wallet` accepts a wallet id or wallet name; omit it to
 use the default wallet. Errors are `{ "error": "..." }` with HTTP 400/403/404.
@@ -61,12 +61,15 @@ use the default wallet. Errors are `{ "error": "..." }` with HTTP 400/403/404.
 | POST | `/deals/:id/export` | `{ wallet, kind: "file" \| "deal" \| "accept" \| "deliver" \| "verdict" \| "confirm" \| ..., push?: false, to? }` | Generates a signed card and, unless `push:false`, pushes it to the peer. Since v0.2.7 `kind:"file"` is pushed automatically when the accept card arrives (and imported locally on the same machine); this endpoint remains for resends and manual fallback. |
 | POST | `/deals/:id/deliver` | `{ wallet, note? }` | Hero marks the deal delivered (starts the client confirmation window: deadline = delivery time + `reviewSec`). Auto-pushes the deliver card. When `reviewSec=0` (default) and `autoConfirm=true`, the client software releases immediately: same-machine on this call if the client copy is local; cross-machine as soon as the deliver card is imported (or on the client's next startup/timer). Returns the caller's refreshed deal. |
 | POST | `/deals/:id/object` | `{ wallet, reason }` | Client objects during a custom review window (`reviewSec>0`); moves the deal to adjudicating. Auto-pushes the objection card. With `reviewSec=0` the window is already over at delivery, so objections are rejected. |
-| POST | `/deals/:id/auto-confirm` | `{ wallet }` | Client-side release after the review window expires with no objection; immediate when `reviewSec=0`, or at `review.deadline + 0` for a custom window. Only the client wallet may call it; requires `autoConfirm=true`. The hero cannot force a release. |
+| POST | `/deals/:id/auto-confirm` | `{ wallet }` | Client-side release after the review window expires with no objection; immediate when `reviewSec=0`, or at `review.deadline + 0` for a custom window. Only the client wallet may call it; requires `autoConfirm=true`. The hero cannot force a release. Blocked while an active authority revocation exists. |
+| POST | `/deals/:id/revoke-agent` | `{ wallet, agent, principal?, reason?, authorityRecordRef? }` | v0.2.9: revoke an agent authority on an active (`accepted`/`adjudicating`) deal. The acting wallet signs the entry; request `pub`/`sig` are ignored. `principal` is `client` or `hero` (default inferred from wallet role) and follows the core permission matrix: client wallet may revoke hero-side or client-side agents (agent must differ from `by`); hero wallet may revoke only hero-side agents. Self-revocation is rejected; duplicate `(agent, principal)` returns 409. Returns `{ ok, gateScope, deal }`; local copies are mirrored. `authorityRecordRef` is stored verbatim, never verified. Cross-machine delivery uses a signed `revocation-card` imported via `/deals/import`. |
 | POST | `/deals/:id/settle` | `{ wallet, adjudicator:"manual", outcome:"release"\|"refund", reason, party: wallet }` | Client or hero settles. Auto-pushes the verdict card (release includes the key capsule). Returns the deal plus `push`. |
 | POST | `/deals/:id/confirm` | `{ wallet }` | Hero confirms after the verdict card arrives, completing the record (`real:true`), and pushes the confirm card to the client. Returns `{ dealId, recordHash, real, push }`. |
 | GET | `/deals/:id/download?party=` | — | One-shot: returns 200 with decrypted bytes for the hero when `settled`, or the client when `failed`; otherwise 403. A second call returns 403 because the ciphertext is burned. |
-| GET | `/deals/:id/receipt?wallet=` | — | `{ ok, receipt, verification }` for a settled release (client or hero only; 403 otherwise, 400 if not settled). Schema `logideal-deal-receipt@1`: record + party public keys + recordHash. No private keys, plaintext or local paths. |
-| GET | `/deals/:id/proof?wallet=` | — | `{ ok, proof, verification }` full-chain Deal Proof (`logideal-deal-proof@1`): signed posted/accepted snapshots + receipt + rail release receipt. Client wallet only (hero/third party 403). Verify offline with `logideal-verify` or MCP. |
+| GET | `/deals/:id/receipt?wallet=` | — | `{ ok, receipt, verification }` for a settled release, or a refund receipt for a failed deal with a valid revocation and finalized refund (client or hero only; 403 otherwise). Schema `logideal-deal-receipt@1`: record + party public keys + recordHash; v0.2.9 adds confirmation status, revocation evidence/digest, and refund conclusions. No private keys, plaintext or local paths. |
+| GET | `/deals/:id/proof?wallet=` | — | `{ ok, proof, verification }` full-chain Deal Proof (`logideal-deal-proof@1`): signed posted/accepted snapshots + receipt + rail release receipt, or refund rail receipt for a revoked refund (`outcome:"refund"`). Client wallet only (hero/third party 403). Verify offline with `logideal-verify` or MCP. |
+
+Imports also accept `revocation-card` envelopes via `POST /deals/import { wallet, card }` (idempotent per `(agent, principal)`; requires an active deal and a registered peer).
 
 ## Push Result Shape
 
@@ -93,7 +96,12 @@ saved). Use `resend --kind <kind>` after fixing connectivity.
 - `logideal-verify <receipt-or-proof.json> [--json]` (or `-` for stdin) auto-detects
   `logideal-deal-receipt@1` / `logideal-deal-proof@1`; exit 0 valid, 1 invalid.
 - MCP: `logideal_deal_receipt {id, wallet?}`, `logideal_verify_receipt {receipt}`,
-  `logideal_deal_proof {id, wallet?}`, `logideal_verify_proof {proof}`.
+  `logideal_deal_proof {id, wallet?}`, `logideal_verify_proof {proof}`,
+  `logideal_revoke_agent {id, wallet?, agent, principal?, reason?, authorityRecordRef?}`.
+- v0.2.9 receipt/proof summaries include `confirmation` (`auto` / `reviewed` /
+  unknown legacy) and `authorityRevocations` counts (`count`, `validCount`,
+  `signedCount`); refund receipts include `refund` and `outcome:"refund"`.
 - A valid receipt/proof confirms consistency of signed records, settlement
-  confirmations and rail receipt; it does not prove on-chain movement, off-line
-  delivery, or real-world identity. Test deals export with verification `ok:false`.
+  confirmations, revocation evidence and rail receipt; it does not prove that
+  money moved, off-line delivery, or real-world identity. Test deals export with
+  verification `ok:false`.

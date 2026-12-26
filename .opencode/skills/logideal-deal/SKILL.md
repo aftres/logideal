@@ -1,6 +1,6 @@
 ---
 name: logideal-deal
-description: Operate a LogiDeal deal end to end as client or hero — since v0.2.8 delivery releases immediately by default (reviewSec=0) or after an optional custom confirmation window, and v0.2.7+ sends the encrypted file-card automatically when a hero accepts; one combined task code auto-pairs the matching wallet and delivers the deal (pair-card invites still work); posted deals can reopen their task code/QR; post, accept, deliver, settle, confirm, verify recordHash and one-shot download. Use when the user asks to run, accept, or verify a LogiDeal deal, pastes or scans a LogiDeal task code or pair card, or works with this repo or a LogiDeal release.
+description: Operate a LogiDeal deal end to end as client or hero — since v0.2.9 a deal party can revoke an agent authority on an active deal (signed locally; blocks fulfilment gates and downgrades release to refund), since v0.2.8 delivery releases immediately by default (reviewSec=0) or after an optional custom confirmation window, and v0.2.7+ sends the encrypted file-card automatically when a hero accepts; one combined task code auto-pairs the matching wallet and delivers the deal (pair-card invites still work); posted deals can reopen their task code/QR; post, accept, deliver, settle, confirm, verify recordHash and one-shot download. Use when the user asks to run, accept, revoke an agent authority on, or verify a LogiDeal deal, pastes or scans a LogiDeal task code or pair card, or works with this repo or a LogiDeal release.
 ---
 
 # LogiDeal Deal Operator
@@ -62,6 +62,30 @@ the user explicitly asks.
 10. **Never present a receipt or Deal Proof as proof that funds moved, a file was
     delivered off-line, or either wallet is a real-world identity; describe it
     as offline consistency of signed records and receipts.**
+11. **Authority revocation is party-signed and local to LogiDeal.** Only a deal
+    party wallet can add a revocation (the permission matrix decides which
+    principal side it may revoke); an external agent owner must act through a
+    deal party. `authorityRecordRef` is stored verbatim and never verified
+    against Agent Passport or another registry. The REST/MCP call mirrors local
+    copies; cross-machine sync needs a signed `revocation-card` imported with
+    `POST /deals/import` (or the exported library helper). Never claim an
+    external signature was verified or that revocation moved funds.
+
+## Authority Revocation (v0.2.9)
+
+If the user (as client or hero) says an agent's authority was withdrawn, call
+REST `POST /deals/:id/revoke-agent { wallet, agent, principal?, reason?, authorityRecordRef? }`
+or MCP `logideal_revoke_agent { id, wallet?, agent, principal?, reason?, authorityRecordRef? }`.
+`agent` is the revoked agent id or party wallet and must differ from the acting
+wallet. `principal` is `client` or `hero` and follows the permission matrix:
+the client wallet may revoke either side's agents; the hero wallet may revoke
+only hero-side agents. The acting wallet signs the entry; request `pub`/`sig`
+are ignored. The response includes `gateScope`; active revocations block the
+revoked party's performance actions (deliver, evidence, hearing answers, manual
+adjudication) when `agent` matches a deal-party wallet, block auto-confirm, and
+downgrade a hero-side release to refund. A revoked failed deal with a finalized
+refund can export a refund receipt/proof. Local copies are mirrored; for another
+machine, import a signed `revocation-card` via `POST /deals/import`.
 
 ## Setup
 

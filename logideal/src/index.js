@@ -1,5 +1,5 @@
 // LogiDeal v0.1 — public exports（模块化：任何模块可独立 import，供 opencode/Agent 复用）
-export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
+export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationAllowed, checkAuthorityRevocationPolicy, checkAuthorityRevocationEntry, authorityRevocationGateScope, authorityRevocationPayload, verifyAuthorityRevocationSignature, REVOCATION_CLOCK_SKEW_MS, syncMirrors, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
 export { escrow, loadOrCreateWalletKey } from './escrow.js';
 export {
   DEFAULT_CRYPTO, registerCrypto, getCrypto, listCryptos, setActiveCrypto, activeCryptoName,
@@ -45,8 +45,8 @@ export {
   makeEvidenceCard, importEvidenceCard, makeDeliverCard, importDeliverCard,
   makeObjectionCard, importObjectionCard, makeVerdictCard, importVerdictCard,
   makeConfirmCard, importConfirmCard, makeCoinPresignCard, importCoinPresignCard, composeRecord, bodyHash,
-  makeFileCard, importFileCard, importCard,
-  signCanonical, verifyCanonical, publicKeyB64, walletIdOfPublicKeyB64,
+  makeFileCard, importFileCard, makeRevocationCard, importRevocationCard, importCard,
+  CARD_TYPES, ENVELOPE_VERSION, signCanonical, verifyCanonical, publicKeyB64, walletIdOfPublicKeyB64,
 } from './peer.js';
 export {
   sha256Hex, ed25519PublicToX25519, ed25519PrivateToX25519,

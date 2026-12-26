@@ -7,7 +7,7 @@
     "schema": { "enum": ["logideal/envelope@1"] },
     "proto": { "enum": [1] },
     "core": { "type": "string", "minLength": 1 },
-    "type": { "enum": ["pair-card", "deal-card", "accept-card", "evidence-card", "deliver-card", "objection-card", "verdict-card", "confirm-card", "coin-presign-card", "file-card"] },
+    "type": { "enum": ["pair-card", "deal-card", "accept-card", "evidence-card", "deliver-card", "objection-card", "verdict-card", "confirm-card", "coin-presign-card", "file-card", "revocation-card"] },
     "from": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
     "at": {
       "type": "string",

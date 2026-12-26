@@ -4,16 +4,17 @@
 // D-20 语义：委托方挂任务存钱（加密资产入托管）→ 勇者接单交证据 → 裁决：settled 建记录钱给勇者 / failed 阅后即焚钱退还
 // D-23 账户层：钱包 = 账号 = 身份证；所有工具加可选 wallet 参数（缺省 = config.json 里显式记住的默认钱包）；
 // client/hero = 钱包 walletId；同一钱包不能接自己挂的任务；双签齐全的记录才 real=true「已核实」。
-// 25 工具：9 个交易/查询 + 期限交付/异议/自动确认（D-56）+ logideal_wallet（AI 自助建号/改名/切换）+ logideal_download（AI 取回奖励）
+// 26 工具：9 个交易/查询 + 期限交付/异议/自动确认（D-56）+ logideal_wallet（AI 自助建号/改名/切换）+ logideal_download（AI 取回奖励）
 // + logideal_verify_payment / logideal_verify_address（只读链上核验与地址归属证明，2026-12-04 §10 第 3 步）
 // + logideal_coin（D-52：2-of-2 存入/预签/产出 tx/广播后核验）
 // + logideal_peer_card / logideal_add_peer / logideal_transport_status / logideal_pull_cards（配对与收件通道工具，17 → 21）
 // + logideal_deal_receipt / logideal_verify_receipt（成交收据导出与离线校验，21 → 23）。
 // + logideal_deal_proof / logideal_verify_proof（全链路成交证明包导出与离线校验，23 → 25）。
+// + logideal_revoke_agent（v0.2.9：外部授权撤销信号送进履约侧，25 → 26）。
 import { createInterface } from 'node:readline';
 import { statSync, accessSync, constants as fsConstants, mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve, join } from 'node:path';
-import { STATES, postQuest, acceptQuest, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
+import { STATES, postQuest, acceptQuest, revokeAgentAuthority, authorityRevocationGateScope, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
 import { ensureAiAdjudicator, effectiveAiSettings, readLocalConfig } from './adjudicator.js';
 import { escrow } from './escrow.js';
 import { openWalletHost, walletIdShort, legacyStructureNotice } from './wallet.js';
@@ -34,7 +35,7 @@ const WALLET_PARAM = {
   description: 'Optional wallet (walletId or name): which local wallet acts. Omitted = the default wallet saved in config.json (set it with logideal_wallet action=default; it never drifts when new wallets are created). Wallet = account = identity (D-23): a wallet can both post and accept quests.',
 };
 
-// ===== 工具清单（25 个，命名 logideal_*，接口面冻结 X-v0）=====
+// ===== 工具清单（26 个，命名 logideal_*，接口面冻结 X-v0）=====
 const TOOLS = [
   {
     name: 'logideal_health',
@@ -369,6 +370,24 @@ const TOOLS = [
       required: ['proof'],
     },
   },
+  {
+    name: 'logideal_revoke_agent',
+    description: 'v0.2.9: revoke an agent authority on an active (accepted|adjudicating) deal so the external revocation signal takes effect in fulfilment. "wallet" resolves the revoking wallet (by/signer); "principal" ("client"|"hero", optional, not bound to by) is the side whose agent is revoked, decided by the core permission matrix: client wallet may revoke principal="hero" (including agent=hero wallet: owner revokes the entrusted agent) or principal="client" (agent must differ from the client wallet); hero wallet may revoke principal="hero" (agent must differ from the hero wallet), but principal="client" is forbidden. "agent" is the revoked agent id/wallet and must differ from by (self-revocation forbidden). Optional reason (<=2000 chars) and authorityRecordRef (external reference stored verbatim, never verified). The revocation entry is signed by the resolved wallet (pub/sig arguments are ignored; no fake external-signature claim), mirrored to all local copies, and returns gateScope: fulfilment gates only trigger when agent equals a deal party wallet (for principal="hero" and agent=hero wallet, all 4 performance gates are reachable); other agent IDs only block auto-confirm and (for hero-side revocation) downgrade release to refund. Idempotent per (agent, principal).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+        agent: { type: 'string', description: 'Agent identifier (wallet address or agent id) to revoke; required, must differ from the resolved wallet' },
+        principal: { enum: ['client', 'hero'], description: 'Authorization principal whose agent is revoked; not bound to the revoking wallet — core permission matrix decides. Omitted = inferred from the revoking wallet role' },
+        reason: { type: 'string', maxLength: 2000, description: 'Optional revocation reason' },
+        authorityRecordRef: { type: 'string', description: 'Optional external authority record reference (stored verbatim, not verified)' },
+        pub: { type: 'string', description: 'Ignored (REST parity): signer public key is produced by the resolved wallet' },
+        sig: { type: 'string', description: 'Ignored (REST parity): signature is produced by the resolved wallet' },
+      },
+      required: ['id', 'agent'],
+    },
+  },
 ];
 
 // ===== stdio server：readline 逐行收 JSON-RPC，stdout 逐行回 =====
@@ -428,7 +447,8 @@ function oneLine(e) {
 
 // ===== JSON-RPC 方法分发：initialize / tools/list / tools/call / ping =====
 async function dispatch(msg, ctx) {
-  const { method, params = {} } = msg;
+  const { method } = msg;
+  const params = msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params) ? msg.params : {};
   switch (method) {
     case 'initialize':
       return {
@@ -444,7 +464,8 @@ async function dispatch(msg, ctx) {
       return { tools: TOOLS };
     case 'tools/call': {
       const name = params.name;
-      const args = params.arguments || {};
+      const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+        ? params.arguments : {};
       const tool = TOOLS.find((t) => t.name === name);
       if (!tool) return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `unknown tool: ${name}` }) }], isError: true };
       const env = await callTool(name, args, ctx);
@@ -463,6 +484,12 @@ function locateForCaller(host, id, callerWalletId) {
     || copies[0];
   const mirrors = copies.filter((c) => c !== primary).map((c) => c.session.store);
   return { primary, mirrors, deal: primary.deal };
+}
+
+// 跨机时对方钱包不在本机：resolve 失败不得让本机结算/自动确认崩掉（与 REST partySessions 同义）
+function resolveParty(host, id) {
+  if (!id) return null;
+  try { return host.resolve(id); } catch { return null; }
 }
 
 function annotate(c) {
@@ -553,7 +580,7 @@ async function callTool(name, args, { host }) {
         const loc = locateForCaller(host, requireId(args.id), hero.wallet.walletId);
         const fileKeyPub = loc.deal.asset ? createDealFileKey(hero.wallet, args.id) : null;
         return { ok: true, deal: annotateDeal(acceptQuest(loc.primary.session.store, args.id, hero.wallet.walletId, {
-          signer: hero.wallet, mirrors: [hero.store], fileKeyPub,
+          signer: hero.wallet, mirrors: [...new Set([...loc.mirrors, hero.store])], fileKeyPub,
         }), hero.wallet) };
       }
       case 'logideal_deliver_deal': {
@@ -569,8 +596,8 @@ async function callTool(name, args, { host }) {
             const clientCopy = copies.find((c) => c.deal.client === c.session.wallet.walletId);
             if (clientCopy) {
               const parties = {
-                client: host.resolve(deal.client),
-                hero: host.resolve(deal.hero),
+                client: resolveParty(host, deal.client),
+                hero: resolveParty(host, deal.hero),
               };
               const settled = await autoConfirmQuest(clientCopy.session.store, deal.id, {
                 caller: clientCopy.session.wallet.walletId,
@@ -593,7 +620,7 @@ async function callTool(name, args, { host }) {
         const client = host.resolve(args.wallet);
         const loc = locateForCaller(host, requireId(args.id), client.wallet.walletId);
         if (client.wallet.walletId !== loc.deal.client) throw new Error('only the client can auto-confirm this delivery');
-        const hero = loc.deal.hero ? host.resolve(loc.deal.hero) : null;
+        const hero = resolveParty(host, loc.deal.hero);
         const deal = await autoConfirmQuest(loc.primary.session.store, args.id, {
           caller: client.wallet.walletId,
           signers: { client: client.wallet, hero: hero?.wallet ?? null },
@@ -627,8 +654,8 @@ async function callTool(name, args, { host }) {
         if (caller.wallet.walletId !== loc.deal.client && caller.wallet.walletId !== loc.deal.hero) {
           throw new Error('only a deal party (client or hero) can settle this deal');
         }
-        const client = host.resolve(loc.deal.client);
-        const hero = loc.deal.hero ? host.resolve(loc.deal.hero) : null;
+        const client = resolveParty(host, loc.deal.client);
+        const hero = resolveParty(host, loc.deal.hero);
         let partyId = args.party ?? caller.wallet.walletId;
         if (args.party != null) {
           try { partyId = host.resolve(args.party).wallet.walletId; } catch { /* core validates the party */ }
@@ -636,7 +663,7 @@ async function callTool(name, args, { host }) {
         const deal = await settleQuest(loc.primary.session.store, args.id, adj, {
           outcome: args.outcome, reason: args.reason,
           party: partyId,
-          signers: { client: client.wallet, hero: hero?.wallet ?? null },
+          signers: { client: client?.wallet ?? null, hero: hero?.wallet ?? null },
           mirrors: loc.mirrors,
         });
         const claimer = deal.state === 'settled' ? deal.hero : deal.client;
@@ -772,7 +799,12 @@ async function callTool(name, args, { host }) {
         let party = String(args.party).trim();
         let partySession = null;
         try { partySession = host.resolve(party); party = partySession.wallet.walletId; } catch { /* keep raw → claim check below */ }
-        const d = partySession ? partySession.store.get(id) : copies[0].deal;
+        let d;
+        if (partySession) d = partySession.store.get(id);
+        else {
+          if (!copies[0]) throw new Error(`deal not found: ${id}`);
+          d = copies[0].deal;
+        }
         const claimable = (d.state === 'settled' && party === d.hero) || (d.state === 'failed' && party === d.client);
         if (!claimable) {
           throw new Error(d.state === 'settled'
@@ -920,6 +952,33 @@ async function callTool(name, args, { host }) {
           ok: result.ok,
           ...(result.ok ? {} : { error: oneLine({ message: result.errors.join('; ') || 'invalid proof' }) }),
         };
+      }
+      case 'logideal_revoke_agent': {
+        const id = requireId(args.id);
+        const agent = typeof args.agent === 'string' ? args.agent.trim() : '';
+        if (!agent) throw new Error('agent is required (wallet address or agent id)');
+        if (args.principal != null && args.principal !== 'client' && args.principal !== 'hero') {
+          throw new Error('principal must be "client" or "hero"');
+        }
+        const caller = host.resolve(args.wallet);
+        const by = caller.wallet.walletId;
+        if (agent === by) throw new Error('agent cannot be the revoking wallet (self-revocation is forbidden)');
+        const loc = locateForCaller(host, id, by);
+        const deal = revokeAgentAuthority(loc.primary.session.store, id, by, {
+          agent,
+          ...(args.principal != null ? { principal: args.principal } : {}),
+          ...(args.reason != null ? { reason: args.reason } : {}),
+          ...(args.authorityRecordRef != null ? { authorityRecordRef: args.authorityRecordRef } : {}),
+          signer: caller.wallet,
+          signerWalletId: by,
+          mirrors: loc.mirrors,
+        });
+        const last = Array.isArray(deal.authorityRevocations) ? deal.authorityRevocations.at(-1) : null;
+        const gateScope = authorityRevocationGateScope(
+          deal, last?.agent ?? agent,
+          last?.principal ?? (by === deal.client ? 'client' : 'hero'),
+        );
+        return { ok: true, gateScope, deal: annotateDeal(deal, caller.wallet) };
       }
       default:
         return { ok: false, error: `unknown tool: ${name}` };

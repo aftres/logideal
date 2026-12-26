@@ -9,9 +9,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DealStore, createWallet, postQuest, acceptQuest, submitEvidence, settleQuest,
-  makeDealReceipt, DEAL_RECEIPT_SCHEMA, publicKeyB64,
+  revokeAgentAuthority, makeDealReceipt, DEAL_RECEIPT_SCHEMA, publicKeyB64, canonicalize,
   DEAL_PROOF_SCHEMA, makeDealProof, verifyDealProof,
-  startApi,
+  startApi, sign, AML_SYSTEM_PROMPT_SHA256,
 } from '../src/index.js';
 import {
   makePairCard, addPeerFromCard, makeDealCard, importDealCard,
@@ -29,6 +29,37 @@ const makeRoot = (prefix) => {
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 const cli = fileURLToPath(new URL('../bin/logideal-verify.js', import.meta.url));
+
+// 撤销签名载荷与 deal.js 的 walletSign 固定 7 键一致；纯本地构造。
+const revPayload = (dealId, e) => ({
+  id: dealId, at: e.at, by: e.by, agent: e.agent, principal: e.principal,
+  reason: e.reason ?? '', authorityRecordRef: e.authorityRecordRef ?? '',
+});
+const signedRevocation = (dealId, principalWallet, agent, signer, opts = {}) => {
+  const e = {
+    at: opts.at ?? '2026-12-26T00:00:00.000Z',
+    by: principalWallet.walletId,
+    agent,
+    principal: opts.principal,
+    reason: opts.reason ?? '',
+    ...(opts.authorityRecordRef ? { authorityRecordRef: opts.authorityRecordRef } : {}),
+  };
+  return { ...e, pub: publicKeyB64(signer), sig: sign(signer, revPayload(dealId, e)) };
+};
+const attachRevocation = (deal, entry, client, hero, opts = {}) => {
+  const d = clone(deal);
+  d.authorityRevocations = [...(d.authorityRevocations ?? []), entry];
+  d.record.authorityRevocations = [...(d.record.authorityRevocations ?? []), entry];
+  if (opts.autoConfirmed) d.record.autoConfirmed = true;
+  const snap = clone(d.record);
+  delete snap.settleConfirmedSig;
+  delete snap.real;
+  delete snap.realLabel;
+  d.record.settleConfirmedSig = { client: sign(client, snap), hero: sign(hero, snap) };
+  d.record.real = true;
+  d.recordHash = sha256(JSON.stringify({ record: d.record, amlPromptSha256: AML_SYSTEM_PROMPT_SHA256 }));
+  return d;
+};
 
 try {
   // ===== 1. 同机完整流程 + 隐私边界 =====
@@ -542,7 +573,264 @@ try {
     }
   }
 
-  console.log('ok deal-proof passed (same-machine/cross-machine/tamper/test-deal/cli/api/privacy)');
+  // ===== 9. 授权撤销可复算（0.2.9）：证明包继承收据撤销范围 =====
+  // 9.0 无撤销时证明包不含任何撤销字段（旧证明字节不变）
+  assert.equal(proofText.includes('authorityRevocations'), false, 'no revocations -> proof bytes unchanged');
+  assert.equal(r.authorityRevocations.count, 0);
+  assert.equal(r.summary.authorityRevocations.confirmationConflict, false);
+  assert.equal(r.summary.confirmation, null);
+
+  const rev = signedRevocation(dealA.id, alice, bob.walletId, alice, {
+    principal: 'client', reason: '证明包撤销复算', authorityRecordRef: 'authrec-proof-1',
+  });
+  const revoked = attachRevocation(settled, rev, alice, bob);
+  const revProof = makeDealProof({ deal: revoked, clientPublicKey: clientPub, heroPublicKey: heroPub });
+  assert.equal(revProof.receipt.authorityRevocations.length, 1);
+  assert.equal(typeof revProof.receipt.authorityRevocationsDigest, 'string');
+  const rr = verifyDealProof(revProof);
+  assert.equal(rr.ok, true, `valid proof with revocation rejected: ${rr.errors.join('; ')}`);
+  assert.equal(rr.receipt.ok, true);
+  assert.equal(rr.authorityRevocations.count, 1);
+  assert.equal(rr.authorityRevocations.validCount, 1);
+  assert.equal(rr.authorityRevocations.signedCount, 1);
+  assert.equal(rr.authorityRevocations.entries[0].sigValid, true);
+  assert.equal(rr.authorityRevocations.entries[0].pub, rev.pub);
+  assert.equal(rr.authorityRevocations.entries[0].sig, rev.sig);
+  assert.equal(rr.authorityRevocations.entries[0].principal, 'client');
+  assert.deepEqual(rr.summary.authorityRevocations.principals, ['client']);
+  assert.equal(rr.summary.authorityRevocations.confirmationConflict, false);
+  assert.equal(verifyDealProof(JSON.stringify(revProof)).ok, true);
+
+  // 9.2 篡改证明包内撤销理由 → 校验失败
+  {
+    const t = clone(revProof);
+    t.receipt.authorityRevocations[0].reason = 'tampered revocation reason';
+    const tr = verifyDealProof(t);
+    assert.equal(tr.ok, false);
+    assert.equal(tr.receipt.ok, false);
+    assert.equal(tr.authorityRevocations.digestMatches, false);
+    assert.ok(tr.errors.some((e) => /receipt: authorityRevocationsDigest mismatch/.test(e)));
+  }
+  // 9.3 伪造撤销签名 → 校验失败
+  {
+    const bad = { ...rev, sig: sign(alice, { ...revPayload(revoked.id, rev), agent: alice.walletId }) };
+    const forged = makeDealProof({
+      deal: attachRevocation(settled, bad, alice, bob),
+      clientPublicKey: clientPub, heroPublicKey: heroPub,
+    });
+    const tr = verifyDealProof(forged);
+    assert.equal(tr.ok, false);
+    assert.equal(tr.authorityRevocations.entries[0].sigValid, false);
+    assert.ok(tr.errors.some((e) => /authority revocation signature is invalid/.test(e)));
+  }
+  // 9.4 auto 确认与有效撤销并存 → 外部可见矛盾且证明包失败
+  {
+    const autoProof = makeDealProof({
+      deal: attachRevocation(settled, rev, alice, bob, { autoConfirmed: true }),
+      clientPublicKey: clientPub, heroPublicKey: heroPub,
+    });
+    const tr = verifyDealProof(autoProof);
+    assert.equal(tr.summary.confirmation, 'auto');
+    assert.equal(tr.summary.authorityRevocations.confirmationConflict, true);
+    assert.equal(tr.ok, false);
+    assert.ok(tr.errors.some((e) => /auto confirmation conflicts with active authority revocation/.test(e)));
+  }
+
+  // ===== 10. 撤销/退款证明包与校验加固（v2.1）=====
+  // 10.0 主场景：by=client, principal='hero', agent=bob.walletId，release 降 refund → failed
+  {
+    const src = await postQuest(store, {
+      client: alice.walletId, title: '撤销退款证明', filePath: money,
+      faceValue: '1 文件', terms: '送达即完成', timeoutSec: 3600, signer: alice,
+    });
+    acceptQuest(store, src.id, bob.walletId, { signer: bob });
+    revokeAgentAuthority(store, src.id, alice.walletId, {
+      agent: bob.walletId, principal: 'hero', reason: 'owner revoked hero agent', signer: alice,
+    });
+    const failed = await settleQuest(store, src.id, 'manual', {
+      outcome: 'release', party: alice.walletId, reason: 'delivered',
+    });
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.record, undefined);
+    const refundProof = makeDealProof({ deal: failed, clientPublicKey: clientPub, heroPublicKey: heroPub });
+    assert.equal(refundProof.outcome, 'refund');
+    assert.equal(refundProof.receipt.outcome, 'refund');
+    assert.equal(refundProof.contract.posted.sig, failed.clientSig);
+    assert.equal(refundProof.contract.accepted.sig, failed.heroSig);
+    assert.equal(refundProof.rail.name, 'file');
+    assert.equal(refundProof.rail.receipt.kind, 'file-refund');
+    assert.equal('release' in refundProof, false);
+    const refundText = JSON.stringify(refundProof);
+    assert.equal(refundText.includes('PRIVATE KEY'), false);
+    assert.equal(refundText.includes('privateKey'), false);
+    assert.equal(refundText.includes(secret), false);
+    assert.equal(refundText.includes(root), false);
+
+    let rr = verifyDealProof(refundProof);
+    assert.equal(rr.ok, true, `valid refund proof rejected: ${rr.errors.join('; ')}`);
+    assert.equal(rr.receipt.ok, true);
+    assert.equal(rr.contract.ok, true);
+    assert.equal(rr.contract.clientSig, true);
+    assert.equal(rr.contract.heroSig, true);
+    assert.equal(rr.rail.ok, true);
+    assert.equal(rr.summary.outcome, 'refund');
+    assert.equal(rr.authorityRevocations.count, 1);
+    assert.equal(rr.authorityRevocations.validCount, 1);
+    assert.equal(rr.authorityRevocations.signedCount, 1);
+    assert.equal(rr.authorityRevocations.entries[0].principal, 'hero');
+    assert.equal(rr.authorityRevocations.entries[0].sigValid, true);
+    assert.equal(rr.refund.outcome, 'refund');
+    assert.equal(verifyDealProof(refundText).ok, true);
+
+    // 10.1 篡改拒收：退款理由 / 发布快照 / rail 回执 / 撤销条目
+    {
+      const t = clone(refundProof);
+      t.receipt.refund.reason = 'tampered';
+      t.receipt.recordHash = sha256(JSON.stringify({ record: t.receipt.record, amlPromptSha256: t.receipt.amlPromptSha256 }));
+      const tr = verifyDealProof(t);
+      assert.equal(tr.ok, false);
+      assert.ok(tr.errors.some((e) => /refund\.reason does not match record\.reason/.test(e)));
+    }
+    {
+      const t = clone(refundProof);
+      t.contract.posted.snapshot.terms = 'tampered terms';
+      const tr = verifyDealProof(t);
+      assert.equal(tr.ok, false);
+      assert.equal(tr.contract.clientSig, false);
+    }
+    {
+      const t = clone(refundProof);
+      t.rail.receipt.refundedTo = alice.walletId === bob.walletId ? null : bob.walletId;
+      const tr = verifyDealProof(t);
+      assert.equal(tr.ok, false);
+      assert.equal(tr.rail.ok, false);
+      assert.ok(tr.rail.errors.some((e) => /rail refund receipt does not match receipt\.refund\.receipt/.test(e)));
+    }
+    {
+      const t = clone(refundProof);
+      t.receipt.authorityRevocations[0].reason = 'tampered revocation';
+      const tr = verifyDealProof(t);
+      assert.equal(tr.ok, false);
+      assert.equal(tr.authorityRevocations.digestMatches, false);
+    }
+
+    // 10.2 未知键 + 重算 digest 拒收
+    {
+      const t = clone(revProof);
+      t.receipt.authorityRevocations[0].evil = 'injected';
+      t.receipt.authorityRevocationsDigest = sha256(canonicalize(t.receipt.authorityRevocations));
+      const tr = verifyDealProof(t);
+      assert.equal(tr.ok, false);
+      assert.ok(tr.errors.some((e) => /unknown revocation field "evil"/.test(e)));
+      assert.equal(tr.authorityRevocations.digestMatches, false);
+    }
+
+    // 10.3 外层补 pub/sig 伪签名拒收（signedCount 只从 record 取）
+    {
+      const unsigned = {
+        at: '2026-12-26T00:00:00.000Z', by: alice.walletId, agent: bob.walletId,
+        principal: 'client', reason: 'unsigned',
+      };
+      const uProof = makeDealProof({
+        deal: attachRevocation(settled, unsigned, alice, bob),
+        clientPublicKey: clientPub, heroPublicKey: heroPub,
+      });
+      assert.equal(verifyDealProof(uProof).ok, true, 'unsigned revocation proof is valid but not signed');
+      const t = clone(uProof);
+      t.receipt.authorityRevocations[0].pub = rev.pub;
+      t.receipt.authorityRevocations[0].sig = rev.sig;
+      t.receipt.authorityRevocationsDigest = sha256(canonicalize(t.receipt.authorityRevocations));
+      const tr = verifyDealProof(t);
+      assert.equal(tr.ok, false);
+      assert.equal(tr.authorityRevocations.signedCount, 0);
+      assert.equal(tr.authorityRevocations.entries[0].signed, false);
+    }
+
+    // 10.4 release + hero 侧有效撤销矛盾拒收（双签与撤销签名均有效）
+    {
+      const heroRev = signedRevocation(dealA.id, alice, 'hero-agent-x', alice, {
+        principal: 'hero', reason: 'hero agent revoked',
+      });
+      const conflictProof = makeDealProof({
+        deal: attachRevocation(settled, heroRev, alice, bob),
+        clientPublicKey: clientPub, heroPublicKey: heroPub,
+      });
+      const tr = verifyDealProof(conflictProof);
+      assert.equal(tr.ok, false);
+      assert.equal(tr.contract.ok, true);
+      assert.equal(tr.rail.ok, true);
+      assert.equal(tr.authorityRevocations.entries[0].sigValid, true);
+      assert.equal(tr.summary.authorityRevocations.releaseRevocationConflict, true);
+      assert.ok(tr.errors.some((e) => /release outcome conflicts with active hero-side authority revocation/.test(e)));
+    }
+
+    // 10.5 旧 release 证明字节/形状不变
+    assert.equal(proofText.includes('"outcome":"refund"'), false);
+    assert.equal(Object.keys(proof).join(','), 'schema,core,issuedAt,dealId,receipt,contract,rail');
+
+    // 10.6 REST + CLI：failed 撤销/退款收据与证明包可导出且离线复算通过
+    const apiRoot = makeRoot('logideal-proof-refund-api-');
+    const a = createWallet(apiRoot, 'alice');
+    const b = createWallet(apiRoot, 'bob');
+    const server = startApi({ port: 0, root: apiRoot, opencodeProbe: async () => null });
+    await new Promise((res) => server.once('listening', res));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const raw = async (method, p, body) => {
+      const resp = await fetch(base + p, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: resp.status, json: await resp.json() };
+    };
+    try {
+      const posted = await raw('POST', '/deals', {
+        wallet: a.walletId, title: 'API 撤销退款证明',
+        contentBase64: Buffer.from('api-refund-secret').toString('base64'), filename: 'money.bin',
+        faceValue: '1 文件', terms: '送达即完成', timeoutSec: 3600,
+      });
+      assert.equal(posted.status, 200, JSON.stringify(posted.json));
+      const id = posted.json.id;
+      assert.equal((await raw('POST', `/deals/${id}/accept`, { wallet: b.walletId })).status, 200);
+      const revResp = await raw('POST', `/deals/${id}/revoke-agent`, {
+        wallet: a.walletId, agent: b.walletId, principal: 'hero', reason: 'owner revoked hero agent',
+      });
+      assert.equal(revResp.status, 200, JSON.stringify(revResp.json));
+      const settleResp = await raw('POST', `/deals/${id}/settle`, {
+        wallet: a.walletId, adjudicator: 'manual', outcome: 'release', party: a.walletId, reason: 'delivered',
+      });
+      assert.equal(settleResp.status, 200, JSON.stringify(settleResp.json));
+      assert.equal(settleResp.json.state, 'failed');
+
+      const asClientReceipt = await raw('GET', `/deals/${id}/receipt?wallet=${a.walletId}`);
+      assert.equal(asClientReceipt.status, 200, JSON.stringify(asClientReceipt.json));
+      assert.equal(asClientReceipt.json.verification.ok, true, asClientReceipt.json.verification.errors?.join('; '));
+      assert.equal(asClientReceipt.json.receipt.outcome, 'refund');
+      const asHeroReceipt = await raw('GET', `/deals/${id}/receipt?wallet=${b.walletId}`);
+      assert.equal(asHeroReceipt.status, 200);
+      assert.equal(asHeroReceipt.json.verification.ok, true);
+      const asClientProof = await raw('GET', `/deals/${id}/proof?wallet=${a.walletId}`);
+      assert.equal(asClientProof.status, 200, JSON.stringify(asClientProof.json));
+      assert.equal(asClientProof.json.verification.ok, true, asClientProof.json.verification.errors?.join('; '));
+      assert.equal(asClientProof.json.proof.outcome, 'refund');
+      assert.equal(JSON.stringify(asClientProof.json).includes('api-refund-secret'), false);
+
+      const receiptPath = join(apiRoot, 'refund-receipt.json');
+      const proofPath = join(apiRoot, 'refund-proof.json');
+      writeFileSync(receiptPath, JSON.stringify(asClientReceipt.json.receipt));
+      writeFileSync(proofPath, JSON.stringify(asClientProof.json.proof));
+      const rc = spawnSync(process.execPath, [cli, receiptPath], { encoding: 'utf8' });
+      assert.equal(rc.status, 0, `refund receipt CLI failed: ${rc.stdout}${rc.stderr}`);
+      assert.match(rc.stdout, /VALID receipt/);
+      const pc = spawnSync(process.execPath, [cli, proofPath], { encoding: 'utf8' });
+      assert.equal(pc.status, 0, `refund proof CLI failed: ${pc.stdout}${pc.stderr}`);
+      assert.match(pc.stdout, /VALID deal proof/);
+    } finally {
+      await new Promise((res) => server.close(res));
+    }
+  }
+
+  console.log('ok deal-proof passed (same-machine/cross-machine/tamper/test-deal/cli/api/privacy/revocations/refund-proof/hardening)');
   process.exit(0);
 } finally {
   for (const r of roots) {

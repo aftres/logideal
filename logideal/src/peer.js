@@ -11,7 +11,11 @@
 import { createHash, createPublicKey, sign as ed25519Sign, verify as ed25519Verify } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildRecord, normalizeDeadlines } from './deal.js';
+import {
+  buildRecord, normalizeDeadlines, activeAuthorityRevocations, checkAuthorityRevocationEntry,
+  authorityRevocationPayload, authorityRevocationGateScope, syncMirrors,
+} from './deal.js';
+import { sign as walletSign } from './wallet.js';
 import { normalizeValue, sameValue } from './value.js';
 import { checkReceipt, bindReceiptToBody } from './receipt.js';
 import {
@@ -31,7 +35,7 @@ import { mailboxIdOf, transportPublicFromB64 } from './transport.js';
 
 export const ENVELOPE_VERSION = ENVELOPE_SCHEMA;
 export const CARD_PROTO_VERSION = PROTO_VERSION;
-export const CARD_TYPES = ['pair-card', 'deal-card', 'accept-card', 'evidence-card', 'deliver-card', 'objection-card', 'verdict-card', 'confirm-card', 'coin-presign-card', 'file-card'];
+export const CARD_TYPES = ['pair-card', 'deal-card', 'accept-card', 'evidence-card', 'deliver-card', 'objection-card', 'verdict-card', 'confirm-card', 'coin-presign-card', 'file-card', 'revocation-card'];
 
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 const nowIso = () => new Date().toISOString();
@@ -145,15 +149,15 @@ function cardRecipient(opts, counterparty) {
   return { to, strict: opts.to != null };
 }
 
-// D-45 / D-57：新软件可以读旧卡（接手旧单），旧软件不能读新卡（看不懂新规则）。
-// 新单仍要求同版本：0.2.1 的新单卡片 core=0.2.1，0.2.0 机器会拒绝。
+// D-45 / D-57：新软件按 D-57 放行旧单卡片（同版本或更旧，接手旧单），旧软件不能读新卡（看不懂新规则）。
+// envelope@0（旧协议信封）与新卡仍严格同版本：请双方都升级到同一版本并重新交换名片、重新导出卡片。
 function assertSameVersion(env) {
   const schemaProto = Number(String(env.schema ?? '').match(/@(\d+)$/)?.[1]);
   if (env.schema !== ENVELOPE_VERSION) {
     if (!Number.isInteger(schemaProto) || schemaProto < PROTO_VERSION) {
       throw new Error(
         `这张卡来自旧版本（协议 ${Number.isInteger(schemaProto) ? schemaProto : '未知'}，当前协议 ${PROTO_VERSION}）。`
-        + ' 旧版本的卡片不能直接用于新交易；请双方重新交换名片并重新导出卡片。',
+        + ' 旧版本的卡片不能直接用于新交易；请双方都升级到同一版本并重新交换名片、重新导出卡片。',
       );
     }
     throw new Error(
@@ -163,7 +167,7 @@ function assertSameVersion(env) {
   }
   if (!Number.isInteger(env.proto) || env.proto > PROTO_VERSION) {
     throw new Error(
-      `卡片的协议号 ${env.proto ?? '缺失'} 比本机 ${PROTO_VERSION} 新，拒绝交易；请先升级本机软件。`,
+      `卡片的协议号 ${env.proto ?? '缺失'} 比本机 ${PROTO_VERSION} 新，拒绝交易；请先升级到同一版本。`,
     );
   }
   if (typeof env.core !== 'string' || env.core === '') {
@@ -172,10 +176,11 @@ function assertSameVersion(env) {
   if (compareVersions(env.core, VERSION) > 0) {
     throw new Error(
       `这张卡来自更新的版本（LogiDeal ${env.core}，本机 ${VERSION}）。`
-      + ' 请先升级本机软件，否则不能处理这张卡。',
+      + ' 请先升级到同一版本，否则不能处理这张卡。',
     );
   }
-  // 同版本或更旧：允许。旧单由新软件接手完成，原签名与记录形状不变。
+  // D-57：同版本或更旧的旧单卡片允许（旧单由新软件接手，原签名与记录形状不变）；
+  // 新单/新卡仍必须同版本，版本不一致一律拒绝，不拿旧规则执行新规则。
 }
 
 function parseCard(card) {
@@ -722,6 +727,100 @@ export function importFileCard(store, wallet, card) {
   return { deal: d, skipped: false, ciphertextSha256: saved.ciphertextSha256 };
 }
 
+// ===== 4d. 授权撤销卡（revocation-card，v2.1 BUG-2）=====
+// 跨机同步撤销条目，让两台机器 d.authorityRevocations / recordHash 不再分叉。
+// 载荷扁平含撤销条目全部字段 + dealId + proto + core；信封由 signCanonical 签整个 payload。
+// 条目 pub/sig（若有）沿用 deal.js 的固定 7 键 walletSign 口径，activeAuthorityRevocations 可直接验真。
+export function makeRevocationCard(wallet, deal, opts = {}) {
+  const version = dealCardVersion(deal);
+  const src = opts.revocation ?? null;
+  const by = wallet.walletId;
+  if (by !== deal.client && by !== deal.hero) {
+    throw new Error('only a deal party (client or hero wallet) can issue a revocation card');
+  }
+  const principal = src ? (src.principal ?? 'hero') : opts.principal;
+  const agent = src ? src.agent : opts.agent;
+  const at = src ? src.at : (opts.at ?? nowIso());
+  const reason = src ? (src.reason ?? '') : String(opts.reason ?? '').trim().slice(0, 2000);
+  const authorityRecordRef = src
+    ? src.authorityRecordRef
+    : (opts.authorityRecordRef ? String(opts.authorityRecordRef).trim().slice(0, 500) : '');
+  const entry = {
+    at,
+    by,
+    agent,
+    principal,
+    reason,
+    ...(authorityRecordRef ? { authorityRecordRef } : {}),
+  };
+  const policy = checkAuthorityRevocationEntry(deal, entry);
+  if (!policy.ok) throw new Error(policy.message);
+  // 传完整条目时原样携带其 pub/sig（不伪造签名）；从 opts 直接造卡时用本钱包签名。
+  const pub = src ? src.pub : publicKeyB64(wallet);
+  const sig = src ? src.sig : walletSign(wallet, authorityRevocationPayload(deal.id, entry));
+  const withSig = { ...entry, ...(pub ? { pub } : {}), ...(sig ? { sig } : {}) };
+  const checked = checkAuthorityRevocationEntry(deal, withSig);
+  if (!checked.ok) throw new Error(checked.message);
+  const payload = {
+    dealId: deal.id,
+    proto: version.proto,
+    core: version.core,
+    ...withSig,
+  };
+  const other = by === deal.client ? deal.hero : deal.client;
+  return makeEnvelope(wallet, 'revocation-card', payload, version, cardRecipient(opts, other));
+}
+
+export function importRevocationCard(store, wallet, card, opts = {}) {
+  const env = parseCard(card);
+  if (env.type !== 'revocation-card') throw new Error(`expected a revocation-card, got ${env.type}`);
+  requirePeer(wallet, env); // 只收 peers.json 登记的钱包，且信封公钥验签通过
+  const p = env.payload;
+  if (p.by !== env.from) throw new Error('revocation-card author must be the sender');
+  const d = store.get(p.dealId);
+  const version = dealCardVersion(d);
+  if (p.proto !== version.proto || p.core !== version.core) {
+    throw new Error('revocation-card version does not match this deal');
+  }
+  if (!['accepted', 'adjudicating'].includes(d.state)) {
+    throw new Error(`deal ${d.id} is ${d.state}; authority revocation needs an active deal`);
+  }
+  const entry = {
+    at: p.at,
+    by: p.by,
+    agent: p.agent,
+    ...(p.principal != null ? { principal: p.principal } : {}),
+    ...(p.reason != null ? { reason: p.reason } : {}),
+    ...(p.authorityRecordRef != null ? { authorityRecordRef: p.authorityRecordRef } : {}),
+    ...(p.pub != null ? { pub: p.pub } : {}),
+    ...(p.sig != null ? { sig: p.sig } : {}),
+  };
+  // 权限矩阵 + 严格 ISO 时间 + 理由长度 + 条目 pub/sig fail-closed 验签，与 deal.js 同一口径
+  const checked = checkAuthorityRevocationEntry(d, entry);
+  if (!checked.ok) throw new Error(`revocation-card rejected: ${checked.message}`);
+  const principal = entry.principal ?? 'hero';
+  const agent = String(entry.agent).trim();
+  const active = activeAuthorityRevocations(d);
+  if (active.some((r) => r.agent === agent && (r.principal ?? 'hero') === principal)) {
+    return { deal: d, skipped: true }; // 幂等：同一 (agent, principal) 已存在则跳过，不改任何状态
+  }
+  if (!Array.isArray(d.authorityRevocations)) d.authorityRevocations = [];
+  d.authorityRevocations.push(entry);
+  d.log.push({
+    at: env.at,
+    event: 'authority revoked (peer)',
+    by: env.from,
+    agent,
+    principal,
+    gateScope: authorityRevocationGateScope(d, agent, principal),
+    sig: env.sig,
+    ...(entry.authorityRecordRef ? { authorityRecordRef: entry.authorityRecordRef } : {}),
+  });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return { deal: d, skipped: false };
+}
+
 // ===== 5/6. 裁决卡片 + 回执卡片（verdict-card / confirm-card） =====
 // 为什么分两步：真实记录要双方各签一次。裁决方签「记录正文哈希」，受托方收到后对同一个哈希签，
 // 再把回执发回。两边用同一套输入算出完全相同的 record，recordHash 才会一致。
@@ -964,6 +1063,10 @@ export function importCard(store, wallet, card) {
     }
     case 'file-card': {
       const r = importFileCard(store, wallet, env);
+      return { type: env.type, dealId: r.deal.id, skipped: r.skipped };
+    }
+    case 'revocation-card': {
+      const r = importRevocationCard(store, wallet, env);
       return { type: env.type, dealId: r.deal.id, skipped: r.skipped };
     }
     case 'verdict-card': {

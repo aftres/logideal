@@ -14,7 +14,7 @@ import { normalizeValue, releaseAmount } from './value.js';
 import { VERSION, PROTO_VERSION, compareVersions } from './version.js';
 import { identifyBuffer, normalizeClaim, inspectPreview } from './identify.js';
 import { sign as walletSign, verifyWithKey } from './wallet.js';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 
@@ -203,6 +203,256 @@ function assertTradable(d) {
   // 同版本或更旧的单子：允许继续。旧单由新软件接手完成，原签名与记录形状不变。
 }
 
+// ===== 授权撤销门禁（与 agent authority records 互补）=====
+// LogiDeal 只记录「双方签了什么」，不自建 agent 授权体系；authorityRecordRef 仅留外部引用，
+// 本模块不校验其真伪。v2.1 根因重构：授权者 by 与委托方 principal 解耦——
+//   by = 撤销发起者/授权者，必须是 d.client 或 d.hero；
+//   principal = 被撤 agent 所代表的那一方（'client' / 'hero'）；
+//   agent = 被撤销 agent 的钱包 ID 或外部 agent ID；agent !== by（禁止自撤/self-DoS）。
+// 权限矩阵：
+//   d.client × 'hero'   ✅ owner 撤销受托方 agent（Tymofii 原始场景；agent 可为 d.hero）
+//   d.client × 'client' ✅ owner 撤销自己侧 agent（禁止 agent === d.client）
+//   d.hero   × 'hero'   ✅ 受托方自撤自己侧 agent（禁止 agent === d.hero）
+//   d.hero   × 'client' ❌ 403 受托方无权撤销委托方 agent
+// 有签名的撤销：写入前校验 signerWalletId === by 且公钥指纹 === by；读回用 pub + verifyWithKey 复算，
+// 验不过即剔出有效集（fail-closed）。无签名撤销仍有效，但不伪称已验证。
+function revError(status, message) {
+  const e = new Error(message);
+  e.status = status;
+  return e;
+}
+
+// 权限矩阵（核心修正）：by（授权者）× principal（被撤 agent 所代表方）
+export function authorityRevocationAllowed(d, by, principal) {
+  if (by === d.client) return principal === 'client' || principal === 'hero';
+  if (by === d.hero) return principal === 'hero';
+  return false;
+}
+
+// 统一策略入口：revokeAgentAuthority 与 peer.js 撤销卡共用，返回 { ok:true } 或 { ok:false, status, message }
+export function checkAuthorityRevocationPolicy(d, by, principal, agent) {
+  const actor = typeof by === 'string' ? by.trim() : '';
+  if (actor !== d.client && actor !== d.hero) {
+    return { ok: false, status: 403, message: 'only a deal party (client or hero wallet) can revoke agent authority' };
+  }
+  if (principal !== 'client' && principal !== 'hero') {
+    return { ok: false, status: 400, message: "principal must be 'client' or 'hero'" };
+  }
+  if (!authorityRevocationAllowed(d, actor, principal)) {
+    return { ok: false, status: 403, message: `only the ${principal} wallet can revoke ${principal}-side agent authority` };
+  }
+  const a = typeof agent === 'string' ? agent.trim() : '';
+  if (!a) return { ok: false, status: 400, message: 'agent is required (a wallet address or agent ID, not implicitly the hero)' };
+  if (a === actor) {
+    return { ok: false, status: 400, message: 'agent cannot be the revoking wallet (self-revocation is forbidden)' };
+  }
+  return { ok: true };
+}
+
+// 诚实标注门禁可达范围：只有 agent === 实际调用 actor 的当事钱包时，履约门禁才会触发；
+// 非钱包 agent ID 仅影响 autoConfirm 与 hero 侧结算降级（REST/MCP actor 永远是当事钱包）。
+export function authorityRevocationGateScope(d, agent, principal = 'hero') {
+  const a = typeof agent === 'string' ? agent.trim() : '';
+  const partyRole = a && a === d.client ? 'client' : (a && a === d.hero ? 'hero' : null);
+  const gatedActions = partyRole === 'client'
+    ? ['submit evidence', 'answer hearing', 'manual adjudication']
+    : partyRole === 'hero'
+      ? ['deliver', 'submit evidence', 'answer hearing', 'manual adjudication']
+      : [];
+  const downgraded = (principal ?? 'hero') === 'hero';
+  return {
+    agent: a,
+    principal,
+    agentIsPartyWallet: !!partyRole,
+    partyRole,
+    gatedActions,
+    autoConfirmBlocked: true,
+    settlementReleaseDowngraded: downgraded,
+    note: partyRole
+      ? `agent equals the ${partyRole} party wallet: ${gatedActions.length} performance gates are reachable (${gatedActions.join(', ')}), autoConfirm is blocked${downgraded ? ', and release is downgraded to refund' : ''}.`
+      : 'agent is not one of the deal party wallets: only autoConfirm is blocked and (for hero-side principal) release is downgraded to refund; the 4 performance gates check actor wallets and cannot fire for this agent ID.',
+  };
+}
+
+// 严格 ISO 8601 时间（拒绝 Date.parse 会静默归整的非法日期如 2026-02-30）
+const ISO_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/;
+function strictIsoMs(v) {
+  if (typeof v !== 'string') return NaN;
+  const m = ISO_TIME_RE.exec(v);
+  if (!m) return NaN;
+  const [, y, mo, da, h, mi, s, frac, tz] = m;
+  const ms = frac ? Number(frac.padEnd(3, '0')) : 0;
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) return NaN;
+  const check = new Date(Date.UTC(+y, +mo - 1, +da, +h, +mi, +s, ms));
+  if (check.getUTCFullYear() !== +y || check.getUTCMonth() + 1 !== +mo || check.getUTCDate() !== +da
+    || check.getUTCHours() !== +h || check.getUTCMinutes() !== +mi || check.getUTCSeconds() !== +s) return NaN;
+  if (tz !== 'Z') {
+    const off = /^([+-])(\d{2}):(\d{2})$/.exec(tz);
+    if (!off || +off[2] > 23 || +off[3] > 59) return NaN;
+  }
+  return t;
+}
+
+// 允许合理时钟偏差，但拒绝明显回填的旧时间（BUG-4）
+export const REVOCATION_CLOCK_SKEW_MS = 60 * 60 * 1000; // 1 小时
+
+// 签名载荷固定 7 键、顺序稳定，缺失的 reason/authorityRecordRef 以 '' 占位；写入与读回共用同一函数。
+export function authorityRevocationPayload(id, r) {
+  return {
+    id: String(id),
+    at: r.at,
+    by: r.by,
+    agent: r.agent,
+    principal: r.principal ?? 'hero', // 向后兼容：旧条目缺 principal 视作 'hero'
+    reason: r.reason ?? '',
+    authorityRecordRef: r.authorityRecordRef ?? '',
+  };
+}
+
+function pubB64(wallet) {
+  return wallet.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+}
+
+function pubWalletId(pub) {
+  return createHash('sha256').update(Buffer.from(String(pub), 'base64')).digest('hex').slice(0, 16);
+}
+
+// 单条撤销条目验签（fail-closed）：pub 必须是 Ed25519 SPKI DER，指纹绑定 by，只用 verifyWithKey 复算。
+export function verifyAuthorityRevocationSignature(d, r) {
+  if (!r.pub || !r.sig) return false;
+  if (typeof r.pub !== 'string' || typeof r.sig !== 'string') return false;
+  try {
+    const key = createPublicKey({ key: Buffer.from(r.pub, 'base64'), format: 'der', type: 'spki' });
+    if (key.asymmetricKeyType !== 'ed25519') return false;
+    if (pubWalletId(r.pub) !== r.by) return false; // 签名必须绑定 by 钱包身份
+    return verifyWithKey(key, authorityRevocationPayload(d.id, { ...r, principal: r.principal ?? 'hero' }), r.sig);
+  } catch {
+    return false;
+  }
+}
+
+// 单条撤销条目完整校验（权限矩阵 + 理由/引用长度 + 严格 ISO 时间 + 签名验真）；
+// 供 activeAuthorityRevocations 与 peer.js 撤销卡共用，保证读写口径完全一致。
+// opts.enforceFreshness（默认 true）只用于写入/导入时拒绝回填旧时间；已落盘的有效撤销会永久生效，
+// 读取时不得再按当前时间丢弃（否则撤销会在 1 小时后静默失效）。
+export function checkAuthorityRevocationEntry(d, r, nowMs = Date.now(), opts = {}) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return { ok: false, message: 'revocation must be an object' };
+  const principal = r.principal ?? 'hero'; // 向后兼容：旧条目缺 principal 视作 'hero'
+  const agent = typeof r.agent === 'string' ? r.agent.trim() : '';
+  const policy = checkAuthorityRevocationPolicy(d, r.by, principal, agent);
+  if (!policy.ok) return policy;
+  if (r.reason != null && (typeof r.reason !== 'string' || r.reason.length > 2000)) {
+    return { ok: false, status: 400, message: 'reason must be a string of at most 2000 characters' };
+  }
+  if (r.authorityRecordRef != null && (typeof r.authorityRecordRef !== 'string' || r.authorityRecordRef.length > 500)) {
+    return { ok: false, status: 400, message: 'authorityRecordRef must be a string of at most 500 characters' };
+  }
+  const atMs = strictIsoMs(r.at);
+  if (!Number.isFinite(atMs)) return { ok: false, status: 400, message: 'revocation at must be a strict ISO date/time' };
+  const acceptedAtMs = d?.acceptedAt ? strictIsoMs(d.acceptedAt) : NaN;
+  if (Number.isFinite(acceptedAtMs) && atMs < acceptedAtMs) {
+    return { ok: false, status: 400, message: 'revocation at cannot precede acceptedAt' };
+  }
+  if (opts.enforceFreshness !== false && atMs < nowMs - REVOCATION_CLOCK_SKEW_MS) {
+    return { ok: false, status: 400, message: 'revocation at is too far in the past' };
+  }
+  if ((r.pub || r.sig) && !verifyAuthorityRevocationSignature(d, r)) {
+    return { ok: false, status: 400, message: 'revocation signature verification failed' };
+  }
+  return { ok: true };
+}
+
+// 只读纯函数：返回有效撤销条目（逐条校验权限矩阵/理由/验签 + 同 (agent,principal) 去重；
+// 不再按 nowMs 做过期判定——写入/导入时已校验新鲜度，已生效撤销必须持续有效；
+// 无 pub/sig 的无签名撤销保留但不伪称已验证）
+export function activeAuthorityRevocations(d, nowMs = Date.now()) {
+  const revs = Array.isArray(d?.authorityRevocations) ? d.authorityRevocations : [];
+  const seen = new Set();
+  return revs.filter((r) => {
+    if (!checkAuthorityRevocationEntry(d, r, nowMs, { enforceFreshness: false }).ok) return false;
+    const key = `${String(r.agent).trim()}\0${r.principal ?? 'hero'}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function assertAuthorityActive(d, actor, principal, action) {
+  const rev = activeAuthorityRevocations(d)
+    .find((r) => r.agent === actor && (r.principal ?? 'hero') === principal);
+  if (!rev) return;
+  const ref = rev.authorityRecordRef ? `; authority record: ${rev.authorityRecordRef}` : '';
+  throw new Error(
+    `agent authority for ${rev.agent} (${principal}) was revoked at ${rev.at}; action "${action}" blocked${ref}`
+    + '. The owner must settle or refund this deal.'
+    + ` [gate scope: ${rev.agent} is the ${principal} party wallet, revoked by ${rev.by}; this wallet's performance actions are gated]`,
+  );
+}
+
+// 授权撤销：不重做外部授权标准，只让外部撤销信号在 LogiDeal 的履约侧生效。
+// opts = { agent, principal?, reason?, authorityRecordRef?, signer?, signerWalletId?, mirrors? }
+export function revokeAgentAuthority(store, id, by, opts = {}) {
+  const { signer = null, mirrors = [] } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (!['accepted', 'adjudicating'].includes(d.state)) {
+    throw revError(400, `deal ${id} is ${d.state}; authority revocation needs an active deal`);
+  }
+  const principal = opts.principal ?? (by === d.client ? 'client' : 'hero');
+  const policy = checkAuthorityRevocationPolicy(d, by, principal, opts.agent);
+  if (!policy.ok) throw revError(policy.status, policy.message);
+  const actor = String(by).trim();
+  const agent = String(opts.agent).trim();
+  const active = activeAuthorityRevocations(d);
+  if (active.some((r) => r.agent === agent && (r.principal ?? 'hero') === principal)) {
+    throw revError(409, `agent authority for ${agent} (${principal}) was already revoked`);
+  }
+  let pub;
+  let sig;
+  if (signer) {
+    const signerWalletId = opts.signerWalletId ?? signer.walletId;
+    if (signerWalletId !== actor) {
+      throw revError(403, 'signerWalletId must equal by');
+    }
+    pub = pubB64(signer);
+    if (pubWalletId(pub) !== actor) {
+      throw revError(403, 'signer public key does not match by walletId');
+    }
+  }
+  const at = new Date().toISOString();
+  const reason = String(opts.reason ?? '').trim().slice(0, 2000);
+  const authorityRecordRef = opts.authorityRecordRef
+    ? String(opts.authorityRecordRef).trim().slice(0, 500)
+    : '';
+  const entry = {
+    at,
+    by: actor,
+    agent,
+    principal,
+    reason,
+    ...(authorityRecordRef ? { authorityRecordRef } : {}),
+  };
+  if (signer) {
+    entry.pub = pub;
+    entry.sig = walletSign(signer, authorityRevocationPayload(d.id, entry));
+  }
+  if (!Array.isArray(d.authorityRevocations)) d.authorityRevocations = [];
+  d.authorityRevocations.push(entry);
+  d.log.push({
+    at,
+    event: 'authority revoked',
+    by: actor,
+    agent,
+    principal,
+    gateScope: authorityRevocationGateScope(d, agent, principal),
+    ...(entry.authorityRecordRef ? { authorityRecordRef: entry.authorityRecordRef } : {}),
+  });
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
 // ===== 签名快照（D-23）：签名对象 = 双方都可复算的规范化 deal 子集 =====
 // 只取不随流程变化的身份/内容字段（log/证据/verdict/record 均在签名后才产生或变化），
 // 保证 clientSig（发布时）/ heroSig（接单时）/ 验签任意时刻都能逐字节重建同一 payload。
@@ -232,7 +482,7 @@ export function dealSnapshot(d) {
 
 // ===== 双持副本同步（D-23 真实性核心）：先写发起方（primaryStore），再写对方副本 =====
 // 对方写失败 → 发起方保留并标 sync-pending（不静默丢，待人工/后续同步）
-function syncMirrors(primaryStore, deal, mirrors = []) {
+export function syncMirrors(primaryStore, deal, mirrors = []) {
   for (const m of mirrors) {
     if (!m || m === primaryStore) continue;
     try {
@@ -397,6 +647,7 @@ export function acceptQuest(store, id, hero, opts = {}) {
   if (reserved && h !== reserved) {
     throw new Error('此委托已指定受托方，只有被指定的钱包可以承接（designatedHero）');
   }
+  const prevAcceptedAt = d.acceptedAt ?? null;
   d.hero = h;
   d.state = 'accepted';
   d.acceptedAt = new Date().toISOString();
@@ -416,6 +667,7 @@ export function acceptQuest(store, id, hero, opts = {}) {
   } catch (e) {
     d.hero = null;
     d.state = 'posted';
+    d.acceptedAt = prevAcceptedAt; // 接单失败不得留下脏 acceptedAt
     delete d.fileKeyPub;
     delete d.heroFileKeyPub;
     throw e;
@@ -498,6 +750,7 @@ export function deliverQuest(store, id, hero, opts = {}) {
   if (typeof hero !== 'string' || hero.trim() === '') throw new Error('hero must be a non-empty string');
   const h = hero.trim();
   if (h !== d.hero) throw new Error(`only the current hero can mark this deal delivered (current hero: ${d.hero})`);
+  assertAuthorityActive(d, h, 'hero', 'deliver');
   if (!d.deadlines) throw new Error('this deal has no deadlines; use the old evidence flow');
   if (d.delivery) throw new Error('this deal is already marked delivered');
   const now = Date.now();
@@ -567,6 +820,17 @@ export async function autoConfirmQuest(store, id, opts = {}) {
   // 只有委托方自己的软件可以按约定放行；受托方不能替委托方确认。
   const caller = String(opts.caller ?? '').trim();
   if (caller !== d.client) throw new Error('only the client can auto-confirm this delivery');
+  // 任何有效撤销都阻断自动放行（自动化流程必须人工介入）；已交付单的退款走 manual settle，
+  // 不能走 refundQuest（有交付时 refundQuest 明确拒绝，避免死路）。
+  const revs = activeAuthorityRevocations(d);
+  if (revs.length) {
+    const scope = revs.map((r) => `${r.agent} (${r.principal ?? 'hero'}, by ${r.by})`).join(', ');
+    throw new Error(
+      'agent authority revoked; auto-confirm is blocked (manual intervention required). '
+      + "Refund via settleQuest(store, id, 'manual', { outcome: 'refund', party: d.client, reason }) instead"
+      + `. [gate scope: ${scope}; the 4 performance gates only fire when agent equals the acting party wallet]`,
+    );
+  }
   const out = await settleQuest(store, id, 'manual', {
     outcome: 'release',
     reason: '确认期届满且无异议，委托方按约定自动放行',
@@ -586,6 +850,7 @@ export function submitEvidence(store, id, party, content, opts = {}) {
   assertTradable(d);
   if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not in evidence phase`);
   if (party !== d.client && party !== d.hero) throw new Error('party not in deal');
+  assertAuthorityActive(d, party, party === d.client ? 'client' : 'hero', 'submit evidence');
   d.evidence.push({ by: party, at: new Date().toISOString(), content: String(content) });
   d.log.push({ at: new Date().toISOString(), event: 'evidence', by: party });
   syncMirrors(store, d, opts.mirrors ?? []);
@@ -662,6 +927,7 @@ export function answerHearing(store, id, party, answers, opts = {}) {
   if (!round) throw new Error('现在没有等待答复的问题');
   if (Date.now() > Date.parse(round.deadline)) throw new Error('答复已超时，AI 将按现有材料裁定');
   if (party !== d.client && party !== d.hero) throw new Error('party not in deal');
+  assertAuthorityActive(d, party, party === d.client ? 'client' : 'hero', 'answer hearing');
   const role = party === d.client ? 'client' : 'hero';
   const list = Array.isArray(answers) ? answers : [];
   if (!list.length) throw new Error('answers is required');
@@ -686,6 +952,7 @@ export function answerHearing(store, id, party, answers, opts = {}) {
 // 答复超时 → 关闭本轮（按现有材料继续，AI 不再等待）。返回是否真的关闭了一轮。
 export function expireHearing(store, id, opts = {}) {
   const d = store.get(id);
+  assertTradable(d); // D-45：旧软件不得对更高版本单执行任何状态变更
   const round = currentHearingRound(d);
   if (!round) return false;
   if (Date.now() <= Date.parse(round.deadline)) return false;
@@ -744,6 +1011,22 @@ export function buildRecord(deal) {
           : null,
       }
       : { dispute: null }),
+    ...(activeAuthorityRevocations(deal).length
+      ? {
+        // 只收有效撤销（sig 验不过的剔除），且保留 principal/pub/sig 全字段，
+        // 让 recordHash 与双签覆盖签名证据；无有效撤销时不写该字段（旧记录形状不变）。
+        authorityRevocations: activeAuthorityRevocations(deal).map((r) => ({
+          at: r.at,
+          by: r.by,
+          agent: r.agent,
+          ...(r.principal ? { principal: r.principal } : {}),
+          reason: r.reason,
+          ...(r.authorityRecordRef ? { authorityRecordRef: r.authorityRecordRef } : {}),
+          ...(r.pub ? { pub: r.pub } : {}),
+          ...(r.sig ? { sig: r.sig } : {}),
+        })),
+      }
+      : {}),
     amlFlags: deal.verdict.amlFlags ?? [],
     amlPromptVersion: AML_SYSTEM_PROMPT_VERSION,
     // ===== D-23 修订增补（双签真实性）=====
@@ -790,6 +1073,7 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   if (adjudicatorName === 'manual') {
     const party = String(opts.party ?? '').trim();
     if (party !== d.client && party !== d.hero) throw new Error('only a deal party (client or hero) can adjudicate manually');
+    assertAuthorityActive(d, party, party === d.client ? 'client' : 'hero', 'manual adjudication');
     adjudicator.validate(opts); // outcome 缺失/非法 → 一句话错误，状态未动
     byLabel = `manual:${party}`;
   }
@@ -822,6 +1106,19 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
         gate: { original: 'release', failures: gate.failures },
       };
     }
+  }
+  // 授权撤销闸门：hero 侧任一有效撤销 → release 强制降 refund，AI / mock / manual / autoConfirm 全部适用。
+  // client 侧撤销只阻断 autoConfirmQuest，client 本人 manual 裁决仍可处置自己的钱。
+  // 方向只更保守（release → refund），与 propositionGate 同向。
+  const revokedHero = activeAuthorityRevocations(d).find((r) => (r.principal ?? 'hero') === 'hero');
+  if (verdict.outcome === 'release' && revokedHero) {
+    verdict = {
+      ...verdict,
+      outcome: 'refund',
+      ratio: 0,
+      reason: `agent authority revoked at ${revokedHero.at}${revokedHero.authorityRecordRef ? ` (${revokedHero.authorityRecordRef})` : ''}${verdict.reason ? ` | prior verdict: ${verdict.reason}` : ''}`,
+      gate: { ...(verdict.gate || {}), authorityRevoked: revokedHero.at },
+    };
   }
   const finalVerdict = { ...verdict, adjudicator: byLabel, at: new Date().toISOString() };
   // D-56：自动放行要写进 record（两边从同一份裁决得到同一个 true/false）。
@@ -888,6 +1185,9 @@ export async function refundQuest(store, id, opts = {}) {
   if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not refundable`);
   const caller = opts.caller ?? null;
   const now = Date.now();
+  // 有效撤销存在时，委托方可立即取消/退款闭环（accepted 未交付、adjudicating 不等 respondBy），
+  // 不必等交付截止/异议复核结束；只放行委托方本人，方向始终更保守。
+  const hasRevocation = activeAuthorityRevocations(d).length > 0;
   let isCancel = false;
   let cancelReason = '';
   if (d.deadlines) {
@@ -902,22 +1202,36 @@ export async function refundQuest(store, id, opts = {}) {
     } else if (d.state === 'accepted') {
       // 已交付 = 进入确认/复核流程，不能再走退款；未交付且过了交付截止 + 24h 缓冲，委托方可手动取消。
       if (d.delivery) throw new Error('这张委托已经交付；请走确认收货或有异议流程');
-      const graceMs = (d.deadlines.deliveryGraceSec ?? 0) * 1000;
-      const base = Date.parse(d.deadlines.deliverBy) + graceMs;
-      if (now < base) {
-        throw new Error(`交付截止还没过（含 ${Math.round(graceMs / 3600000)} 小时缓冲，${new Date(base).toISOString()}），不能取消`);
+      if (caller === d.client && hasRevocation) {
+        isCancel = true;
+        cancelReason = 'cancelled by client — agent authority revoked';
+      } else {
+        const graceMs = (d.deadlines.deliveryGraceSec ?? 0) * 1000;
+        const base = Date.parse(d.deadlines.deliverBy) + graceMs;
+        if (now < base) {
+          throw new Error(`交付截止还没过（含 ${Math.round(graceMs / 3600000)} 小时缓冲，${new Date(base).toISOString()}），不能取消`);
+        }
+        if (caller !== d.client) throw new Error('交付截止已过，只有委托方可以手动取消并退款');
+        isCancel = true;
+        cancelReason = 'cancelled by client — hero missed the delivery deadline';
       }
-      if (caller !== d.client) throw new Error('交付截止已过，只有委托方可以手动取消并退款');
-      isCancel = true;
-      cancelReason = 'cancelled by client — hero missed the delivery deadline';
     } else {
-      // adjudicating：异议复核期内不允许退款；复核时限过后才允许兜底退款。
-      const respondBy = d.review?.objection?.respondBy ? Date.parse(d.review.objection.respondBy) : null;
-      if (!respondBy || now < respondBy) throw new Error('异议复核还没结束，不能退款');
+      // adjudicating：有效撤销时委托方可立即退款；否则等异议复核时限过后再兜底退款。
+      if (caller === d.client && hasRevocation) {
+        isCancel = true;
+        cancelReason = 'cancelled by client — agent authority revoked';
+      } else {
+        const respondBy = d.review?.objection?.respondBy ? Date.parse(d.review.objection.respondBy) : null;
+        if (!respondBy || now < respondBy) throw new Error('异议复核还没结束，不能退款');
+      }
     }
   } else {
     isCancel = d.state === 'posted' && caller != null && caller === d.client;
     if (isCancel) cancelReason = 'cancelled by client — nobody took the quest';
+    else if (caller === d.client && hasRevocation && (d.state === 'accepted' || d.state === 'adjudicating')) {
+      isCancel = true;
+      cancelReason = 'cancelled by client — agent authority revoked';
+    }
     if (!isCancel) {
       const expiresAt = new Date(d.createdAt).getTime() + d.timeoutSec * 1000;
       if (now < expiresAt) throw new Error(`deal ${id} not timed out`);

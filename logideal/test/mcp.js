@@ -78,16 +78,16 @@ const init = await send('initialize', { protocolVersion: '2025-06-18', capabilit
 assert.equal(init.result.protocolVersion, '2025-06-18');
 notify('notifications/initialized');
 
-// 2. ping + tools/list（25 个工具：交易/查询 + 期限交付/异议/自动确认 + 钱包管理 + 取钱 + 只读链上核验 + 地址归属证明 + 币类轨道 + 配对/传输 + 成交收据/证明）
+// 2. ping + tools/list（26 个工具：交易/查询 + 期限交付/异议/自动确认 + 钱包管理 + 取钱 + 只读链上核验 + 地址归属证明 + 币类轨道 + 配对/传输 + 成交收据/证明 + 授权撤销）
 const ping = await send('ping');
 assert.deepEqual(ping.result, {});
 const list = await send('tools/list');
 const names = list.result.tools.map((t) => t.name);
 assert.deepEqual(
   [...names].sort(),
-  ['logideal_accept_deal', 'logideal_add_peer', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deal_proof', 'logideal_deal_receipt', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_peer_card', 'logideal_pull_cards', 'logideal_refund', 'logideal_settle', 'logideal_submit_evidence', 'logideal_transport_status', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_verify_proof', 'logideal_verify_receipt', 'logideal_wallet'],
+  ['logideal_accept_deal', 'logideal_add_peer', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deal_proof', 'logideal_deal_receipt', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_peer_card', 'logideal_pull_cards', 'logideal_refund', 'logideal_revoke_agent', 'logideal_settle', 'logideal_submit_evidence', 'logideal_transport_status', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_verify_proof', 'logideal_verify_receipt', 'logideal_wallet'],
 );
-assert.equal(list.result.tools.length, 25);
+assert.equal(list.result.tools.length, 26);
 // 描述已按 D-20/D-23 改写：wallet 可选（缺省默认钱包）、同一钱包不能接自己的任务
 const createTool = list.result.tools.find((t) => t.name === 'logideal_create_deal');
 assert.ok(createTool.description.includes('wallet'), 'create_deal description mentions wallet param');
@@ -685,7 +685,90 @@ assert.deepEqual(pullEmpty.errors, []);
   assert.equal(testProofVer.receipt.ok, false);
 }
 
+// ===== 14. v0.2.9 授权撤销工具：正常撤销 / 非授权方被拒 / 自撤被拒 / 缺 agent 被拒 =====
+{
+  const dR = await call('logideal_create_deal', {
+    wallet: 'alice', title: 'MCP撤销测试', filePath: join(root, 'coins.png'), faceValue: '1 图片币',
+  });
+  assert.equal(dR.ok, true);
+  const rid = dR.deal.id;
+  await call('logideal_accept_deal', { id: rid, wallet: 'bob' });
+  const agent = 'agent-client-mcp-01';
+
+  const okRev = await call('logideal_revoke_agent', {
+    id: rid, wallet: 'alice', agent, principal: 'client',
+    reason: 'owner withdrew agent authority', authorityRecordRef: 'caar:verdict-mcp',
+  });
+  assert.equal(okRev.ok, true, 'client wallet revokes a client-side agent');
+  assert.equal(okRev.deal.authorityRevocations.length, 1);
+  const entry = okRev.deal.authorityRevocations[0];
+  assert.equal(entry.by, alice.walletId);
+  assert.equal(entry.agent, agent);
+  assert.equal(entry.principal, 'client');
+  assert.equal(entry.authorityRecordRef, 'caar:verdict-mcp');
+  assert.ok(typeof entry.pub === 'string' && entry.pub.length > 0, 'signer pub recorded');
+  assert.ok(typeof entry.sig === 'string' && entry.sig.length > 0, 'wallet signature recorded');
+  assert.ok((okRev.deal.log || []).some((l) => l.event === 'authority revoked'), 'log records the revocation');
+  assert.equal((await call('logideal_get_deal', { id: rid })).deal.authorityRevocations.length, 1, 'mirrored to both copies');
+  // gateScope 诚实标注：非钱包 agent ID 不触发履约门禁
+  assert.equal(okRev.gateScope.agentIsPartyWallet, false, 'gateScope: non-wallet agent is not the party wallet');
+  assert.deepEqual(okRev.gateScope.gatedActions, [], 'gateScope: no fulfilment gates for a non-wallet agent ID');
+  assert.equal(okRev.gateScope.autoConfirmBlocked, true, 'gateScope: auto-confirm blocked');
+  assert.ok(/cannot fire|not the/i.test(String(okRev.gateScope.note)), 'gateScope note states the boundary honestly');
+
+  const foreign = await call('logideal_revoke_agent', { id: rid, wallet: 'carol2', agent: 'agent-x' });
+  assert.equal(foreign.ok, false, 'non-party wallet rejected');
+  assert.ok(/only (a deal party|the)/.test(String(foreign.error)), 'one-line refusal for non-party');
+
+  const badPrincipal = await call('logideal_revoke_agent', { id: rid, wallet: 'alice', agent: 'agent-x', principal: 'nobody' });
+  assert.equal(badPrincipal.ok, false, 'invalid principal rejected');
+  assert.ok(String(badPrincipal.error).includes('principal'), 'invalid principal → one-line error');
+
+  const heroRevokesClient = await call('logideal_revoke_agent', { id: rid, wallet: 'bob', agent: 'agent-x', principal: 'client' });
+  assert.equal(heroRevokesClient.ok, false, 'hero revoking client-side agent is forbidden by the permission matrix');
+  assert.ok(/only the|forbidden/i.test(String(heroRevokesClient.error)), 'one-line refusal for out-of-matrix principal');
+
+  const self = await call('logideal_revoke_agent', { id: rid, wallet: 'alice', agent: alice.walletId });
+  assert.equal(self.ok, false, 'self-revocation rejected');
+  assert.ok(String(self.error).includes('self-revocation'), 'one-line self-revocation error');
+
+  const noAgent = await call('logideal_revoke_agent', { id: rid, wallet: 'alice' });
+  assert.equal(noAgent.ok, false, 'missing agent rejected');
+  assert.ok(String(noAgent.error).includes('agent is required'), 'one-line missing-agent error');
+
+  const dup = await call('logideal_revoke_agent', { id: rid, wallet: 'alice', agent });
+  assert.equal(dup.ok, false, 'duplicate revocation rejected');
+  assert.ok(String(dup.error).includes('already revoked'), 'idempotency guard');
+
+  const heroRev = await call('logideal_revoke_agent', { id: rid, wallet: 'bob', agent: 'agent-hero-mcp-01', principal: 'hero' });
+  assert.equal(heroRev.ok, true, 'hero wallet revokes a hero-side agent');
+  assert.equal(heroRev.deal.authorityRevocations[1].by, bob.walletId);
+  assert.equal(heroRev.gateScope.settlementReleaseDowngraded, true, 'hero-side revocation downgrades release');
+
+  // v2.1 根因入口：owner(client) 撤销 hero 侧 agent，agent 直接等于 hero 钱包（Tymofii 原始场景）
+  const ownerRevokesHeroWallet = await call('logideal_revoke_agent', {
+    id: rid, wallet: 'alice', principal: 'hero', agent: bob.walletId,
+    reason: 'owner revoked the entrusted hero agent',
+  });
+  assert.equal(ownerRevokesHeroWallet.ok, true, 'owner can revoke a hero-side agent whose id equals the hero wallet');
+  const heroEntry = ownerRevokesHeroWallet.deal.authorityRevocations.at(-1);
+  assert.equal(heroEntry.by, alice.walletId, 'by = revoking client wallet (decoupled from principal)');
+  assert.equal(heroEntry.agent, bob.walletId, 'agent = hero wallet id');
+  assert.equal(heroEntry.principal, 'hero', 'principal explicitly passed and preserved');
+  assert.ok(typeof heroEntry.pub === 'string' && typeof heroEntry.sig === 'string' && heroEntry.sig.length > 0, 'revoker signs the entry');
+  assert.equal(ownerRevokesHeroWallet.gateScope.agentIsPartyWallet, true, 'gateScope: agent equals the principal party wallet');
+  assert.equal(ownerRevokesHeroWallet.gateScope.partyRole, 'hero', 'gateScope: partyRole = hero');
+  assert.deepEqual(
+    ownerRevokesHeroWallet.gateScope.gatedActions,
+    ['deliver', 'submit evidence', 'answer hearing', 'manual adjudication'],
+    'gateScope: all 4 fulfilment gates are reachable for agent = hero wallet',
+  );
+  assert.equal(ownerRevokesHeroWallet.gateScope.autoConfirmBlocked, true, 'gateScope: auto-confirm blocked');
+  assert.equal(ownerRevokesHeroWallet.gateScope.settlementReleaseDowngraded, true, 'gateScope: release downgraded to refund');
+  assert.equal((await call('logideal_get_deal', { id: rid })).deal.authorityRevocations.length, 3, 'owner-initiated hero revocation synced to hero copy');
+}
+
 child.kill();
-console.log('✅ MCP end-to-end passed (initialize/tools.list=25/trade flow/dual-sign real/test-flag/default-wallet/self-accept-blocked/recordHash/failed-burn/errors/path-guards/connectors/pairing+folder-pull/receipt+proof+verify + 4xP1 repro + protocol probes)');
+console.log('✅ MCP end-to-end passed (initialize/tools.list=26/trade flow/dual-sign real/test-flag/default-wallet/self-accept-blocked/recordHash/failed-burn/errors/path-guards/connectors/pairing+folder-pull/receipt+proof+verify/revoke-agent + 4xP1 repro + protocol probes)');
 rmSync(root, { recursive: true, force: true });
 process.exit(0);

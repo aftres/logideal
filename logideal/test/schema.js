@@ -108,6 +108,55 @@ for (const name of ['envelope', 'deal-card', 'evidence-card', 'verdict', 'record
   cases++;
 }
 
+// 2b2) v0.2.9 authorityRevocations record: revocation entries validate; malformed entries fail
+{
+  const deal = {
+    id: 'deal_test_001r',
+    title: 'revoked agent deal',
+    client: HEX16('a'),
+    hero: HEX16('b'),
+    designatedHero: null,
+    asset: { kind: 'file', name: 'escrow.bin', sha256: HEX64('c'), size: 128, ref: 'cipher.bin' },
+    faceValue: '100 coins',
+    terms: 'deliver the logo file',
+    timeoutSec: 3600,
+    connector: null,
+    test: false,
+    proto: 1,
+    appVersion: '0.2.9',
+    acceptedAt: ISO,
+    authorityRevocations: [
+      {
+        at: ISO,
+        by: HEX16('a'),
+        agent: HEX16('b'),
+        principal: 'hero',
+        reason: 'owner revoked the entrusted agent',
+        authorityRecordRef: 'caar:test-revocation',
+      },
+    ],
+    verdict: { outcome: 'refund', ratio: 0, reason: 'authority revoked', amlFlags: [], at: ISO },
+  };
+  finalizeRecord(deal, {});
+  const rec = deal.record;
+  assert.ok(Array.isArray(rec.authorityRevocations) && rec.authorityRevocations.length === 1, 'record carries active revocations');
+  const okRec = validate('record', rec);
+  assert.ok(okRec.ok, `record with authorityRevocations should validate: ${okRec.errors.join('; ')}`);
+  cases++;
+  const badRec = JSON.parse(JSON.stringify(rec));
+  badRec.authorityRevocations[0].by = 'not-a-wallet-id';
+  assert.ok(!validate('record', badRec).ok, 'malformed revocation by is rejected');
+  cases++;
+  const extra = JSON.parse(JSON.stringify(rec));
+  extra.authorityRevocations[0].unexpected = true;
+  assert.ok(!validate('record', extra).ok, 'unknown revocation field is rejected');
+  cases++;
+  const noRev = JSON.parse(JSON.stringify(rec));
+  delete noRev.authorityRevocations;
+  assert.ok(validate('record', noRev).ok, 'records without authorityRevocations still validate');
+  cases++;
+}
+
 // 2c) D-56 deadline deal-card: new optional block validates; bad values fail
 {
   const card = {
@@ -313,6 +362,26 @@ for (const name of ['envelope', 'deal-card', 'evidence-card', 'verdict', 'record
     createdAt: ISO,
   };
   assert.ok(validate('deal-card', card).ok, 'deal-card with T16.0 commitments validates');
+  cases++;
+}
+
+// 11) revocation-card 类型进入 envelope@1 清单；envelope@0 明确拒绝并提示升级到同一版本
+{
+  const env = {
+    schema: 'logideal/envelope@1',
+    proto: 1,
+    core: '0.2.9',
+    type: 'revocation-card',
+    from: HEX16('a'),
+    at: ISO,
+    payload: { dealId: 'deal_test_rev', by: HEX16('a'), agent: HEX16('b'), principal: 'hero', reason: '' },
+    sig: SIG,
+  };
+  assert.ok(validate('envelope', env).ok, 'revocation-card envelope@1 validates');
+  cases++;
+  const old = JSON.parse(JSON.stringify(env));
+  old.schema = 'logideal/envelope@0';
+  assert.ok(!validate('envelope', old).ok, 'revocation-card envelope@0 is rejected');
   cases++;
 }
 

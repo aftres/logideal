@@ -183,6 +183,25 @@
         }
       ]
     },
+    "authorityRevocations": {
+      "type": "array",
+      "description": "v0.2.9: active agent authority revocations recorded at settlement. Present only when at least one valid revocation exists.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "at": { "type": "string" },
+          "by": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+          "agent": { "type": "string", "minLength": 1 },
+          "principal": { "enum": ["client", "hero"] },
+          "reason": { "type": "string", "maxLength": 2000 },
+          "authorityRecordRef": { "type": "string", "maxLength": 500 },
+          "pub": { "type": "string" },
+          "sig": { "type": "string" }
+        },
+        "required": ["at", "by", "agent"]
+      }
+    },
     "amlFlags": { "type": "array", "items": { "type": "string" } },
     "amlPromptVersion": { "type": "string" },
     "clientSig": {

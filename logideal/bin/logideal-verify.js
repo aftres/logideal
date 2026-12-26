@@ -66,12 +66,21 @@ if (jsonOnly) {
 }
 
 const s = result.summary;
-console.log(result.ok ? 'VALID receipt (verified real settlement)' : 'INVALID receipt');
+const settlementLabel = s?.outcome === 'refund' ? 'verified refund settlement' : 'verified real settlement';
+console.log(result.ok ? `VALID receipt (${settlementLabel})` : 'INVALID receipt');
 if (s) {
   console.log(`  deal:       ${s.dealId}`);
   console.log(`  title:      ${s.title}`);
   console.log(`  outcome:    ${s.outcome}${s.payAmount != null ? ` (payAmount ${s.payAmount})` : ''}`);
   if (s.date) console.log(`  date:       ${s.date}`);
+  if ('confirmation' in s) {
+    const label = s.confirmation === 'auto' ? 'auto (automatic release, no review)'
+      : (s.confirmation === 'reviewed' ? 'reviewed (manual/judged confirmation)' : 'unknown (legacy record)');
+    console.log(`  confirmation: ${label}`);
+  }
+  if (s.authorityRevocations) {
+    console.log(`  authority revocations: ${s.authorityRevocations.count} (valid ${s.authorityRevocations.validCount}, signed ${s.authorityRevocations.signedCount})`);
+  }
 }
 console.log(`  recordHash: ${result.recordHashMatches ? 'matches' : 'MISMATCH'}${result.recordHash ? ` (${result.recordHash})` : ''}`);
 console.log(`  parties:    keys bound: ${result.partiesBound ? 'yes' : 'NO'}`);

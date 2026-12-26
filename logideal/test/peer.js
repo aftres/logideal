@@ -6,14 +6,17 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  DealStore, postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, createWallet,
+  DealStore, postQuest, acceptQuest, relinquishQuest, submitEvidence, deliverQuest, settleQuest, refundQuest, createWallet,
 } from '../src/index.js';
 import {
   makePairCard, addPeerFromCard, readPeers,
   makeDealCard, importDealCard, makeAcceptCard, importAcceptCard,
   makeEvidenceCard, importEvidenceCard, makeVerdictCard, importVerdictCard,
-  makeConfirmCard, importConfirmCard, signCanonical, bodyHash,
+  makeConfirmCard, importConfirmCard, makeRevocationCard, importRevocationCard,
+  importCard, CARD_TYPES, signCanonical, bodyHash,
 } from '../src/peer.js';
+import { revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationPayload } from '../src/deal.js';
+import { sign as walletSign, publicKeyB64 } from '../src/index.js';
 
 const rootA = mkdtempSync(join(tmpdir(), 'logideal-peer-a-'));
 const rootB = mkdtempSync(join(tmpdir(), 'logideal-peer-b-'));
@@ -296,7 +299,104 @@ try {
   assert.equal(refundedB.state, 'failed', 'B 收到退款裁决');
   assert.equal(refundedB.refund?.receipt?.kind, 'file-refund', 'B 拿到退款回执');
 
-  console.log('✅ peer (dual-machine) passed (pair/key-swap/version-mismatch-refused/deal-card+rail/accept-card/evidence/verdict+receipt/verdict-missing-receipt-refused/confirm/same-recordHash/tamper/conflict/unknown-peer/unknown-deal/stale-accept-replay/evidence-after-settle/refund-with-receipt)');
+  // ===== 8. revocation-card：跨机撤销一致 / 篡改 / 重放 / 第三方拒收 / 版本门禁 =====
+  assert.ok(CARD_TYPES.includes('revocation-card'), 'CARD_TYPES lists revocation-card');
+  const dealR = await postQuest(storeA, {
+    client: alice.walletId, title: '跨机撤销', filePath: money,
+    faceValue: '2 图片币', terms: '送达即完成', signer: alice,
+  });
+  importDealCard(storeB, bob, makeDealCard(alice, dealR));
+  acceptQuest(storeB, dealR.id, bob.walletId, { signer: bob });
+  importAcceptCard(storeA, alice, makeAcceptCard(bob, storeB.get(dealR.id)));
+
+  // Tymofii 原始场景：owner（client）在 accept 与 complete 之间撤销 hero 侧 agent
+  const revokedA = revokeAgentAuthority(storeA, dealR.id, alice.walletId, {
+    agent: bob.walletId,
+    principal: 'hero',
+    reason: 'owner revoked hero agent',
+    signer: alice,
+    signerWalletId: alice.walletId,
+  });
+  const entry = revokedA.authorityRevocations[0];
+  const revCard = makeRevocationCard(alice, revokedA, { revocation: entry });
+  assert.equal(revCard.type, 'revocation-card');
+  assert.equal(revCard.payload.dealId, dealR.id);
+  assert.equal(revCard.payload.proto, revokedA.proto);
+  assert.equal(revCard.payload.core, revokedA.appVersion);
+  assert.equal(revCard.payload.by, alice.walletId);
+  assert.equal(revCard.payload.agent, bob.walletId);
+  assert.equal(revCard.payload.principal, 'hero');
+  assert.equal(revCard.payload.sig, entry.sig, 'entry signature carried verbatim');
+
+  const importedR = importRevocationCard(storeB, bob, revCard);
+  assert.equal(importedR.skipped, false);
+  assert.equal(importedR.deal.state, 'accepted', 'importing a revocation card never settles the deal');
+  const revB = storeB.get(dealR.id);
+  assert.equal(revB.authorityRevocations.length, 1);
+  assert.equal(revB.authorityRevocations[0].sig, entry.sig);
+  assert.equal(activeAuthorityRevocations(storeA.get(dealR.id)).length, 1);
+  assert.equal(activeAuthorityRevocations(revB).length, 1);
+  assert.deepEqual(activeAuthorityRevocations(storeA.get(dealR.id)), activeAuthorityRevocations(revB), 'two machines agree on active revocations (no divergence)');
+  // B 侧五处门禁立即生效
+  assert.throws(() => deliverQuest(storeB, dealR.id, bob.walletId), /authority .* revoked/, 'B deliver gate');
+  assert.throws(() => submitEvidence(storeB, dealR.id, bob.walletId, 'late'), /authority .* revoked/, 'B evidence gate');
+  // 幂等：重复导入同一张卡
+  assert.equal(importRevocationCard(storeB, bob, revCard).skipped, true, 're-import is idempotent');
+  assert.equal(storeB.get(dealR.id).authorityRevocations.length, 1);
+  assert.equal(importCard(storeB, bob, revCard).type, 'revocation-card', 'generic importCard dispatches revocation-card');
+  assert.equal(importCard(storeB, bob, revCard).skipped, true);
+
+  // 篡改载荷（信封签名失效）→ 拒
+  const tampered = JSON.parse(JSON.stringify(revCard));
+  tampered.payload.agent = 'someone-else';
+  assert.throws(() => importRevocationCard(storeB, bob, tampered), /signature verification/, 'tampered envelope rejected');
+
+  // 信封签名合法但条目签名伪造（fail-closed）→ 拒
+  const forgedEntry = JSON.parse(JSON.stringify(revCard));
+  forgedEntry.payload.reason = 'tampered reason';
+  forgedEntry.payload.sig = walletSign(bob, authorityRevocationPayload(dealR.id, forgedEntry.payload));
+  forgedEntry.sig = signCanonical(alice, forgedEntry.payload);
+  assert.throws(() => importRevocationCard(storeB, bob, forgedEntry), /signature verification failed/, 'forged entry signature rejected');
+
+  // 第三方 / 冒名：发件人不是 by（即使信封签名合法）→ 拒；未互认钱包 → 拒
+  const wrongAuthor = JSON.parse(JSON.stringify(revCard));
+  wrongAuthor.payload.by = bob.walletId;
+  wrongAuthor.sig = signCanonical(alice, wrongAuthor.payload);
+  assert.throws(() => importRevocationCard(storeB, bob, wrongAuthor), /author must be the sender/, 'sender must equal by');
+  const strangerCard = JSON.parse(JSON.stringify(revCard));
+  strangerCard.from = carol.walletId;
+  strangerCard.sig = signCanonical(carol, strangerCard.payload);
+  assert.throws(() => importRevocationCard(storeB, bob, strangerCard), /not a recognised peer/, 'unpaired third party refused');
+  assert.throws(() => importRevocationCard(strangerStore, carol, revCard), /not a recognised peer/, 'unpaired wallet cannot import');
+
+  // 权限矩阵越权造卡 → 拒
+  assert.throws(
+    () => makeRevocationCard(bob, storeB.get(dealR.id), { agent: 'client-agent-1', principal: 'client' }),
+    /only the client wallet/,
+    'hero cannot issue a client-side revocation card',
+  );
+
+  // 版本门禁：envelope@0 明确提示升级到同一版本
+  const oldRev = JSON.parse(JSON.stringify(revCard));
+  oldRev.schema = 'logideal/envelope@0';
+  delete oldRev.proto;
+  delete oldRev.core;
+  assert.throws(() => importRevocationCard(storeB, bob, oldRev), /升级到同一版本/, 'envelope@0 asks to upgrade to the same version');
+  const futureRev = JSON.parse(JSON.stringify(revCard));
+  futureRev.core = '9.9.9';
+  futureRev.sig = signCanonical(alice, futureRev.payload);
+  assert.throws(() => importRevocationCard(storeB, bob, futureRev), /更新的版本|升级/, 'newer build refused');
+
+  // 撤销后的结算闸门：A 机 release 强制降 refund，两机结果一致
+  const settledR = await settleQuest(storeA, dealR.id, 'manual', {
+    outcome: 'release', party: alice.walletId, reason: 'try release',
+  });
+  assert.equal(settledR.verdict.outcome, 'refund', 'owner-side revocation downgrades release on A');
+  importVerdictCard(storeB, bob, makeVerdictCard(alice, settledR));
+  assert.equal(storeB.get(dealR.id).state, 'failed');
+  assert.equal(bodyHash(storeA.get(dealR.id)), bodyHash(storeB.get(dealR.id)), 'both machines agree after refund');
+
+  console.log('✅ peer (dual-machine) passed (pair/key-swap/version-mismatch-refused/deal-card+rail/accept-card/evidence/verdict+receipt/verdict-missing-receipt-refused/confirm/same-recordHash/tamper/conflict/unknown-peer/unknown-deal/stale-accept-replay/evidence-after-settle/refund-with-receipt/revocation-card-cross-machine)');
   assert.ok(bodyHash(finalA) === bodyHash(finalB), 'body hash agrees too');
 } finally {
   rmSync(rootA, { recursive: true, force: true });

@@ -6,7 +6,7 @@
 
 Post a contract with the money locked in escrow, let another wallet accept it, submit proof, and an arbiter releases or refunds the money from the terms and the evidence. One wallet is one account and one identity. No third-party custody service, no npm dependencies. An optional Bitcoin 2-of-2 rail prepares the transaction; the software never broadcasts.
 
-> **Status:** v0.2.8 (December 2026). Delivery releases immediately by default (`reviewSec=0`): the client's own software signs the release as soon as delivery arrives (same-machine on the hero's deliver call, cross-machine when the deliver card reaches the client), and the hero UI for an optional custom confirmation window clearly shows that the client is confirming the delivery with the exact deadline. Posted deals can reopen their task code and QR page from the detail view at any time. Builds on v0.2.7's automatic encrypted file-card delivery and clean UI cache, v0.2.6's one combined task code (`logideal-task:v1:...`), v0.2.5's verifiable deal receipts (`logideal-deal-receipt@1`), full-chain Deal Proof v1 (`logideal-deal-proof@1`), 25 MCP tools, and actionable UI error hints. Since v0.2.4, pairing is a one-line invite token (`logideal-pair:v1:...`), cards travel automatically over pluggable channels (live receive watch, startup pull, 30-second fallback), and `ld.mjs init` gives zero-config startup. Built-in channels are a shared folder, a self-hosted relay, and free public Nostr relays for small packages (sealed box ≤ 40 KB). Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets. The version-alignment rule (D-45/D-57) still applies: machines should run the same version to start a new trade; a newer build can finish an older in-flight deal, but an older build cannot read a newer deal or card.
+> **Status:** v0.2.9 (December 2026). A deal party can record an agent authority revocation on an active deal (`POST /deals/:id/revoke-agent` or MCP `logideal_revoke_agent`, the 26th MCP tool): the revoking wallet signs the entry locally, local copies are mirrored, and a revocation blocks the revoked party's fulfilment actions when the agent matches a deal-party wallet (deliver, evidence, hearing answers, manual adjudication, auto-confirm); a hero-side revocation downgrades release to refund. `authorityRecordRef` is stored verbatim as an external reference and is not verified against any external authority system. Receipts and Deal Proof now report confirmation status (`auto` / `reviewed` / legacy unknown), carry authority-revocation evidence with a digest, and support signed refund receipts/proofs for revoked failed deals. Builds on v0.2.8's immediate release by default (`reviewSec=0`) and optional custom confirmation window, v0.2.7's automatic encrypted file-card delivery and clean UI cache, v0.2.6's one combined task code (`logideal-task:v1:...`), v0.2.5's verifiable deal receipts (`logideal-deal-receipt@1`), full-chain Deal Proof v1 (`logideal-deal-proof@1`), 26 MCP tools, and actionable UI error hints. Since v0.2.4, pairing is a one-line invite token (`logideal-pair:v1:...`), cards travel automatically over pluggable channels (live receive watch, startup pull, 30-second fallback), and `ld.mjs init` gives zero-config startup. Built-in channels are a shared folder, a self-hosted relay, and free public Nostr relays for small packages (sealed box ≤ 40 KB). Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets. The version-alignment rule (D-45/D-57) still applies: machines should run the same version to start a new trade; a newer build can finish an older in-flight deal, but an older build cannot read a newer deal or card.
 > **License:** AGPL-3.0-only. See [License](#license).
 
 ---
@@ -40,8 +40,9 @@ The same core is exposed two ways:
 - **Optional Bitcoin 2-of-2 rail.** Both wallets contribute a per-deal key; the client funds a P2WSH 2-of-2 address, the hero pre-signs a refund, and the release signature travels with the verdict card. The software prepares release/refund transactions and **never broadcasts**; after an external broadcast, a read-only observer verifies the real txid.
 - **Pluggable adjudication.** Deterministic `mock` (for tests), OpenAI-compatible `ai`, or `manual` self-adjudication by a deal party.
 - **Signed deadlines and auto-release.** The client signs accept-by, deliver-by and review-window terms. By default `reviewSec = 0`: delivery releases immediately through the client's own software (same-machine at delivery, cross-machine when the deliver card reaches the client, or on its next startup/timer). An optional custom confirmation window (`0 < reviewSec ≤ 7 days`) starts on delivery; the hero UI states that the client is confirming the delivery and shows the exact deadline. The client can confirm or object during that window; if it expires with no objection, the client software releases the money. The agent cannot force a release. A missed delivery can be cancelled by the client after a 24-hour grace period; delivered deals never auto-refund.
-- **AI-first interfaces.** Health/readiness hints, a machine-readable index (`/api`), an OpenAPI document, and 25 MCP tools — including pairing/transport, wallet setup, deadlines, read-only chain checks, receipts and Deal Proof, and the optional coin rail.
-- **Verifiable deal receipts and Deal Proof.** A settled deal can be exported as a self-contained receipt (`logideal-deal-receipt@1`, client or hero) or a full-chain proof (`logideal-deal-proof@1`, client only). `logideal-verify` checks them offline: public-key fingerprints, `recordHash`, settlement confirmations, `real`, `clientSig`/`heroSig` snapshot bindings and consistency, and the rail release receipt/body binding. A receipt or proof confirms consistency of signed records and receipts; it does not prove on-chain movement, off-line delivery, or real-world identity.
+- **Agent authority revocation (v0.2.9).** A deal party can revoke an agent's authority on an active (`accepted` or `adjudicating`) deal. The revoking wallet signs the entry locally; request-body `pub`/`sig` are ignored, so the API never claims to have verified an external signature. Active revocations block the revoked party's fulfilment actions when the agent matches a deal-party wallet (deliver, submit evidence, hearing answers, manual adjudication, and auto-confirm) and downgrade a hero-side release to refund. Revocation entries are kept in the record once active, so both copies and the settlement record agree; `authorityRecordRef` is an unverified external reference stored verbatim. Cross-machine `revocation-card` envelopes are accepted by `POST /deals/import` (and `makeRevocationCard`/`importRevocationCard` are exported from `src/index.js`).
+- **AI-first interfaces.** Health/readiness hints, a machine-readable index (`/api`), an OpenAPI document, and 26 MCP tools — including pairing/transport, wallet setup, deadlines, authority revocation, read-only chain checks, receipts and Deal Proof, and the optional coin rail.
+- **Verifiable deal receipts and Deal Proof.** A settled deal can be exported as a self-contained receipt (`logideal-deal-receipt@1`, client or hero) or a full-chain proof (`logideal-deal-proof@1`, client only); a failed deal with a valid revocation and finalized refund can also export a refund receipt/proof. `logideal-verify` checks them offline: public-key fingerprints, `recordHash`, settlement confirmations, `real`, `clientSig`/`heroSig` snapshot bindings and consistency, confirmation status (`auto` / `reviewed` / legacy unknown), authority-revocation evidence counts/digest/signatures, and the rail release or refund receipt/body binding. A receipt or proof confirms consistency of signed records and receipts; it does not prove that money moved, off-line delivery, or real-world identity.
 - **Actionable failures.** The UI maps common failures (not paired, no channel, file too large, version mismatch, offline, timeout, not yet downloadable) to short English/Chinese/Japanese next steps in both editions; unknown errors show the shortened original message.
 - **Three-language UI.** English (default), Chinese, Japanese — with a separate manual for each of the two editions (logic / fantasy).
 - **Zero runtime dependencies.** Node.js standard library only.
@@ -272,7 +273,8 @@ API responses are JSON (the UI at `/` is HTML, and `download` returns the decryp
 | `POST` | `/deals/:id/evidence` | Submit evidence |
 | `POST` | `/deals/:id/deliver` | Hero marks a deadline deal delivered: `{wallet, note?}`. With default `reviewSec=0` (and `autoConfirm=true`) the client software releases immediately when the client copy is local or once the deliver card is imported; a custom window only starts the confirmation period |
 | `POST` | `/deals/:id/object` | Client objects during a custom review window (`reviewSec>0`): `{wallet, reason}` |
-| `POST` | `/deals/:id/auto-confirm` | Client releases after the review window expires with no objection (immediate when `reviewSec=0`, now on delivery); the hero cannot call it |
+| `POST` | `/deals/:id/auto-confirm` | Client releases after the review window expires with no objection (immediate when `reviewSec=0`, now on delivery); the hero cannot call it; blocked while an active revocation exists |
+| `POST` | `/deals/:id/revoke-agent` | v0.2.9: revoke an agent authority on an active deal: `{wallet, agent, principal?, reason?, authorityRecordRef?}`. The acting wallet signs the entry; `principal` is `client` or `hero` and must satisfy the permission matrix (client may revoke either side; hero may revoke only hero-side agents); self-revocation is rejected; returns `gateScope` and the refreshed deal. Local copies are mirrored; cross-machine delivery uses a `revocation-card` imported via `/deals/import` |
 | `POST` | `/deals/:id/confirm` | Hero adds its confirmation signature after the verdict card arrives (pushes the confirm card back) |
 | `POST` | `/deals/:id/settle` | Adjudicate and settle (`mock` / `ai` / `manual`) |
 | `POST` | `/deals/:id/refund` | Refund after timeout, or cancel while posted |
@@ -284,12 +286,12 @@ API responses are JSON (the UI at `/` is HTML, and `download` returns the decryp
 | `POST` | `/transport/configure` | Save explicit relays, or probe reachable relays when `probe:true`: `{wallet?, relays?: [url]}` |
 | `POST` | `/transport/pull` | Pull now from the machine inbox and import cards: `{wallet, after?}` (debug/manual fallback) |
 | `POST` | `/transport/send` | Push a prepared card to a known peer: `{wallet, to, card}` |
-| `GET` | `/deals/:id/receipt?wallet=` | Export a verifiable settlement receipt (`logideal-deal-receipt@1`); client or hero only; no keys, plaintext or paths |
-| `GET` | `/deals/:id/proof?wallet=` | Export full-chain Deal Proof v1 (`logideal-deal-proof@1`); client wallet only; verify offline with `logideal-verify` |
+| `GET` | `/deals/:id/receipt?wallet=` | Export a verifiable settlement receipt (`logideal-deal-receipt@1`) for a settled release, or a refund receipt for a revoked failed deal with a finalized refund; client or hero only; no keys, plaintext or paths |
+| `GET` | `/deals/:id/proof?wallet=` | Export full-chain Deal Proof v1 (`logideal-deal-proof@1`) for a settled release or a revoked refund; client wallet only; verify offline with `logideal-verify` |
 | `POST` | `/deals/:id/fund` | Coin rail: scan the 2-of-2 address, freeze UTXOs, pre-sign release/refund (no broadcast) |
 | `POST` | `/deals/:id/verify-execution` | Coin rail: after an external broadcast, verify the real txid (optional `phase`) |
 | `POST` | `/deals/:id/export` | Export a signed card: `deal` / `accept` / `evidence` / `deliver` / `objection` / `verdict` / `confirm` / `file` / `coin-presign` (pushes to the known peer unless `push:false`) |
-| `POST` | `/deals/import` | Import a signed card (`deal-card`, `accept-card`, `evidence-card`, `deliver-card`, `objection-card`, `verdict-card`, `confirm-card`, `file-card`, `coin-presign-card`); a `logideal-task:v1:...` task code is delegated to `/tasks/import` |
+| `POST` | `/deals/import` | Import a signed card (`deal-card`, `accept-card`, `evidence-card`, `deliver-card`, `objection-card`, `verdict-card`, `confirm-card`, `file-card`, `coin-presign-card`, `revocation-card`); a `logideal-task:v1:...` task code is delegated to `/tasks/import` |
 | `GET` | `/rails` | List registered asset rails and their honest capabilities |
 | `GET` | `/observers` | List read-only chain observers |
 | `POST` | `/verify/payment` | Read-only payment check: address, txid, amount in sat, `minConf` |
@@ -358,7 +360,8 @@ All tools return `{ ok, ... }` and read errors as one-line messages. Every deal 
 | `logideal_accept_deal` | `id`, `wallet?` | Accept as an agent (must differ from the client) |
 | `logideal_deliver_deal` | `id`, `wallet?`, `note?` | Mark delivered; default `reviewSec=0` releases immediately (same call when the client copy is local), custom `reviewSec>0` starts the confirmation window |
 | `logideal_object_deal` | `id`, `wallet?`, `reason` | Client objects during a custom review window (`reviewSec>0`); moves to adjudicating |
-| `logideal_auto_confirm` | `id`, `wallet?` | Client software releases after the review window expires with no objection (immediate for `reviewSec=0`); the agent cannot call it |
+| `logideal_auto_confirm` | `id`, `wallet?` | Client software releases after the review window expires with no objection (immediate for `reviewSec=0`); the agent cannot call it; blocked while an active revocation exists |
+| `logideal_revoke_agent` | `id`, `wallet?`, `agent`, `principal?`, `reason?`, `authorityRecordRef?` | v0.2.9: revoke an agent authority on an active deal (signed by the resolved wallet; permission matrix applies); returns `gateScope` |
 | `logideal_submit_evidence` | `id`, `wallet?`, `content` | Submit proof |
 | `logideal_settle` | `id`, `wallet?`, `adjudicator?`, `outcome?`, `reason?`, `party?` | Adjudicate; `manual` requires `outcome` |
 | `logideal_refund` | `id`, `wallet?` | Refund / cancel |
@@ -371,10 +374,10 @@ All tools return `{ ok, ... }` and read errors as one-line messages. Every deal 
 | `logideal_add_peer` | `wallet?`, `card` (invite token, legacy pair-card JSON string or object), `returnCard?` (default true) | Import a peer pair card; by default pushes your own card back to their mailbox (return failure is non-fatal) |
 | `logideal_transport_status` | `wallet?` | Read-only transport identity, relays, inbox, peers and live `watch` state; does not create an identity |
 | `logideal_pull_cards` | `wallet?`, `after?` | Manually pull and import incoming cards now (debug / manual fallback) |
-| `logideal_deal_receipt` | `id`, `wallet?` | Export a verifiable deal receipt (`logideal-deal-receipt@1`); settled release, client or hero only |
-| `logideal_verify_receipt` | `receipt` (JSON string or object) | Offline-verify a deal receipt: `recordHash`, key fingerprints, settlement confirmations and `real` |
-| `logideal_deal_proof` | `id`, `wallet?` | Export full-chain Deal Proof v1 (`logideal-deal-proof@1`); settled release, client only |
-| `logideal_verify_proof` | `proof` (JSON string or object) | Offline-verify Deal Proof: receipt, `clientSig`/`heroSig`, snapshot bindings/consistency, `recordHash`/`real`, rail receipt and `bodySha256` binding |
+| `logideal_deal_receipt` | `id`, `wallet?` | Export a verifiable deal receipt (`logideal-deal-receipt@1`); settled release, or revoked refund, client or hero only |
+| `logideal_verify_receipt` | `receipt` (JSON string or object) | Offline-verify a deal receipt: `recordHash`, key fingerprints, settlement confirmations, `real`, confirmation status and authority-revocation evidence |
+| `logideal_deal_proof` | `id`, `wallet?` | Export full-chain Deal Proof v1 (`logideal-deal-proof@1`); settled release or revoked refund, client only |
+| `logideal_verify_proof` | `proof` (JSON string or object) | Offline-verify Deal Proof: receipt, `clientSig`/`heroSig`, snapshot bindings/consistency, `recordHash`/`real`, confirmation status, revocation evidence, and rail release/refund receipt binding |
 
 A zero-context agent can complete a deal from `tools/list` alone:
 
@@ -395,20 +398,22 @@ For the optional coin rail, the same agent can use `logideal_create_deal {rail:"
 
 ---
 
-## Verifiable receipts and Deal Proof (v0.2.5)
+## Verifiable receipts and Deal Proof (v0.2.5, extended in v0.2.9)
 
 ### Deal receipt (`logideal-deal-receipt@1`)
 
-- Export `GET /deals/:id/receipt?wallet=<client or hero>` or MCP `logideal_deal_receipt { id, wallet? }` for a settled release. A third party gets `403`; an unsettled deal gets `400`.
-- The receipt contains `schema`, `core`, `issuedAt`, `dealId`, `recordHash`, `amlPromptSha256`, `amlPromptVersion`, the existing `record`, and both parties' Ed25519 public keys + `walletId`.
+- Export `GET /deals/:id/receipt?wallet=<client or hero>` or MCP `logideal_deal_receipt { id, wallet? }` for a settled release, or for a failed deal that has a valid revocation and a finalized refund (refund receipt). A third party gets `403`; an unsettled deal gets `400`.
+- The receipt contains `schema`, `core`, `issuedAt`, `dealId`, `recordHash`, `amlPromptSha256`, `amlPromptVersion`, the existing `record`, and both parties' Ed25519 public keys + `walletId`. When valid revocations exist it also carries `authorityRevocations` and `authorityRevocationsDigest` (release receipts without revocations keep the previous byte/hash shape).
 - Offline verification recomputes the public-key fingerprints, `recordHash`, both settlement confirmation signatures (same-machine snapshot or cross-machine `bodySha256` path), `real = !record.test && both signatures valid`, and rejects unknown schema/AML prompt versions. Test deals export with `verification.ok:false`.
+- v0.2.9 adds confirmation status to the summary: `auto` when `record.autoConfirmed === true`, `reviewed` when `false`, and `null`/unknown for legacy records. An `auto` confirmation together with a valid revocation is rejected as a contradiction.
+- Revocation evidence is checked with a closed field set, recalculated digest, exact record matching, the v2.1 permission matrix, and fail-closed signature verification; the receipt/record must agree on counts and fields. A hero-side revocation alongside a `release` outcome is rejected. A refund receipt carries `outcome:"refund"`, a `refund` conclusion and a rebuilt refund record (`record.payAmount === "0"`, no release confirmations); it verifies the refund conclusion/record/rail-refund-receipt binding and does not claim settled release signatures. A refund receipt still does not prove that money moved.
 - A receipt alone cannot independently re-verify `clientSig`/`heroSig`, because it does not carry the signed posting/accepting snapshots; it protects them through `recordHash`. Use Deal Proof for that.
 
 ### Full-chain Deal Proof (`logideal-deal-proof@1`)
 
-- Export `GET /deals/:id/proof?wallet=<client>` or MCP `logideal_deal_proof { id, wallet? }`. **Only the client wallet may export**; hero and third parties get `403`.
-- The proof packages the receipt plus `contract.posted` (posting snapshot + `clientSig`), `contract.accepted` (accepting snapshot + `heroSig`), and `rail` (`deal.release.rail` + the rail release receipt). It supports same-machine and cross-machine accepting snapshot shapes (the latter mirrors `cardAsset()` key order with `ref:null`).
-- Offline verification checks: schema/deal binding; receipt; `clientSig`/`heroSig` via the party public keys and snapshot field bindings; consistency of common fields across posted/accepted snapshots and the record; rail release receipt/phase/amount against the record; `bodySha256` binding when present; `recordHash` and `real`; and that test deals fail verification (`ok:false`).
+- Export `GET /deals/:id/proof?wallet=<client>` or MCP `logideal_deal_proof { id, wallet? }`. **Only the client wallet may export**; hero and third parties get `403`. This works for a settled release, or a revoked failed deal with a finalized refund (the proof then carries `outcome:"refund"` and the refund rail receipt).
+- The proof packages the receipt plus `contract.posted` (posting snapshot + `clientSig`), `contract.accepted` (accepting snapshot + `heroSig`), and `rail` (`deal.release.rail` + the rail release receipt, or the receipt's refund rail/receipt in refund mode). It supports same-machine and cross-machine accepting snapshot shapes (the latter mirrors `cardAsset()` key order with `ref:null`).
+- Offline verification checks: schema/deal binding; receipt; `clientSig`/`heroSig` via the party public keys and snapshot field bindings; consistency of common fields across posted/accepted snapshots and the record; rail release receipt/phase/amount against the record (or refund receipt/deal/recordHash binding in refund mode); `bodySha256` binding when present; `recordHash` and `real`; confirmation status and revocation evidence; and that test deals fail verification (`ok:false`).
 - Privacy: no private keys, `wallet.key`, key material, file plaintext, or absolute paths. Signed snapshots necessarily include random asset basenames `asset.ref` / `asset.keyRef` (and posted preview bytes `asset.preview.dataB64`); they are not secrets or paths, but treat exported proofs as revealing those identifiers.
 - Scope: verification proves consistency and authenticity among record, signatures, snapshots and rail receipt. It does **not** prove on-chain movement, off-line delivery, or real-world identity (`walletId` is a public-key fingerprint). It is not custody.
 
@@ -537,11 +542,12 @@ node test/watch.js        # persistent receive watch: folder fs.watch / Nostr su
 node test/paircode.js     # one-line invite token encode/decode/validation
 node test/pair-flow.js    # pair token flow, relay probe, firstOk, ld.mjs init
 node test/task-code.js    # combined task code: QR, auto-wallet alignment, auto-delivery, ld.mjs
-node test/receipt-verify.js  # deal receipts: offline verify, CLI, REST, tamper matrix
-node test/proof.js        # full-chain Deal Proof: same/cross-machine, tamper matrix, CLI, REST, privacy
+node test/receipt-verify.js  # deal receipts: offline verify, CLI, REST, tamper matrix, refund/confirmation/revocation checks
+node test/proof.js        # full-chain Deal Proof: same/cross-machine, refund mode, tamper matrix, CLI, REST, privacy
+node test/revocation.js   # authority revocation matrix, gates, signatures, fail-closed checks, settlement gates, refund paths
 ```
 
-All twenty-five suites are dependency-free and offline (the chain, folder and AI tests use local fakes/mailboxes; live public relays are not required). `test/l3.mjs` and `test/nostr-deal.mjs` are manual cross-machine helper scripts and are not counted in the 25 offline suites.
+All twenty-six suites are dependency-free and offline (the chain, folder and AI tests use local fakes/mailboxes; live public relays are not required). `test/l3.mjs` and `test/nostr-deal.mjs` are manual cross-machine helper scripts and are not counted in the 26 offline suites.
 
 ---
 
@@ -571,7 +577,7 @@ src/
   courier.js      push/pull cards over a peer's channel, identity, seen set
   nostr/          zero-dependency BIP-340, NIP-01 events, WebSocket fallback, relays
   api.js          REST API (node:http, zero dependencies)
-  mcp.js          MCP server (stdio JSON-RPC 2.0, 25 tools)
+  mcp.js          MCP server (stdio JSON-RPC 2.0, 26 tools)
   index.js        public exports
   plugins/
     btc-readonly.js   read-only BTC observer (optional)
@@ -592,7 +598,8 @@ Every module can be imported independently. That is also how an agent can reuse 
 
 - Cross-machine signed cards and dual signatures are implemented; device sync and a public reputation layer are not.
 - Automatic delivery is peer-to-peer through pluggable channels; there is no hosted service and no platform custody. The free Nostr channel uses third-party public relays with best-effort retention (commonly 1–7 days) and a 40 KB box cap, so large file cards need a self-hosted relay or shared folder. Both sides must be online within the relay's retention window. Cross-machine delivery moves signed cards and verifiable receipts; it is not custody, and LogiDeal operates no transport service and holds no assets.
-- A receipt or Deal Proof verifies consistency and authenticity among signed records, signatures, snapshots, settlement confirmations and the rail release receipt. It does not prove on-chain movement, off-line delivery, or real-world identity, and it is not a custody service. Full-chain Deal Proof export is client-only; evidence is recorded but not separately signed.
+- A receipt or Deal Proof verifies consistency and authenticity among signed records, signatures, snapshots, settlement confirmations, authority-revocation evidence and the rail release/refund receipt. It does not prove that money moved, off-line delivery, or real-world identity, and it is not a custody service. Full-chain Deal Proof export is client-only; evidence is recorded but not separately signed.
+- Agent authority revocation is party-signed inside LogiDeal: only the client or hero wallet can add an entry (the permission matrix decides which principal side each may revoke), and external agent owners cannot revoke directly unless the deal party acts. `authorityRecordRef` is stored verbatim and is not checked against Agent Passport or any external revocation registry. For cross-machine sync, `POST /deals/import` accepts a signed `revocation-card` produced with `makeRevocationCard` (exported from `src/index.js`); `POST /deals/:id/revoke-agent` itself mirrors only local copies.
 - Proof privacy: exports exclude private keys, `wallet.key`, key material, file plaintext and absolute paths, but signed snapshots necessarily include random asset basenames `asset.ref` / `asset.keyRef` and posted preview bytes `asset.preview.dataB64`. Treat exported proofs as revealing those identifiers.
 - Escrow is local for files. Cross-machine delivery moves ciphertext and the key capsule only as signed, encrypted cards/channels; a client can still withhold the verdict capsule, and no third party can force the key to appear. The optional coin rail uses an on-chain 2-of-2 address but does not broadcast.
 - The AI arbiter's semantic reasoning is not formally verifiable. v0.1.1 adds a deterministic proposition gate, but it only enforces the checks the model reports.

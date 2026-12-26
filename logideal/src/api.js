@@ -4,7 +4,7 @@
 // 请求可选参数 wallet（walletId 或名字）选择"以哪个钱包操作"，缺省 = config.json 里显式记住的默认钱包。
 // 任务版 = 本机全部钱包任务聚合；真实交易双方钱包各持副本并双签（deal.js 落地）。
 import { createServer } from 'node:http';
-import { postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, askHearing, answerHearing, expireHearing, hearingOpenRound, hearingRoundsUsed, HEARING_MAX_ROUNDS, HEARING_MAX_QUESTIONS, HEARING_ANSWER_MS, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
+import { postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, authorityRevocationGateScope, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, askHearing, answerHearing, expireHearing, hearingOpenRound, hearingRoundsUsed, HEARING_MAX_ROUNDS, HEARING_MAX_QUESTIONS, HEARING_ANSWER_MS, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
 import {
   ensureAiAdjudicator, effectiveAiSettings, callOpenAICompatible, readLocalConfig,
   DRAFT_SYSTEM_PROMPT, parseDraftRefusal,
@@ -23,6 +23,7 @@ import {
   makeDeliverCard, importDeliverCard, makeObjectionCard, importObjectionCard,
   makeConfirmCard, importConfirmCard, makeCoinPresignCard, importCoinPresignCard,
   makeFileCard, importFileCard,
+  importRevocationCard,
 } from './peer.js';
 import { exportDealReceipt, verifyDealReceipt } from './deal-receipt.js';
 import { exportDealProof, verifyDealProof } from './deal-proof.js';
@@ -589,9 +590,13 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
         const rawParty = String(url.searchParams.get('party') ?? '').trim();
         if (rawParty) {
           const ps = host.resolve(rawParty);
-          return ok(res, escrow.verify(ps.wallet.dir, ps.store.get(parts[1]).asset));
+          const d = ps.store.get(parts[1]);
+          if (!d) throw new Error(`deal not found: ${parts[1]}`);
+          return ok(res, escrow.verify(ps.wallet.dir, d.asset));
         }
-        return ok(res, escrow.verify(homeWalletDir(host, parts[1]), host.locate(parts[1])[0].deal.asset));
+        const first = host.locate(parts[1])[0];
+        if (!first) throw new Error(`deal not found: ${parts[1]}`);
+        return ok(res, escrow.verify(homeWalletDir(host, parts[1]), first.deal.asset));
       }
       if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && parts[2] === 'receipt') {
         // 独立可验证的成交收据：现有 record 原样 + 双方公钥 + recordHash；不含私钥、明文、本机路径。
@@ -649,7 +654,13 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
         } catch { /* 保留原值 → 下面按 403 处理 */ }
         // T16.0：优先用领取方自己的副本/钱包目录（跨机时受托方本机存着密文与胶囊解出的 K）。
         // 同机旧流程没有受托方副本密文时，再回退到挂单方目录（钱始终在委托方本机）。
-        const d = partySession ? partySession.store.get(parts[1]) : host.locate(parts[1])[0].deal;
+        let d;
+        if (partySession) d = partySession.store.get(parts[1]);
+        else {
+          const first = host.locate(parts[1])[0];
+          if (!first) throw new Error(`deal not found: ${parts[1]}`);
+          d = first.deal;
+        }
         const claimable = (d.state === 'settled' && party === d.hero) || (d.state === 'failed' && party === d.client);
         if (!claimable) {
           res.statusCode = 403;
@@ -856,6 +867,14 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
               card: r.card ? JSON.stringify(r.card) : null,
             });
           }
+          case 'revocation-card': {
+            const r = importRevocationCard(w.store, w.wallet, env);
+            return ok(res, {
+              ok: true, type: 'revocation-card', dealId: r?.deal?.id ?? r?.id ?? null,
+              skipped: r?.skipped ?? false,
+              ...(r?.gateScope ? { gateScope: r.gateScope } : {}),
+            });
+          }
           default:
             throw new Error(`unknown card type: ${env && env.type}`);
         }
@@ -1050,6 +1069,40 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             signer: caller.wallet,
             mirrors: loc.mirrors,
           }), wallet: caller.wallet }));
+        }
+        if (parts[2] === 'revoke-agent') {
+          // v0.2.9：把外部授权撤销信号送进履约侧。by/signer/signerWalletId 一律取当前 wallet，
+          // principal 可显式传（不强制与 by 绑定，由核心权限矩阵裁决）；
+          // 不采信请求体里的 pub/sig（本地签名才写证据，绝不伪称外部签名已验证）。
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const by = caller.wallet.walletId;
+          try {
+            const agent = typeof body.agent === 'string' ? body.agent.trim() : '';
+            if (!agent) throw new Error('agent is required (wallet address or agent id)');
+            if (agent === by) throw new Error('agent cannot be the revoking wallet (self-revocation is forbidden)');
+            if (body.principal != null && body.principal !== 'client' && body.principal !== 'hero') {
+              throw new Error('principal must be "client" or "hero"');
+            }
+            const loc = locateForCaller(id, by);
+            const deal = revokeAgentAuthority(loc.primary.session.store, id, by, {
+              agent,
+              ...(body.principal != null ? { principal: body.principal } : {}),
+              ...(body.reason != null ? { reason: body.reason } : {}),
+              ...(body.authorityRecordRef != null ? { authorityRecordRef: body.authorityRecordRef } : {}),
+              signer: caller.wallet,
+              signerWalletId: by,
+              mirrors: loc.mirrors,
+            });
+            const last = Array.isArray(deal.authorityRevocations) ? deal.authorityRevocations.at(-1) : null;
+            const gateScope = authorityRevocationGateScope(
+              deal, last?.agent ?? agent,
+              last?.principal ?? (by === deal.client ? 'client' : 'hero'),
+            );
+            return ok(res, { ok: true, gateScope, deal: annotate({ deal, wallet: caller.wallet }) });
+          } catch (e) {
+            res.statusCode = revokeErrorStatus(e);
+            return res.end(JSON.stringify({ error: oneLineApi(e) }));
+          }
         }
         if (parts[2] === 'evidence') {
           // 证据同步写双方副本：先写发起方（caller 副本），再写对方
@@ -1536,7 +1589,7 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
       res.statusCode = 404;
       return res.end(JSON.stringify({ error: 'not found' }));
     } catch (e) {
-      const msg = String(e.message || e);
+      const msg = oneLineApi(e);
       res.statusCode = /not found/i.test(msg) ? 404 : 400;
       return res.end(JSON.stringify({ error: msg }));
     }
@@ -1602,8 +1655,8 @@ function apiIndex() {
     endpoints: [
       'GET /health', 'GET /meta', 'GET /openapi.json', 'GET /rails',
       'GET /wallets', 'POST /wallets', 'PATCH /wallets/:id', 'POST /wallets/:id/delete', 'POST /wallets/:id/default', 'POST /onboarding',
-      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/deliver', 'POST /deals/:id/object', 'POST /deals/:id/auto-confirm', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/receipt', 'GET /deals/:id/proof', 'GET /deals/:id/download',
-      'POST /deals/:id/export {wallet,kind}', 'POST /deals/import {wallet,card}',
+      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/deliver', 'POST /deals/:id/object', 'POST /deals/:id/auto-confirm', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/revoke-agent', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/receipt', 'GET /deals/:id/proof', 'GET /deals/:id/download',
+      'POST /deals/:id/export {wallet,kind}', 'POST /deals/import {wallet,card} (supports revocation-card for cross-machine authority revocation)',
       'POST /deals/:id/task-code {wallet} (v0.2.6: arm deal + return one combined task code)',
       'POST /tasks/import {code,wallet?,waitSec?} (v0.2.6: pair + auto-align wallet + wait for deal)',
       'GET /peers', 'GET /peers/card', 'POST /peers {wallet,card}',
@@ -1647,6 +1700,51 @@ function openapiSpec() {
       '/tasks/import': { post: { summary: 'v0.2.6: paste a combined task code; auto-selects the matching local wallet, pairs the peer, auto-returns your pair card, and waits briefly for the deal card (body: {code, wallet?, waitSec?})', responses: { 200: res, 400: res } } },
       '/deals/{id}/settle': { post: { summary: 'Adjudicate and settle (adjudicator=mock|ai|manual)', responses: { 200: res } } },
       '/deals/{id}/refund': { post: { summary: 'Refund after timeout (or client cancel while posted)', responses: { 200: res } } },
+      '/deals/{id}/revoke-agent': {
+        post: {
+          summary: 'Revoke an agent authority for an active deal (by/signer resolved from the current wallet; principal is not bound to by and is decided by the core permission matrix; pub/sig in the body are ignored and produced by that wallet; response carries gateScope)',
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['agent'],
+                  properties: {
+                    wallet: { type: 'string', description: 'Current revoking wallet (walletId or name); omitted = default wallet' },
+                    agent: { type: 'string', description: 'Agent identifier to revoke; must differ from the current wallet' },
+                    principal: { enum: ['client', 'hero'], description: 'Authorization principal whose agent is revoked; not bound to the revoking wallet (client wallet may revoke hero or client-side agents; hero wallet only hero-side agents). Omitted = inferred from the revoking wallet role' },
+                    reason: { type: 'string', maxLength: 2000 },
+                    authorityRecordRef: { type: 'string', description: 'External authority record reference (stored verbatim, not verified)' },
+                    pub: { type: 'string', description: 'Ignored: signer public key is derived from the resolved wallet' },
+                    sig: { type: 'string', description: 'Ignored: signature is produced by the resolved wallet' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { 200: { description: 'JSON result with deal and gateScope (whether agent equals a deal party wallet and which actions are gated; non-wallet agent IDs only block auto-confirm and, for hero-side revocation, downgrade release to refund)' }, 400: res, 403: res, 404: res, 409: res },
+        },
+      },
+      '/deals/import': {
+        post: {
+          summary: 'Import a signed card (pair-card, deal-card, accept-card, evidence-card, deliver-card, objection-card, file-card, verdict-card, confirm-card, coin-presign-card, revocation-card)',
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: {
+                  ...body,
+                  required: ['card'],
+                  properties: {
+                    wallet: { type: 'string', description: 'Importing wallet (walletId or name); omitted = default wallet' },
+                    card: { type: ['string', 'object'], description: 'Card envelope JSON; revocation-card carries authority revocation fields + dealId + proto + core' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { 200: res, 400: res },
+        },
+      },
       '/deals/{id}/fund': { post: { summary: 'D-52: confirm a coin deposit, freeze UTXOs, pre-sign release PSBT (no broadcast)', responses: { 200: res, 400: res } } },
       '/deals/{id}/verify-execution': { post: { summary: 'D-52: after YOU broadcast, verify the real txid with the read-only observer (optional phase:"release"|"refund"; only txid receipts are executable)', responses: { 200: res, 400: res } } },
       '/deals/{id}/download': { get: { summary: 'Claim money (party = wallet id or name)', responses: { 200: { description: 'Decrypted asset bytes' }, 403: res } } },
@@ -1710,6 +1808,23 @@ function ok(res, data) {
   res.end(JSON.stringify(data, null, 2));
 }
 
+// 错误一律一句话：不把 Node 异常换行/堆栈透给机读调用方
+function oneLineApi(e) {
+  return String(e?.message || e).replace(/\s+/g, ' ').trim() || 'unknown error';
+}
+
+// 授权撤销的状态码语义：优先用核心附带的 .status，缺省按消息映射到 400/404/409/403
+function revokeErrorStatus(e) {
+  const s = Number(e?.status);
+  if ([400, 403, 404, 409].includes(s)) return s;
+  const msg = oneLineApi(e);
+  if (/not found/i.test(msg)) return 404;
+  if (/already revoked/i.test(msg)) return 409;
+  if (/principal must be|agent is required|self-revocation|cannot be the revoking wallet/i.test(msg)) return 400;
+  if (/only the|only a deal party|signer|not authorized/i.test(msg)) return 403;
+  return 400;
+}
+
 const MAX_BODY_BYTES = 8 * 1024 * 1024; // file-card 最多带 4 MB 密文（base64 后约 5.3 MB），留余量防打满内存
 
 function readBody(req) {
@@ -1732,7 +1847,13 @@ function readBody(req) {
       if (settled) return;
       const buf = Buffer.concat(chunks).toString('utf8');
       if (!buf) return resolve({});
-      try { resolve(JSON.parse(buf)); } catch { reject(new Error('invalid JSON body')); }
+      try {
+        const parsed = JSON.parse(buf);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(new Error('invalid JSON body: expected an object'));
+        }
+        resolve(parsed);
+      } catch { reject(new Error('invalid JSON body')); }
     });
     req.on('error', (e) => {
       if (!settled) { settled = true; reject(e); }

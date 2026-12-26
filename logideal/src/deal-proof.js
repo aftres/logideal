@@ -15,7 +15,9 @@
 import { createHash } from 'node:crypto';
 import { VERSION } from './version.js';
 import { dealSnapshot } from './deal.js';
-import { DEAL_RECEIPT_SCHEMA, makeDealReceipt, verifyDealReceipt } from './deal-receipt.js';
+import {
+  DEAL_RECEIPT_SCHEMA, isRefundEligible, makeDealReceipt, verifyDealReceipt,
+} from './deal-receipt.js';
 import { checkReceipt } from './receipt.js';
 import { publicKeyB64, publicKeyFromB64, readPeers } from './peer.js';
 import { verifyWithKey } from './wallet.js';
@@ -186,32 +188,42 @@ function snapshotConsistencyErrors(posted, accepted) {
 }
 
 // 构造证明包：先重建并验签发布/接单快照，只有验签通过的候选才写进 proof。
+// release 分支保持既有形状与字节不变；failed + 有效撤销 + 已裁决/退款走撤销/退款证明包。
 export function makeDealProof({ deal, clientPublicKey, heroPublicKey, issuedAt }) {
   if (!deal || typeof deal !== 'object' || !deal.id) throw new Error('deal object is required');
-  if (!deal.record || typeof deal.record !== 'object' || Array.isArray(deal.record)) {
-    throw new Error('deal has no settled record yet (only release settlements produce a full proof)');
-  }
-  if (!deal.recordHash) {
-    throw new Error('deal has no settled recordHash yet (only release settlements produce a full proof)');
-  }
-  if (!deal.record.clientSig || !deal.record.heroSig) {
-    throw new Error('deal record must carry both clientSig and heroSig for a full proof');
-  }
-  if (!deal.release || typeof deal.release !== 'object' || Array.isArray(deal.release)
-    || !deal.release.receipt || typeof deal.release.receipt !== 'object' || Array.isArray(deal.release.receipt)) {
-    throw new Error('deal has no settled release receipt to include in the full proof');
-  }
-  if (typeof deal.release.rail !== 'string' || !deal.release.rail.trim()) {
-    throw new Error('deal release has no rail name to include in the full proof');
+  if (!deal.client || !deal.hero) throw new Error('deal must have both a client and a hero');
+  if (deal.record) {
+    if (typeof deal.record !== 'object' || Array.isArray(deal.record)) {
+      throw new Error('deal has no settled record yet (only release settlements produce a full proof)');
+    }
+    if (!deal.recordHash) {
+      throw new Error('deal has no settled recordHash yet (only release settlements produce a full proof)');
+    }
+    if (!deal.record.clientSig || !deal.record.heroSig) {
+      throw new Error('deal record must carry both clientSig and heroSig for a full proof');
+    }
+    if (!deal.release || typeof deal.release !== 'object' || Array.isArray(deal.release)
+      || !deal.release.receipt || typeof deal.release.receipt !== 'object' || Array.isArray(deal.release.receipt)) {
+      throw new Error('deal has no settled release receipt to include in the full proof');
+    }
+    if (typeof deal.release.rail !== 'string' || !deal.release.rail.trim()) {
+      throw new Error('deal release has no rail name to include in the full proof');
+    }
   }
   const receipt = makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt });
+  const refundMode = receipt.outcome === 'refund';
+  const clientSig = refundMode ? receipt.record.clientSig : deal.record.clientSig;
+  const heroSig = refundMode ? receipt.record.heroSig : deal.record.heroSig;
+  if (!clientSig || !heroSig) {
+    throw new Error('deal record must carry both clientSig and heroSig for a full proof');
+  }
 
   // 1. 发布快照：clientSig 签的是发布时的完整 dealSnapshot（hero=null, state=posted）。
   const postedSnapshot = clone(dealSnapshot(deal));
   postedSnapshot.hero = null;
   postedSnapshot.state = 'posted';
   const clientKey = publicKeyFromB64(receipt.parties.client.publicKey);
-  if (!verifyWithKey(clientKey, postedSnapshot, deal.record.clientSig)) {
+  if (!verifyWithKey(clientKey, postedSnapshot, clientSig)) {
     throw new Error('cannot reconstruct the signed client posting snapshot (clientSig does not verify against this deal)');
   }
 
@@ -225,9 +237,9 @@ export function makeDealProof({ deal, clientPublicKey, heroPublicKey, issuedAt }
 
   const heroKey = publicKeyFromB64(receipt.parties.hero.publicKey);
   let acceptedSnapshot;
-  if (verifyWithKey(heroKey, sameMachine, deal.record.heroSig)) {
+  if (verifyWithKey(heroKey, sameMachine, heroSig)) {
     acceptedSnapshot = sameMachine;
-  } else if (verifyWithKey(heroKey, crossMachine, deal.record.heroSig)) {
+  } else if (verifyWithKey(heroKey, crossMachine, heroSig)) {
     acceptedSnapshot = crossMachine;
   } else {
     throw new Error('cannot reconstruct the signed hero acceptance snapshot (heroSig does not verify against this deal)');
@@ -238,21 +250,27 @@ export function makeDealProof({ deal, clientPublicKey, heroPublicKey, issuedAt }
     core: VERSION,
     issuedAt: receipt.issuedAt,
     dealId: deal.id,
+    ...(refundMode ? { outcome: 'refund' } : {}),
     receipt,
     contract: {
       posted: {
         snapshot: postedSnapshot,
-        sig: deal.record.clientSig,
+        sig: clientSig,
       },
       accepted: {
         snapshot: acceptedSnapshot,
-        sig: deal.record.heroSig,
+        sig: heroSig,
       },
     },
-    rail: {
-      name: deal.release.rail.trim(),
-      receipt: clone(deal.release.receipt),
-    },
+    rail: refundMode
+      ? {
+        name: receipt.refund.rail ?? null,
+        receipt: clone(receipt.refund.receipt ?? null),
+      }
+      : {
+        name: deal.release.rail.trim(),
+        receipt: clone(deal.release.receipt),
+      },
   };
 }
 
@@ -271,8 +289,8 @@ export function exportDealProof({ host, callerWallet, dealId, peerHint = 'POST /
     err.status = 403;
     throw err;
   }
-  if (!deal.record || !deal.recordHash) {
-    throw new Error('deal has no settled record yet (only release settlements produce a full proof)');
+  if (!deal.record && !isRefundEligible(deal)) {
+    throw new Error('deal has no settled record yet (only release settlements or revoked refunds produce a full proof)');
   }
   const pubOf = (id) => {
     if (id === callerId) return publicKeyB64(callerWallet);
@@ -300,6 +318,8 @@ export function verifyDealProof(input) {
     dealId: null,
     recordHash: null,
     receipt: null,
+    authorityRevocations: null,
+    refund: null,
     contract: {
       ok: false,
       clientSig: false,
@@ -343,10 +363,19 @@ export function verifyDealProof(input) {
   if (typeof proof.dealId !== 'string' || !proof.dealId.trim()) {
     errors.push('deal proof has no dealId');
   }
+  const refundMode = proof.outcome === 'refund';
+  if (proof.outcome !== undefined && !refundMode) {
+    errors.push(`unsupported deal proof outcome: ${proof.outcome} (expected 'refund' for revocation/refund proofs)`);
+  }
   const receiptInput = proof.receipt;
   const receiptResult = verifyDealReceipt(receiptInput);
   result.receipt = receiptResult;
+  result.authorityRevocations = receiptResult.authorityRevocations ?? null;
+  result.refund = receiptResult.refund ?? null;
   result.recordHash = receiptResult.recordHash ?? null;
+  if (refundMode !== (receiptResult.refund != null)) {
+    errors.push('proof outcome and receipt refund conclusion disagree');
+  }
   if (receiptResult.dealId !== proof.dealId) {
     errors.push('proof dealId does not match receipt.dealId');
   }
@@ -468,40 +497,66 @@ export function verifyDealProof(input) {
   if (!railReceipt) rail.errors.push('rail receipt is missing or not an object');
 
   if (railName && railReceipt) {
-    let expectedBodySha = null;
-    if (record) {
-      try {
-        expectedBodySha = sha256Hex(canonicalize(stripSettleFields(record)));
-      } catch { /* malformed record */ }
-    }
-    if (!record) {
-      rail.errors.push('cannot verify rail receipt amount/body binding without a receipt record');
-    }
-    const receiptCheck = checkReceipt(railReceipt, {
-      rail: railName,
-      phase: 'release',
-      dealId: typeof proof.dealId === 'string' && proof.dealId.trim() ? proof.dealId : '__missing_proof_dealId__',
-      amount: record && record.payAmount != null ? String(record.payAmount) : '__missing_record_payAmount__',
-    });
-    for (const e of receiptCheck.errors) rail.errors.push(e);
-    if (railReceipt.recordHash != null) {
-      const expected = typeof result.recordHash === 'string' ? result.recordHash.trim().toLowerCase() : null;
-      const claimed = String(railReceipt.recordHash).trim().toLowerCase();
-      if (!expected || claimed !== expected) {
+    if (refundMode) {
+      // 撤销/退款证明包：核对 rail 退款回执与收据退款结论、记录正文的绑定（不走 release 的 checkReceipt）。
+      if (receiptObj?.refund?.rail != null && railName !== receiptObj.refund.rail) {
+        rail.errors.push('rail name does not match refund conclusion rail');
+      }
+      if (receiptObj?.refund?.receipt != null && canon(railReceipt) !== canon(receiptObj.refund.receipt)) {
+        rail.errors.push('rail refund receipt does not match receipt.refund.receipt');
+      }
+      if (typeof railReceipt.kind !== 'string' || !/refund/i.test(railReceipt.kind)) {
+        rail.errors.push('rail refund receipt kind does not indicate refund');
+      }
+      if (railReceipt.refundedTo != null && railReceipt.refundedTo !== receiptObj?.parties?.client?.walletId) {
+        rail.errors.push('rail refund receipt refundedTo does not match client wallet');
+      }
+      if (railReceipt.sha256 != null && record?.asset?.sha256 != null && railReceipt.sha256 !== record.asset.sha256) {
+        rail.errors.push('rail refund receipt sha256 does not match record.asset.sha256');
+      }
+      if (railReceipt.dealId != null && railReceipt.dealId !== proof.dealId) {
+        rail.errors.push('rail refund receipt dealId does not match dealId');
+      }
+      if (railReceipt.recordHash != null && railReceipt.recordHash !== result.recordHash) {
         rail.errors.push('rail receipt recordHash does not match the deal recordHash');
       }
-    }
-    if (railReceipt.bodySha256 != null) {
-      const rawBody = String(railReceipt.bodySha256).trim().toLowerCase();
-      if (/^[0-9a-f]{64}$/.test(rawBody) && expectedBodySha) {
-        rail.bodyBound = rawBody === expectedBodySha;
-        if (!rail.bodyBound) rail.errors.push('rail receipt is not bound to this record body (bodySha256 differs)');
-      } else {
-        rail.bodyBound = false;
-        if (!expectedBodySha) rail.errors.push('cannot verify rail receipt body binding without a valid record');
-      }
     } else {
-      rail.bodyBound = null;
+      let expectedBodySha = null;
+      if (record) {
+        try {
+          expectedBodySha = sha256Hex(canonicalize(stripSettleFields(record)));
+        } catch { /* malformed record */ }
+      }
+      if (!record) {
+        rail.errors.push('cannot verify rail receipt amount/body binding without a receipt record');
+      }
+      const receiptCheck = checkReceipt(railReceipt, {
+        rail: railName,
+        phase: 'release',
+        dealId: typeof proof.dealId === 'string' && proof.dealId.trim() ? proof.dealId : '__missing_proof_dealId__',
+        amount: record && record.payAmount != null ? String(record.payAmount) : '__missing_record_payAmount__',
+      });
+      for (const e of receiptCheck.errors) rail.errors.push(e);
+      if (railReceipt.recordHash != null) {
+        const expected = typeof result.recordHash === 'string' ? result.recordHash.trim().toLowerCase() : null;
+        const claimed = String(railReceipt.recordHash).trim().toLowerCase();
+        if (!expected || claimed !== expected) {
+          rail.errors.push('rail receipt recordHash does not match the deal recordHash');
+        }
+      }
+      if (railReceipt.bodySha256 != null) {
+        const rawBody = String(railReceipt.bodySha256).trim().toLowerCase();
+        if (/^[0-9a-f]{64}$/.test(rawBody) && expectedBodySha) {
+          rail.bodyBound = rawBody === expectedBodySha;
+          if (!rail.bodyBound) rail.errors.push('rail receipt is not bound to this record body (bodySha256 differs)');
+        } else {
+          rail.bodyBound = false;
+          if (!expectedBodySha) rail.errors.push('cannot verify rail receipt body binding without a valid record');
+          else rail.errors.push('rail receipt bodySha256 is not valid 64 hex chars');
+        }
+      } else {
+        rail.bodyBound = null;
+      }
     }
   }
   rail.ok = rail.errors.length === 0 && !!railName && !!railReceipt;
