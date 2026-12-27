@@ -1,0 +1,325 @@
+{
+  "vectorSet": "logideal-joint-vectors@1",
+  "generatedAt": "2026-12-28T00:00:00.000Z",
+  "coreVersion": "0.2.10",
+  "note": "Fixed deterministic inputs. Canonical JSON (sorted keys, no whitespace) hashed with SHA-256. No private keys, no ciphertext, no absolute paths. Negative control included. Z-2 anchors on a real Runseal receipt output_hash supplied by Brennan Zambo.",
+  "vectors": {
+    "T-1-post-delivery-revocation": {
+      "description": "Revocation timestamp after delivery.at must NOT downgrade a release to refund; record kept as offline notice.",
+      "input": {
+        "deliveryAt": "2026-12-27T00:00:00.000Z",
+        "revocation": {
+          "at": "2026-12-27T00:05:00.000Z",
+          "by": "hero-wallet-id",
+          "agent": "later-agent",
+          "principal": "hero",
+          "reason": "after delivery"
+        },
+        "verdictOutcomeRequested": "release"
+      },
+      "expected": {
+        "authorityEvaluationAnchorMs": 1798329600000,
+        "isPostDeliveryRevocation": true,
+        "settledOutcome": "release",
+        "refundDowngraded": false,
+        "revocationRecordRetained": true
+      },
+      "reproduce": "cd logideal && node test/acceptance-2026-12-27.js && node test/revocation.js"
+    },
+    "T-2-pre-delivery-revocation": {
+      "description": "Revocation timestamp before delivery (no delivery anchor) must block release/auto-confirm and allow refund.",
+      "input": {
+        "deliveryAt": null,
+        "revocation": {
+          "at": "2026-12-26T23:55:00.000Z",
+          "by": "hero-wallet-id",
+          "agent": "early-agent",
+          "principal": "hero",
+          "reason": "before delivery"
+        },
+        "verdictOutcomeRequested": "release"
+      },
+      "expected": {
+        "authorityEvaluationAnchorMs": "NaN",
+        "isPostDeliveryRevocation": false,
+        "settledOutcome": "refund",
+        "refundAllowedBeforeRespondBy": true
+      },
+      "reproduce": "cd logideal && node test/revocation.js"
+    },
+    "Z-1-auditable-verdict-chain": {
+      "description": "Pre-verdict input commit + independent verdict receipt + negativeRecord + optional AER-1 evidence (unverified locally) + offline recomputation. Proves recorded verdict was rendered unchanged, not that it is correct.",
+      "input": {
+        "deal": {
+          "id": "deal-joint-2026-12-28",
+          "title": "Deliver a signed receipt",
+          "client": "client-wallet-id",
+          "hero": "hero-wallet-id",
+          "terms": "Hero writes in first person: \"I am the hero, delivered\"",
+          "evidence": [
+            {
+              "by": "hero-wallet-id",
+              "content": "I am the hero, delivered",
+              "at": "2026-12-27T00:00:00.000Z"
+            }
+          ],
+          "asset": {
+            "kind": "file",
+            "name": "receipt.txt",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 42,
+            "crypto": "aes-256-gcm",
+            "keyCommit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "ciphertextSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "faceValue": "10 demo credits",
+          "value": {
+            "amount": 10,
+            "currency": "demo-credits"
+          },
+          "state": "adjudicating",
+          "createdAt": "2026-12-27T00:00:00.000Z",
+          "verdict": {
+            "outcome": "release"
+          }
+        },
+        "verdict": {
+          "outcome": "release",
+          "ratio": 1,
+          "reason": "Hero first-person statement matches terms",
+          "amlFlags": [],
+          "proposition": "Hero says in first person: \"I am the hero, delivered\"",
+          "checks": {
+            "subject": "match",
+            "attribution": "match",
+            "form": "match",
+            "negation": "match",
+            "time": "match"
+          },
+          "judgePromptVersion": "JUDGE_V2",
+          "adjudicator": "ai",
+          "at": "2026-12-27T00:01:00.000Z"
+        },
+        "adjudicatorIdentity": {
+          "label": "ai",
+          "kind": "OpenAICompatibleAdjudicator",
+          "judgePromptVersion": "JUDGE_V2",
+          "judgePromptSha256": "0e937297ddf83351b6e636a14a61aa638b67cc91701f5f738a29d10ac54e40df",
+          "amlPromptVersion": "AML_V1",
+          "amlPromptSha256": "1e97997935b396eafb3f792a228dbeb05a05a1942ae0287ceb10fe0b4a3cb537",
+          "model": "deepseek-chat",
+          "baseUrl": "https://api.example.com/v1"
+        },
+        "aer1Receipt": {
+          "id": "371218d5-5d21-4de6-9c44-0f0be6b77606",
+          "schema": "aer1/0.4",
+          "created_at": "2026-12-27T00:00:30.000Z",
+          "tool": "hash-file",
+          "tool_version": "1.0.0",
+          "caller_scope": "logideal-adjudication",
+          "source_details": "executed_by_system",
+          "status": "completed",
+          "canonical_bytes": "eyJ0b29sIjoiaGFzaC1maWxlIiwicmVzdWx0Ijoib2sifQ==",
+          "output_commitment": "sha256:a9ecd83a4470abc14b6696f17a5333097aa29a5c9146aa0e66a742b47b544ab6",
+          "evidence_refs": []
+        },
+        "localAer1Verifier": null,
+        "negativeRecord": {
+          "unchecked": [
+            {
+              "item": "aer1_local_verification",
+              "reason": "No local AER-1 verifier configured; receipt not verified"
+            },
+            {
+              "item": "offline_payment_check",
+              "reason": "Offline payment between parties not checked"
+            },
+            {
+              "item": "external_execution_sandbox",
+              "reason": "No external execution sandbox invoked"
+            },
+            {
+              "item": "terms_authenticity",
+              "reason": "Terms authenticity and real-world identity not checked"
+            },
+            {
+              "item": "asset_face_value",
+              "reason": "Asset face value not verified"
+            },
+            {
+              "item": "execution_receipt",
+              "reason": "No upstream execution receipt supplied"
+            }
+          ],
+          "note": "Only text terms, evidence and optional AER-1 receipt were checked"
+        }
+      },
+      "expected": {
+        "inputCommit": "b6f6002cb8771d6eb4be7d68a563f382ef0e84c390ed36df2a65452c484565f6",
+        "adjudicatorCommit": "9b58b8cfadc957d8c1deaa81bb8231ec58e7b17e9d40bffdb9b1f21f1059fb26",
+        "executionReceiptCommit": "5d125d596ebea03533bb06e9d5fa410c354cb9bd0d43d439de048f298657276c",
+        "verdictSha256": "ee3c82f03a4d9267a6e492e09657cf47c303e72a131d848e372b61b3118bec3e",
+        "receiptSha256": "464c494f4fc259ab3cf13bdd29121614bc3894db62fef211cdd0a17a96073fcd",
+        "negativeRecordUnchecked": [
+          {
+            "item": "aer1_local_verification",
+            "reason": "No local AER-1 verifier configured; receipt not verified"
+          },
+          {
+            "item": "offline_payment_check",
+            "reason": "Offline payment between parties not checked"
+          },
+          {
+            "item": "external_execution_sandbox",
+            "reason": "No external execution sandbox invoked"
+          },
+          {
+            "item": "terms_authenticity",
+            "reason": "Terms authenticity and real-world identity not checked"
+          },
+          {
+            "item": "asset_face_value",
+            "reason": "Asset face value not verified"
+          },
+          {
+            "item": "execution_receipt",
+            "reason": "No upstream execution receipt supplied"
+          }
+        ],
+        "aer1VerificationStatus": "unverified",
+        "chainOk": true,
+        "chainErrors": []
+      },
+      "negativeControl": {
+        "mutation": "append one space to deal.terms",
+        "expectedChainOk": false,
+        "expectedErrorSample": [
+          "deal pre-verdict fields do not match committed input (terms/evidence/asset changed)"
+        ]
+      },
+      "reproduce": "cd logideal && node test/verdict-audit.js"
+    },
+    "Z-2-real-runseal-output-hash-anchor": {
+      "description": "Rebuild of Z-1 anchored on the output_hash of a real Runseal 0.6.11 / AER-1 0.4 receipt (id 0ab3fa23-3f2f-44e7-9c26-31dd6aa7d3fe, output_hash sha256:15a7d1bffafe80a92b67e6b07a8b7fccda9bc51c6b0d3687b178b58bc5528bdf, verified by recipient under runseal verify). This Leg A anchors on the output_hash string only; no local AER-1 verifier is configured, so receipt content is NOT verified locally.",
+      "input": {
+        "deal": {
+          "id": "deal-joint-2026-12-28",
+          "title": "Deliver a signed receipt",
+          "client": "client-wallet-id",
+          "hero": "hero-wallet-id",
+          "terms": "Hero writes in first person: \"I am the hero, delivered\"",
+          "evidence": [
+            {
+              "by": "hero-wallet-id",
+              "content": "I am the hero, delivered",
+              "at": "2026-12-27T00:00:00.000Z"
+            }
+          ],
+          "asset": {
+            "kind": "file",
+            "name": "receipt.txt",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 42,
+            "crypto": "aes-256-gcm",
+            "keyCommit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "ciphertextSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "faceValue": "10 demo credits",
+          "value": {
+            "amount": 10,
+            "currency": "demo-credits"
+          },
+          "state": "adjudicating",
+          "createdAt": "2026-12-27T00:00:00.000Z",
+          "verdict": {
+            "outcome": "release"
+          }
+        },
+        "verdict": {
+          "outcome": "release",
+          "ratio": 1,
+          "reason": "Hero first-person statement matches terms",
+          "amlFlags": [],
+          "proposition": "Hero says in first person: \"I am the hero, delivered\"",
+          "checks": {
+            "subject": "match",
+            "attribution": "match",
+            "form": "match",
+            "negation": "match",
+            "time": "match"
+          },
+          "judgePromptVersion": "JUDGE_V2",
+          "adjudicator": "ai",
+          "at": "2026-12-27T00:01:00.000Z"
+        },
+        "adjudicatorIdentity": {
+          "label": "ai",
+          "kind": "OpenAICompatibleAdjudicator",
+          "judgePromptVersion": "JUDGE_V2",
+          "judgePromptSha256": "0e937297ddf83351b6e636a14a61aa638b67cc91701f5f738a29d10ac54e40df",
+          "amlPromptVersion": "AML_V1",
+          "amlPromptSha256": "1e97997935b396eafb3f792a228dbeb05a05a1942ae0287ceb10fe0b4a3cb537",
+          "model": "deepseek-chat",
+          "baseUrl": "https://api.example.com/v1"
+        },
+        "executionReceiptAnchor": "sha256:15a7d1bffafe80a92b67e6b07a8b7fccda9bc51c6b0d3687b178b58bc5528bdf",
+        "localAer1Verifier": null,
+        "negativeRecord": {
+          "unchecked": [
+            {
+              "item": "aer1_local_verification",
+              "reason": "No local AER-1 verifier configured; receipt not verified"
+            },
+            {
+              "item": "offline_payment_check",
+              "reason": "Offline payment between parties not checked"
+            },
+            {
+              "item": "external_execution_sandbox",
+              "reason": "No external execution sandbox invoked"
+            },
+            {
+              "item": "terms_authenticity",
+              "reason": "Terms authenticity and real-world identity not checked"
+            },
+            {
+              "item": "asset_face_value",
+              "reason": "Asset face value not verified"
+            }
+          ],
+          "note": "Anchored on real Runseal receipt output_hash; no local AER-1 verifier configured, so receipt content not verified locally"
+        }
+      },
+      "expected": {
+        "inputCommit": "bf357e89e48c06656e20ca6c437fcdf2d9e5195c533afa7d106bec90df457db3",
+        "adjudicatorCommit": "9b58b8cfadc957d8c1deaa81bb8231ec58e7b17e9d40bffdb9b1f21f1059fb26",
+        "executionReceiptCommit": "1e21b8f35f05c857fc642a60d3b8128f31e81a92a83d8bb1ce3163909f9b13e8",
+        "verdictSha256": "ee3c82f03a4d9267a6e492e09657cf47c303e72a131d848e372b61b3118bec3e",
+        "receiptSha256": "91add520018fb7716caa4352b70a9e7830aa37c5528d3ec9bca2dbff299a7301",
+        "chainOk": true,
+        "chainErrors": [],
+        "negativeRecordUnchecked": [
+          "aer1_local_verification",
+          "offline_payment_check",
+          "external_execution_sandbox",
+          "terms_authenticity",
+          "asset_face_value"
+        ],
+        "aer1VerificationStatus": "unverified",
+        "recipientCrossCheck": {
+          "form": "raw Runseal receipt object fed into commitVerdictInput",
+          "executionReceiptCommit": "d23e6db05cbf2acd4921aa73dde50297ad66c549417f61c4b73376903b5c5f06",
+          "note": "Different form from this output_hash-string anchor; both are valid anchors but produce different executionReceiptCommit values."
+        }
+      },
+      "negativeControl": {
+        "mutation": "append one space to deal.terms",
+        "expectedChainOk": false,
+        "expectedErrorSample": [
+          "deal pre-verdict fields do not match committed input (terms/evidence/asset changed)"
+        ]
+      },
+      "reproduce": "cd logideal && node test/verdict-audit.js"
+    }
+  }
+}
