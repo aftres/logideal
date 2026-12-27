@@ -1,4 +1,4 @@
-# LogiDeal REST API Cheatsheet (v0.2.9)
+# LogiDeal REST API Cheatsheet (v0.2.10)
 
 All bodies are JSON. `wallet` accepts a wallet id or wallet name; omit it to
 use the default wallet. Errors are `{ "error": "..." }` with HTTP 400/403/404.
@@ -62,7 +62,9 @@ use the default wallet. Errors are `{ "error": "..." }` with HTTP 400/403/404.
 | POST | `/deals/:id/deliver` | `{ wallet, note? }` | Hero marks the deal delivered (starts the client confirmation window: deadline = delivery time + `reviewSec`). Auto-pushes the deliver card. When `reviewSec=0` (default) and `autoConfirm=true`, the client software releases immediately: same-machine on this call if the client copy is local; cross-machine as soon as the deliver card is imported (or on the client's next startup/timer). Returns the caller's refreshed deal. |
 | POST | `/deals/:id/object` | `{ wallet, reason }` | Client objects during a custom review window (`reviewSec>0`); moves the deal to adjudicating. Auto-pushes the objection card. With `reviewSec=0` the window is already over at delivery, so objections are rejected. |
 | POST | `/deals/:id/auto-confirm` | `{ wallet }` | Client-side release after the review window expires with no objection; immediate when `reviewSec=0`, or at `review.deadline + 0` for a custom window. Only the client wallet may call it; requires `autoConfirm=true`. The hero cannot force a release. Blocked while an active authority revocation exists. |
-| POST | `/deals/:id/revoke-agent` | `{ wallet, agent, principal?, reason?, authorityRecordRef? }` | v0.2.9: revoke an agent authority on an active (`accepted`/`adjudicating`) deal. The acting wallet signs the entry; request `pub`/`sig` are ignored. `principal` is `client` or `hero` (default inferred from wallet role) and follows the core permission matrix: client wallet may revoke hero-side or client-side agents (agent must differ from `by`); hero wallet may revoke only hero-side agents. Self-revocation is rejected; duplicate `(agent, principal)` returns 409. Returns `{ ok, gateScope, deal }`; local copies are mirrored. `authorityRecordRef` is stored verbatim, never verified. Cross-machine delivery uses a signed `revocation-card` imported via `/deals/import`. |
+| POST | `/deals/:id/revoke-agent` | `{ wallet, agent, principal?, reason?, authorityRecordRef? }` | v0.2.9, time semantics in v0.2.10: revoke an agent authority on an active (`accepted`/`adjudicating`) deal. The acting wallet signs the entry; request `pub`/`sig` are ignored. `principal` is `client` or `hero` (default inferred from wallet role) and follows the core permission matrix: client wallet may revoke hero-side or client-side agents (agent must differ from `by`); hero wallet may revoke only hero-side agents. Self-revocation is rejected; duplicate `(agent, principal)` returns 409. Returns `{ ok, gateScope, deal }`; local copies are mirrored. Only revocations before the earliest delivery/verdict/objection/release/refund anchor block or downgrade; post-delivery revocations are kept as offline notices. `authorityRecordRef` is stored verbatim, never verified (an optional local authority provider may supply `revokedAt` and fails closed otherwise). Cross-machine delivery uses a signed `revocation-card` imported via `/deals/import`. |
+| GET | `/deals/:id/verdict-audit` | — | v0.2.10: exported verdict audit chain — pre-verdict `inputCommit`, independent `verdictReceipt` with `negativeRecord`, signer identity, and offline `verifyVerdictChain` result. Also MCP `logideal_verdict_audit`. |
+| GET / POST | `/plugins` | `POST`: `{ kind, name?, ... }` | v0.2.10: inspect/activate pluggable registries (`authority`, `keycustody`, `evidence`, `rail`); core runs bare with zero plugins. |
 | POST | `/deals/:id/settle` | `{ wallet, adjudicator:"manual", outcome:"release"\|"refund", reason, party: wallet }` | Client or hero settles. Auto-pushes the verdict card (release includes the key capsule). Returns the deal plus `push`. |
 | POST | `/deals/:id/confirm` | `{ wallet }` | Hero confirms after the verdict card arrives, completing the record (`real:true`), and pushes the confirm card to the client. Returns `{ dealId, recordHash, real, push }`. |
 | GET | `/deals/:id/download?party=` | — | One-shot: returns 200 with decrypted bytes for the hero when `settled`, or the client when `failed`; otherwise 403. A second call returns 403 because the ciphertext is burned. |
@@ -97,10 +99,17 @@ saved). Use `resend --kind <kind>` after fixing connectivity.
   `logideal-deal-receipt@1` / `logideal-deal-proof@1`; exit 0 valid, 1 invalid.
 - MCP: `logideal_deal_receipt {id, wallet?}`, `logideal_verify_receipt {receipt}`,
   `logideal_deal_proof {id, wallet?}`, `logideal_verify_proof {proof}`,
-  `logideal_revoke_agent {id, wallet?, agent, principal?, reason?, authorityRecordRef?}`.
+  `logideal_revoke_agent {id, wallet?, agent, principal?, reason?, authorityRecordRef?}`,
+  `logideal_verdict_audit {id, wallet?}`.
 - v0.2.9 receipt/proof summaries include `confirmation` (`auto` / `reviewed` /
   unknown legacy) and `authorityRevocations` counts (`count`, `validCount`,
   `signedCount`); refund receipts include `refund` and `outcome:"refund"`.
+- v0.2.10: revocations are evaluated against the earliest delivery/verdict/objection/release/refund
+  anchor (post-delivery revocation never downgrades release; pre-delivery still blocks/downgrades).
+  A `release` verdict freezes `deal.keyRelease` so client wallet deletion cannot block retrieval.
+  Verdict audit commits inputs/signer before rendering, emits an independent receipt plus mandatory
+  `negativeRecord`, and supports offline recomputation — it proves the rendered verdict was not
+  altered, not that the verdict was correct.
 - A valid receipt/proof confirms consistency of signed records, settlement
   confirmations, revocation evidence and rail receipt; it does not prove that
   money moved, off-line delivery, or real-world identity. Test deals export with

@@ -7,9 +7,12 @@
 //   → 结算 record：clientSig + heroSig + settleConfirmedSig（结算双方确认），双签齐全 = real=true「已核实」
 // 宪法四原则落地：结果确定(verdict 唯一)、流程确定(状态机)、责任确定(角色字段)、兜底确定(timeout 退还)
 import { escrow } from './escrow.js';
-import { getAdjudicator, propositionGate, AML_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_SHA256 } from './adjudicator.js';
+import { createCapsule, capsuleCommit, fileKeyAad, keyCommit, x25519PublicFromB64 } from './filekey.js';
+import { getAdjudicator, propositionGate, adjudicatorIdentityOf, AML_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_SHA256 } from './adjudicator.js';
+import { commitVerdictInput, buildVerdictReceipt, DEFAULT_NEGATIVE_ITEMS } from './verdict-audit.js';
 import { ConnectorRegistry } from './connector.js';
 import { getRail, railLock, railRelease, railRefund, railAfterAcceptSync, railFund, railVerifyExecution } from './rail.js';
+import { checkAuthority, isAuthorityBlocked, describeAuthorityResult } from './authority.js';
 import { normalizeValue, releaseAmount } from './value.js';
 import { VERSION, PROTO_VERSION, compareVersions } from './version.js';
 import { identifyBuffer, normalizeClaim, inspectPreview } from './identify.js';
@@ -268,9 +271,10 @@ export function authorityRevocationGateScope(d, agent, principal = 'hero') {
     gatedActions,
     autoConfirmBlocked: true,
     settlementReleaseDowngraded: downgraded,
+    timeScope: 'only revocations at or before delivery/verdict affect released work; post-delivery revocations govern subsequent agent actions without overturning delivered work',
     note: partyRole
-      ? `agent equals the ${partyRole} party wallet: ${gatedActions.length} performance gates are reachable (${gatedActions.join(', ')}), autoConfirm is blocked${downgraded ? ', and release is downgraded to refund' : ''}.`
-      : 'agent is not one of the deal party wallets: only autoConfirm is blocked and (for hero-side principal) release is downgraded to refund; the 4 performance gates check actor wallets and cannot fire for this agent ID.',
+      ? `agent equals the ${partyRole} party wallet: ${gatedActions.length} performance gates are reachable (${gatedActions.join(', ')}), autoConfirm is blocked${downgraded ? ', and release is downgraded to refund' : ''} before delivery/verdict.`
+      : 'agent is not one of the deal party wallets: only autoConfirm is blocked and (for hero-side principal) release is downgraded to refund before delivery/verdict; the 4 performance gates check actor wallets and cannot fire for this agent ID.',
   };
 }
 
@@ -378,16 +382,92 @@ export function activeAuthorityRevocations(d, nowMs = Date.now()) {
   });
 }
 
-function assertAuthorityActive(d, actor, principal, action) {
+// 规格1时间语义：撤回只管撤销之后 agent 还能做什么；已经交付/已裁决的活按原条款评估。
+// 锚点取最早的交付/裁决/结算时刻；老证据流程（无 deadlines/delivery）没有锚点，撤销照常生效。
+export function authorityEvaluationAnchorMs(d) {
+  const times = [
+    d?.delivery?.at,
+    d?.verdict?.at,
+    d?.review?.objection?.at,
+    d?.release?.at,
+    d?.refund?.at,
+  ].map(strictIsoMs).filter(Number.isFinite);
+  return times.length ? Math.min(...times) : NaN;
+}
+
+// 纯函数：撤销时刻是否晚于（或等于）交付/裁决时刻。
+// true = 事后撤权，不翻盘已交付工作，不把 release 强降成 refund，也不阻断按原条款放行。
+export function isPostDeliveryRevocation(d, rev) {
+  const anchor = authorityEvaluationAnchorMs(d);
+  if (!Number.isFinite(anchor)) return false;
+  const at = strictIsoMs(rev?.at);
+  return Number.isFinite(at) && at >= anchor;
+}
+
+// 外部授权结果的撤销时刻：provider 明确给出 revokedAt 时优先（外部记录为真值），
+// 否则回退到同侧/同引用的本地撤销条目 at；无时刻信息则返回 null（保持 fail-closed）。
+function externalRevocationAt(d, result, side, agent) {
+  if (typeof result?.revokedAt === 'string' && Number.isFinite(strictIsoMs(result.revokedAt))) {
+    return result.revokedAt;
+  }
+  const revs = activeAuthorityRevocations(d);
+  const byRef = result?.reference ? revs.find((r) => r.authorityRecordRef === result.reference) : null;
+  const rev = byRef ?? revs.find((r) => (r.principal ?? 'hero') === side && agent && r.agent === agent);
+  return rev?.at ?? null;
+}
+
+// 外部阻断是否属于「已交付/已裁决之后」的事后撤权，与本地 isPostDeliveryRevocation 同规则。
+function isPostDeliveryExternalBlock(d, result, side, agent) {
+  if (!isAuthorityBlocked(result)) return false;
+  const anchor = authorityEvaluationAnchorMs(d);
+  if (!Number.isFinite(anchor)) return false;
+  const at = externalRevocationAt(d, result, side, agent);
+  if (!at) return false;
+  const atMs = strictIsoMs(at);
+  return Number.isFinite(atMs) && atMs >= anchor;
+}
+
+// Optional external authority check (Agent Passport / CAAR provider). No active
+// provider => not_applicable, preserving v0.2.9 behavior and record shapes.
+function checkExternalAuthority(d, side, action, agent = side === 'client' ? d.client : d.hero) {
+  const rev = activeAuthorityRevocations(d)
+    .find((r) => r.agent === agent && (r.principal ?? 'hero') === side);
+  return checkAuthority({
+    deal: d,
+    side,
+    principal: side,
+    agent: agent ?? null,
+    action,
+    now: new Date().toISOString(),
+    deliveredAt: d?.delivery?.at ?? null,
+    ...(rev?.authorityRecordRef ? { reference: rev.authorityRecordRef } : {}),
+  });
+}
+
+function assertExternalAuthorityActive(d, actor, principal, action, { ignorePostDelivery = false } = {}) {
+  const res = checkExternalAuthority(d, principal, action, actor);
+  if (!isAuthorityBlocked(res)) return;
+  if (ignorePostDelivery && isPostDeliveryExternalBlock(d, res, principal, actor)) return;
+  throw new Error(
+    `external authority check blocked action "${action}" for ${actor} (${principal}): ${describeAuthorityResult(res)}.`
+    + ' The owner must settle or refund this deal.',
+  );
+}
+
+// 履约动作门禁只管「撤销之后 agent 还能做什么」，不受交付时间豁免；
+// ignorePostDelivery 用于按原条款评估已交付工作的放行路径（autoConfirm / release 裁决）。
+function assertAuthorityActive(d, actor, principal, action, { external = true, ignorePostDelivery = false } = {}) {
   const rev = activeAuthorityRevocations(d)
     .find((r) => r.agent === actor && (r.principal ?? 'hero') === principal);
-  if (!rev) return;
-  const ref = rev.authorityRecordRef ? `; authority record: ${rev.authorityRecordRef}` : '';
-  throw new Error(
-    `agent authority for ${rev.agent} (${principal}) was revoked at ${rev.at}; action "${action}" blocked${ref}`
-    + '. The owner must settle or refund this deal.'
-    + ` [gate scope: ${rev.agent} is the ${principal} party wallet, revoked by ${rev.by}; this wallet's performance actions are gated]`,
-  );
+  if (rev) {
+    const ref = rev.authorityRecordRef ? `; authority record: ${rev.authorityRecordRef}` : '';
+    throw new Error(
+      `agent authority for ${rev.agent} (${principal}) was revoked at ${rev.at}; action "${action}" blocked${ref}`
+      + '. The owner must settle or refund this deal.'
+      + ` [gate scope: ${rev.agent} is the ${principal} party wallet, revoked by ${rev.by}; this wallet's performance actions are gated]`,
+    );
+  }
+  if (external) assertExternalAuthorityActive(d, actor, principal, action, { ignorePostDelivery });
 }
 
 // 授权撤销：不重做外部授权标准，只让外部撤销信号在 LogiDeal 的履约侧生效。
@@ -820,15 +900,28 @@ export async function autoConfirmQuest(store, id, opts = {}) {
   // 只有委托方自己的软件可以按约定放行；受托方不能替委托方确认。
   const caller = String(opts.caller ?? '').trim();
   if (caller !== d.client) throw new Error('only the client can auto-confirm this delivery');
-  // 任何有效撤销都阻断自动放行（自动化流程必须人工介入）；已交付单的退款走 manual settle，
+  // 交付/裁决前生效的撤销阻断自动放行（自动化流程必须人工介入）；
+  // 交付之后的撤权不翻盘已交付工作，按原条款自动放行。已交付单的退款走 manual settle，
   // 不能走 refundQuest（有交付时 refundQuest 明确拒绝，避免死路）。
-  const revs = activeAuthorityRevocations(d);
+  const revs = activeAuthorityRevocations(d).filter((r) => !isPostDeliveryRevocation(d, r));
   if (revs.length) {
     const scope = revs.map((r) => `${r.agent} (${r.principal ?? 'hero'}, by ${r.by})`).join(', ');
     throw new Error(
       'agent authority revoked; auto-confirm is blocked (manual intervention required). '
       + "Refund via settleQuest(store, id, 'manual', { outcome: 'refund', party: d.client, reason }) instead"
       + `. [gate scope: ${scope}; the 4 performance gates only fire when agent equals the acting party wallet]`,
+    );
+  }
+  const externalBlocked = [
+    { side: 'client', agent: d.client, res: checkExternalAuthority(d, 'client', 'auto-confirm', d.client) },
+    ...(d.hero ? [{ side: 'hero', agent: d.hero, res: checkExternalAuthority(d, 'hero', 'auto-confirm', d.hero) }] : []),
+  ].filter(({ side, agent, res }) =>
+    isAuthorityBlocked(res) && !isPostDeliveryExternalBlock(d, res, side, agent));
+  if (externalBlocked.length) {
+    throw new Error(
+      'external authority check blocked auto-confirm (manual intervention required). '
+      + "Refund via settleQuest(store, id, 'manual', { outcome: 'refund', party: d.client, reason }) instead"
+      + `. [${externalBlocked.map(({ res }) => describeAuthorityResult(res)).join('; ')}]`,
     );
   }
   const out = await settleQuest(store, id, 'manual', {
@@ -1073,10 +1166,30 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   if (adjudicatorName === 'manual') {
     const party = String(opts.party ?? '').trim();
     if (party !== d.client && party !== d.hero) throw new Error('only a deal party (client or hero) can adjudicate manually');
-    assertAuthorityActive(d, party, party === d.client ? 'client' : 'hero', 'manual adjudication');
+    // Refund safety: external authority verification may block a manual release,
+    // but never a manual refund; post-delivery external revocations do not overturn
+    // the already-delivered work evaluated under the original terms.
+    assertAuthorityActive(d, party, party === d.client ? 'client' : 'hero', 'manual adjudication', {
+      external: opts.outcome === 'release',
+      ignorePostDelivery: true,
+    });
     adjudicator.validate(opts); // outcome 缺失/非法 → 一句话错误，状态未动
     byLabel = `manual:${party}`;
   }
+  // 规格3：裁决前先 commit 输入（条款/证据/模型身份/手动裁决结论输入/可选执行收据），不改动 verdict 形状。
+  // manual / autoConfirm 的结论完全由 opts.outcome 决定，必须一并 commit，否则就是不可审计的 signer。
+  const verdictIdentity = adjudicatorIdentityOf(adjudicator, byLabel);
+  const verdictInputCommit = commitVerdictInput({
+    deal: d,
+    verdictInput: adjudicatorName === 'manual' ? {
+      outcome: opts.outcome ?? null,
+      reason: opts.reason ?? null,
+      party: opts.party ?? null,
+      autoConfirmed: !!opts.autoConfirmed,
+    } : null,
+    executionReceipt: opts.executionReceipt ?? null,
+    adjudicatorIdentity: verdictIdentity,
+  });
   const prev = d.state;
   d.state = 'adjudicating';
   store.persist();
@@ -1107,10 +1220,12 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
       };
     }
   }
-  // 授权撤销闸门：hero 侧任一有效撤销 → release 强制降 refund，AI / mock / manual / autoConfirm 全部适用。
-  // client 侧撤销只阻断 autoConfirmQuest，client 本人 manual 裁决仍可处置自己的钱。
+  // 授权撤销闸门：交付/裁决前生效的 hero 侧撤销 → release 强制降 refund，
+  // AI / mock / manual / autoConfirm 全部适用；交付/裁决之后的事后撤权不翻盘原条款评估。
+  // client 侧撤销只阻断交付前的 autoConfirmQuest，client 本人 manual 裁决仍可处置自己的钱。
   // 方向只更保守（release → refund），与 propositionGate 同向。
-  const revokedHero = activeAuthorityRevocations(d).find((r) => (r.principal ?? 'hero') === 'hero');
+  const revokedHero = activeAuthorityRevocations(d)
+    .find((r) => (r.principal ?? 'hero') === 'hero' && !isPostDeliveryRevocation(d, r));
   if (verdict.outcome === 'release' && revokedHero) {
     verdict = {
       ...verdict,
@@ -1120,9 +1235,43 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
       gate: { ...(verdict.gate || {}), authorityRevoked: revokedHero.at },
     };
   }
+  // Optional external authority provider: fail closed on hero-side non-valid
+  // results (revoked/invalid/indeterminate/unsupported/unavailable) by
+  // downgrading release to refund, unless the external revocation happened after
+  // delivery/verdict. Refund/timeout paths are never gated.
+  if (verdict.outcome === 'release') {
+    const external = checkExternalAuthority(d, 'hero', 'release', d.hero);
+    if (isAuthorityBlocked(external) && !isPostDeliveryExternalBlock(d, external, 'hero', d.hero)) {
+      verdict = {
+        ...verdict,
+        outcome: 'refund',
+        ratio: 0,
+        reason: `external authority check blocked release (${describeAuthorityResult(external)})${verdict.reason ? ` | prior verdict: ${verdict.reason}` : ''}`,
+        gate: {
+          ...(verdict.gate || {}),
+          externalAuthority: {
+            provider: external.provider,
+            side: 'hero',
+            status: external.status,
+            ...(external.code ? { code: external.code } : {}),
+          },
+        },
+      };
+    }
+  }
   const finalVerdict = { ...verdict, adjudicator: byLabel, at: new Date().toISOString() };
   // D-56：自动放行要写进 record（两边从同一份裁决得到同一个 true/false）。
   if (opts.autoConfirmed) finalVerdict.autoConfirmed = true;
+  // 规格3：裁决输出独立收据，链到输入 commit、标明 verdict signer、附未核查项。
+  // 只挂在 deal.verdictAudit，不改 verdict / record / recordHash 形状；第三方可离线复算。
+  const verdictReceipt = buildVerdictReceipt({
+    inputCommit: verdictInputCommit,
+    verdict: finalVerdict,
+    signer: { ...verdictIdentity, label: byLabel },
+    executionReceipt: verdictInputCommit.executionReceipt,
+    negativeRecord: opts.negativeRecord ?? DEFAULT_NEGATIVE_ITEMS,
+  });
+  d.verdictAudit = { inputCommit: verdictInputCommit, verdictReceipt };
   // D-44：调轨道之前先算「合适数量」。不可拆资产出现 0.5 这类比例 → 当场拒，
   // 而不是让轨道去猜怎么切；此时状态还没变，单子可以重新裁决。
   let railAmount;
@@ -1155,6 +1304,30 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
     d.state = 'settled'; // file 轨道：钱仍加密托管，勇者经 download 端点解密取走
     d.log.push({ at: finalVerdict.at, event: 'settled', by: byLabel, rail: railName });
     finalizeRecord(d, signers); // record 含双签 + 结算双方确认签名 + real/realLabel，recordHash 锁定全部
+    // 规格2（local 托管补救）：裁决放行落地即把 K 胶囊固化进本单并随镜像同步给受托方。
+    // 委托方此后删钱包/关机/拒发裁决卡都拦不住已裁决放行取件；不进 verdict/record/recordHash。
+    if (!d.keyRelease && d.asset?.keyCommit && d.heroFileKeyPub && d.hero) {
+      try {
+        const rawKey = escrow.exportKey(store.root, d.asset);
+        if (rawKey && keyCommit(rawKey) === d.asset.keyCommit) {
+          const capsule = createCapsule(
+            x25519PublicFromB64(d.heroFileKeyPub),
+            rawKey,
+            fileKeyAad(d.id, d.recordHash, d.hero),
+          );
+          d.keyRelease = {
+            capsule,
+            capsuleCommit: capsuleCommit(capsule),
+            keyCommit: keyCommit(rawKey),
+            ciphertextSha256: d.asset.ciphertextSha256 ?? null,
+            recordHash: d.recordHash,
+            payee: d.hero,
+          };
+        }
+      } catch {
+        // 本机已无 K：不阻断已作出的裁决，由 makeVerdictCard 的既有路径照实报错
+      }
+    }
     syncMirrors(store, d, mirrors); // 结算结果同步双方副本
     store.persist();
   } else {
@@ -1187,7 +1360,10 @@ export async function refundQuest(store, id, opts = {}) {
   const now = Date.now();
   // 有效撤销存在时，委托方可立即取消/退款闭环（accepted 未交付、adjudicating 不等 respondBy），
   // 不必等交付截止/异议复核结束；只放行委托方本人，方向始终更保守。
-  const hasRevocation = activeAuthorityRevocations(d).length > 0;
+  // 撤权只管之后：仅交付/裁决前生效的撤销可走即时取消捷径；
+  // 已交付后撤权不得借 refundQuest 绕过「已交付按原条款评估」。
+  const hasRevocation = activeAuthorityRevocations(d)
+    .filter((r) => !isPostDeliveryRevocation(d, r)).length > 0;
   let isCancel = false;
   let cancelReason = '';
   if (d.deadlines) {

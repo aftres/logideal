@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { createWallet } from '../src/index.js';
+import { createWallet, verifyVerdictChain } from '../src/index.js';
 import { setCourierInbox } from '../src/courier.js';
 
 const root = mkdtempSync(join(tmpdir(), 'logideal-mcp-'));
@@ -85,9 +85,9 @@ const list = await send('tools/list');
 const names = list.result.tools.map((t) => t.name);
 assert.deepEqual(
   [...names].sort(),
-  ['logideal_accept_deal', 'logideal_add_peer', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deal_proof', 'logideal_deal_receipt', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_peer_card', 'logideal_pull_cards', 'logideal_refund', 'logideal_revoke_agent', 'logideal_settle', 'logideal_submit_evidence', 'logideal_transport_status', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_verify_proof', 'logideal_verify_receipt', 'logideal_wallet'],
+  ['logideal_accept_deal', 'logideal_add_peer', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deal_proof', 'logideal_deal_receipt', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_peer_card', 'logideal_pull_cards', 'logideal_refund', 'logideal_revoke_agent', 'logideal_settle', 'logideal_submit_evidence', 'logideal_transport_status', 'logideal_verdict_audit', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_verify_proof', 'logideal_verify_receipt', 'logideal_wallet'],
 );
-assert.equal(list.result.tools.length, 26);
+assert.equal(list.result.tools.length, 27);
 // 描述已按 D-20/D-23 改写：wallet 可选（缺省默认钱包）、同一钱包不能接自己的任务
 const createTool = list.result.tools.find((t) => t.name === 'logideal_create_deal');
 assert.ok(createTool.description.includes('wallet'), 'create_deal description mentions wallet param');
@@ -683,6 +683,22 @@ assert.deepEqual(pullEmpty.errors, []);
   const testProofVer = await call('logideal_verify_proof', { proof: testProofExp.proof });
   assert.equal(testProofVer.ok, false);
   assert.equal(testProofVer.receipt.ok, false);
+}
+
+// ===== 13b. 裁决可审计工具：输入承诺 + 独立收据 + negativeRecord + 离线复算 =====
+{
+  const audit = await call('logideal_verdict_audit', { id, wallet: 'alice' });
+  assert.equal(audit.ok, true, 'settled deal exports verdict audit');
+  assert.equal(audit.verification.ok, true, audit.verification.errors?.join('; '));
+  assert.equal(audit.verdictAudit.verdictReceipt.schema, 'logideal-verdict-receipt@1');
+  assert.ok(audit.verdictAudit.verdictReceipt.signer.role === 'verdict-signer');
+  assert.ok(Array.isArray(audit.verdictAudit.verdictReceipt.negativeRecord.unchecked));
+  assert.ok(!JSON.stringify(audit.verdictAudit).includes('apiKey'));
+
+  const tampered = JSON.parse(JSON.stringify(audit.verdictAudit.verdictReceipt));
+  tampered.verdict.outcome = tampered.verdict.outcome === 'release' ? 'refund' : 'release';
+  const bad = verifyVerdictChain({ inputCommit: audit.verdictAudit.inputCommit, verdictReceipt: tampered });
+  assert.equal(bad.ok, false, 'tampered verdict fails offline chain verification');
 }
 
 // ===== 14. v0.2.9 授权撤销工具：正常撤销 / 非授权方被拒 / 自撤被拒 / 缺 agent 被拒 =====

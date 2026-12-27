@@ -11,6 +11,15 @@ import {
   JUDGE_SYSTEM_PROMPT_VERSION, DRAFT_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_VERSION,
 } from './adjudicator.js';
 import { escrow } from './escrow.js';
+import {
+  listKeyCustodians, activeKeyCustodianName, setActiveKeyCustodian,
+  registerKeyCustodian, getKeyCustodian,
+} from './keycustody.js';
+import {
+  listAuthorityProviders, activeAuthorityProviderName, setActiveAuthorityProvider,
+  registerAuthorityProvider, loadAuthorityPlugin,
+} from './authority.js';
+import { verifyVerdictChain } from './verdict-audit.js';
 import { listCryptos, activeCryptoName, setActiveCrypto } from './crypto.js';
 import { listRails, getRail } from './rail.js';
 import { listTransports, effectiveTransportSettings, probeRelay } from './transports.js';
@@ -629,6 +638,10 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             dealId: parts[1],
             peerHint: 'POST /peers',
           });
+          const auditDeal = host.locate(parts[1]).find((c) => c.session.wallet.walletId === caller.wallet.walletId)?.deal;
+          if (proof && auditDeal?.verdictAudit?.inputCommit && auditDeal?.verdictAudit?.verdictReceipt) {
+            proof.verdictAudit = { inputCommit: auditDeal.verdictAudit.inputCommit, verdictReceipt: auditDeal.verdictAudit.verdictReceipt };
+          }
           return ok(res, { ok: true, proof, verification: verifyDealProof(proof) });
         } catch (e) {
           if (e?.status === 403) {
@@ -637,6 +650,22 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           }
           throw e;
         }
+      }
+      if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && parts[2] === 'verdict-audit') {
+        // 规格3：导出裁决前输入承诺 + 独立裁决收据（含 negativeRecord），第三方可离线复算整条链。
+        const copies = host.locate(parts[1]);
+        const auditDeal = copies.find((c) => c.session.wallet.walletId === (url.searchParams.get('wallet') || undefined))?.deal
+          ?? copies.find((c) => c.isHome)?.deal ?? copies[0]?.deal;
+        if (!auditDeal) { res.statusCode = 404; return res.end(JSON.stringify({ error: 'deal not found' })); }
+        if (!auditDeal.verdictAudit) {
+          return ok(res, { ok: true, verdictAudit: null, verification: { ok: false, errors: ['deal has no verdict audit (settled before this build)'] } });
+        }
+        const { inputCommit, verdictReceipt } = auditDeal.verdictAudit;
+        return ok(res, {
+          ok: true,
+          verdictAudit: { inputCommit, verdictReceipt },
+          verification: verifyVerdictChain({ inputCommit, verdictReceipt, deal: auditDeal }),
+        });
       }
       if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && parts[2] === 'download') {
         // D-20 取钱端点（D-23：party = 钱包 walletId）：settled 且下载者为 hero 钱包 → 解密的钱文件；
@@ -1518,6 +1547,29 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
       if (req.method === 'GET' && url.pathname === '/api') {
         return ok(res, apiIndex());
       }
+      if (req.method === 'GET' && url.pathname === '/plugins') {
+        return ok(res, {
+          ok: true,
+          keyCustodians: listKeyCustodians(),
+          activeKeyCustodian: activeKeyCustodianName(),
+          authorityProviders: listAuthorityProviders(),
+          activeAuthorityProvider: activeAuthorityProviderName(),
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/plugins') {
+        // 全可插拔：显式加载/切换托管或外部授权插件；不传插件文件时仅切换已注册实现。
+        const body = await readBody(req);
+        if (body.plugin) await loadAuthorityPlugin(body.plugin);
+        if (body.name) {
+          setActiveAuthorityProvider(body.name);
+          return ok(res, { ok: true, activeAuthorityProvider: activeAuthorityProviderName() });
+        }
+        if (body.keyCustodian) {
+          setActiveKeyCustodian(body.keyCustodian);
+          return ok(res, { ok: true, activeKeyCustodian: activeKeyCustodianName() });
+        }
+        return ok(res, { ok: true, keyCustodians: listKeyCustodians(), authorityProviders: listAuthorityProviders() });
+      }
       if (req.method === 'GET' && url.pathname === '/openapi.json') {
         return ok(res, openapiSpec());
       }
@@ -1543,6 +1595,10 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           } : null,
           reputation: host.reputation(), // 信誉统计：只计已核实（双签）且非测试记录
           adjudicators: ['mock', 'manual', ...(eff.aiKey ? ['ai'] : [])],
+          keyCustodians: listKeyCustodians(),
+          activeKeyCustodian: activeKeyCustodianName(),
+          authorityProviders: listAuthorityProviders(),
+          activeAuthorityProvider: activeAuthorityProviderName(),
           cryptos: listCryptos(), // T13 Step 3：设置页“加密方式”下拉只列已注册算法
           activeCrypto: activeCryptoName(),
           ocHooked: opencodeConfigHasLogideal(ocHome), // T11.7：全局 opencode 配置已含 logideal 条目（只读探测）
@@ -1653,9 +1709,9 @@ function apiIndex() {
       'GET /deals/:id/download?party=<wallet> (settled hero / failed client)',
     ],
     endpoints: [
-      'GET /health', 'GET /meta', 'GET /openapi.json', 'GET /rails',
+      'GET /health', 'GET /meta', 'GET /openapi.json', 'GET /rails', 'GET /plugins', 'POST /plugins',
       'GET /wallets', 'POST /wallets', 'PATCH /wallets/:id', 'POST /wallets/:id/delete', 'POST /wallets/:id/default', 'POST /onboarding',
-      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/deliver', 'POST /deals/:id/object', 'POST /deals/:id/auto-confirm', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/revoke-agent', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/receipt', 'GET /deals/:id/proof', 'GET /deals/:id/download',
+      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/deliver', 'POST /deals/:id/object', 'POST /deals/:id/auto-confirm', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/revoke-agent', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/receipt', 'GET /deals/:id/proof', 'GET /deals/:id/verdict-audit', 'GET /deals/:id/download',
       'POST /deals/:id/export {wallet,kind}', 'POST /deals/import {wallet,card} (supports revocation-card for cross-machine authority revocation)',
       'POST /deals/:id/task-code {wallet} (v0.2.6: arm deal + return one combined task code)',
       'POST /tasks/import {code,wallet?,waitSec?} (v0.2.6: pair + auto-align wallet + wait for deal)',

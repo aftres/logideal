@@ -11,6 +11,7 @@
 // + logideal_deal_receipt / logideal_verify_receipt（成交收据导出与离线校验，21 → 23）。
 // + logideal_deal_proof / logideal_verify_proof（全链路成交证明包导出与离线校验，23 → 25）。
 // + logideal_revoke_agent（v0.2.9：外部授权撤销信号送进履约侧，25 → 26）。
+// + logideal_verdict_audit（裁决前输入承诺 + 独立裁决收据 + negativeRecord 离线复算，26 → 27）。
 import { createInterface } from 'node:readline';
 import { statSync, accessSync, constants as fsConstants, mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve, join } from 'node:path';
@@ -24,6 +25,7 @@ import { importCoinPresignCard, makeCoinPresignCard, makePairCard, addPeerFromCa
 import { courierInvite, inviteLine, courierStatus, pullCards, pushCardToPeer } from './courier.js';
 import { exportDealReceipt, verifyDealReceipt } from './deal-receipt.js';
 import { exportDealProof, verifyDealProof } from './deal-proof.js';
+import { verifyVerdictChain } from './verdict-audit.js';
 import { createDealFileKey } from './deal-filekey.js';
 import { VERSION, PROTO_VERSION } from './version.js';
 
@@ -368,6 +370,18 @@ const TOOLS = [
         proof: { type: ['string', 'object'], description: 'Deal proof (JSON string or parsed object, required)' },
       },
       required: ['proof'],
+    },
+  },
+  {
+    name: 'logideal_verdict_audit',
+    description: 'Export the verdict audit chain for a settled quest: pre-adjudication input commitment (terms, evidence, model identity, optional execution receipt hash) plus an independent verdict receipt naming the verdict signer and a negativeRecord of what was not checked. Offline verification proves the recorded verdict is exactly what was rendered and unmodified; it does NOT prove the verdict is correct. No private keys or file plaintext.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Quest id' },
+        wallet: WALLET_PARAM,
+      },
+      required: ['id'],
     },
   },
   {
@@ -951,6 +965,20 @@ async function callTool(name, args, { host }) {
           ...result,
           ok: result.ok,
           ...(result.ok ? {} : { error: oneLine({ message: result.errors.join('; ') || 'invalid proof' }) }),
+        };
+      }
+      case 'logideal_verdict_audit': {
+        const id = requireId(args.id);
+        const copies = host.locate(id);
+        const d = copies.find((c) => c.session.wallet.walletId === (args.wallet || undefined))?.deal
+          ?? copies.find((c) => c.isHome)?.deal ?? copies[0]?.deal;
+        if (!d) throw new Error(`deal ${id} not found`);
+        if (!d.verdictAudit) return { ok: false, error: 'deal has no verdict audit (settled before this build)' };
+        const { inputCommit, verdictReceipt } = d.verdictAudit;
+        return {
+          ok: true,
+          verdictAudit: { inputCommit, verdictReceipt },
+          verification: verifyVerdictChain({ inputCommit, verdictReceipt, deal: d }),
         };
       }
       case 'logideal_revoke_agent': {

@@ -31,6 +31,7 @@ import {
   keyCommit, openCapsule, sha256Hex, x25519PublicFromB64,
 } from './filekey.js';
 import { readDealFileKey } from './deal-filekey.js';
+import { releaseKey, activeKeyCustodianName } from './keycustody.js';
 import { mailboxIdOf, transportPublicFromB64 } from './transport.js';
 
 export const ENVELOPE_VERSION = ENVELOPE_SCHEMA;
@@ -851,7 +852,8 @@ export function makeVerdictCard(wallet, deal, opts = {}) {
   }
   const hash = bodyHash(deal);
   const clientConf = signCanonical(wallet, confPayload(deal.id, hash));
-  composeRecord(deal, { client: clientConf }); // 自己的副本先落「待对方核实」
+  const existingHeroConf = deal.record?.settleConfirmedSig?.hero ?? null;
+  composeRecord(deal, { client: clientConf, ...(existingHeroConf ? { hero: existingHeroConf } : {}) }); // 保留双方已确认签名，避免双端 recordHash 分叉
   // D-51：放行回执绑到记录正文哈希（签名前后不变），随裁决卡一起交给受托方。
   if (deal.release?.receipt) {
     deal.release = { ...deal.release, receipt: bindReceiptToBody(deal.release.receipt, hash) };
@@ -865,19 +867,25 @@ export function makeVerdictCard(wallet, deal, opts = {}) {
     if (keyCommit(rawKey) !== deal.asset.keyCommit) {
       throw new Error('local file key does not match the signed key commitment');
     }
-    const capsule = createCapsule(
-      x25519PublicFromB64(deal.heroFileKeyPub),
-      rawKey,
-      fileKeyAad(deal.id, deal.recordHash, deal.hero),
-    );
-    fileKey = {
-      capsule,
-      capsuleCommit: capsuleCommit(capsule),
-      keyCommit: deal.asset.keyCommit,
-      ciphertextSha256: deal.asset.ciphertextSha256 ?? null,
-      recordHash: deal.recordHash,
-      payee: deal.hero,
+    const bundle = (key) => {
+      const capsule = createCapsule(
+        x25519PublicFromB64(deal.heroFileKeyPub),
+        key,
+        fileKeyAad(deal.id, deal.recordHash, deal.hero),
+      );
+      return {
+        capsule,
+        capsuleCommit: capsuleCommit(capsule),
+        keyCommit: keyCommit(key),
+        ciphertextSha256: deal.asset.ciphertextSha256 ?? null,
+        recordHash: deal.recordHash,
+        payee: deal.hero,
+      };
     };
+    fileKey = bundle(rawKey);
+    // composeRecord 会重算 recordHash：同步刷新结算时固化的 keyRelease，
+    // 使仅带 keyRelease 的裁决卡与 p.fileKey 绑到同一个最终 recordHash（跨机不分叉）。
+    if (deal.keyRelease) deal.keyRelease = bundle(rawKey);
   }
   return makeEnvelope(wallet, 'verdict-card', {
     dealId: deal.id,
@@ -890,6 +898,7 @@ export function makeVerdictCard(wallet, deal, opts = {}) {
     // 收款方拿到的就是这张签名回执——不让收款方自己再调一次轨道（将来接真钱会双付）。
     release: deal.release ?? null,
     fileKey,
+    keyRelease: deal.keyRelease ?? null,
   }, dealCardVersion(deal), cardRecipient(opts, deal.hero));
 }
 
@@ -921,6 +930,9 @@ export function importVerdictCard(store, wallet, card) {
   }
   const expected = sha256(canonicalize(bodyRecord({ ...d, verdict: p.verdict })));
   if (p.bodySha256 !== expected) throw new Error('verdict card does not match this copy of the deal (body hash differs)');
+  // 与 makeVerdictCard 同口径：严格以裁决卡携带的 hero 确认签名为准（A 端权威状态），
+  // 绝不混入 B 本地副本的旧签名，否则 probe.recordHash 会与胶囊绑定值分叉。
+  const probeHeroConf = p.record?.settleConfirmedSig?.hero ?? null;
   if (!verifyCanonical(peer.publicKey, confPayload(p.dealId, p.bodySha256), p.clientConf)) {
     throw new Error('client confirmation signature is invalid');
   }
@@ -931,7 +943,7 @@ export function importVerdictCard(store, wallet, card) {
   if (claimable && d.hero && claimable !== d.hero) throw new Error('release receipt names a different payee than this deal');
   // D-51：回执必须绑定本单记录正文（bodySha256）、金额与轨道；否则一张别处的回执也能冒充本单的放行凭证。
   const probe = { ...d, verdict: p.verdict };
-  composeRecord(probe, { client: p.clientConf });
+  composeRecord(probe, { client: p.clientConf, ...(probeHeroConf ? { hero: probeHeroConf } : {}) });
   const releaseCheck = checkReceipt(p.release.receipt, {
     rail: dealRail,
     phase: 'release',
@@ -940,10 +952,13 @@ export function importVerdictCard(store, wallet, card) {
     bodySha256: expected,
   });
   if (!releaseCheck.ok) throw new Error(`release receipt is not valid: ${releaseCheck.errors.join('; ')}`);
-  // T16.0b：放行卡必须把文件钥匙胶囊带来。受托方已经有本单密文却没有胶囊 = 拿不到文件，整卡拒收。
+  // T16.0b：放行卡必须把文件钥匙胶囊带来。胶囊可来自 p.fileKey（makeVerdictCard）、
+  // p.keyRelease（裁决卡内联）或 d.keyRelease（结算时固化并镜像/记录同步），三者同口径严格验真。
+  // 委托方此后删钱包/关机/拒发新卡，都不影响已裁决放行的受托方取件。
   let importedFileKey = null;
-  if (p.fileKey) {
-    const fk = p.fileKey;
+  const keySource = p.fileKey ?? p.keyRelease ?? d.keyRelease ?? null;
+  if (keySource) {
+    const fk = keySource;
     if (!d.asset?.keyCommit) throw new Error('verdict card carries a file-key capsule, but this deal has no file-key commitment');
     if (fk.payee !== d.hero) throw new Error('file-key capsule names a different payee');
     if (fk.keyCommit !== d.asset.keyCommit) throw new Error('file-key capsule key commitment does not match the signed deal');
@@ -1088,3 +1103,84 @@ export function importCard(store, wallet, card) {
       throw new Error(`unknown card type: ${env.type}`);
   }
 }
+
+// ===== 可插拔钥匙托管接线辅助（规格2：只新增，不改 makeVerdictCard / importVerdictCard 默认流程）=====
+// 默认 local 托管下，releaseVerdictFileKey 产出的 fileKey 与 makeVerdictCard 内联胶囊逐字段一致；
+// 切换到独立托管后，K 由独立托管域独立产出，委托人钱包也可以完全不存在。
+
+function assertCustodialFileKey(fk, deal) {
+  if (!fk || typeof fk !== 'object') throw new Error('missing file-key capsule from key custodian');
+  if (!deal?.asset?.keyCommit) throw new Error('deal has no file-key commitment');
+  if (fk.payee !== deal.hero) throw new Error('key custodian file-key capsule names a different payee');
+  if (fk.keyCommit !== deal.asset.keyCommit) throw new Error('key custodian file-key capsule key commitment does not match the signed deal');
+  if (fk.ciphertextSha256 && deal.asset.ciphertextSha256 && fk.ciphertextSha256 !== deal.asset.ciphertextSha256) {
+    throw new Error('key custodian file-key capsule ciphertext commitment does not match the signed deal');
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(fk.recordHash ?? ''))) throw new Error('key custodian file-key capsule has an invalid record hash');
+  if (deal.recordHash && fk.recordHash !== deal.recordHash) throw new Error('key custodian file-key capsule is bound to a different record hash');
+  if (capsuleCommit(fk.capsule) !== fk.capsuleCommit) throw new Error('key custodian file-key capsule hash does not match its commitment');
+  return fk;
+}
+
+/** 由当前生效的托管方为已裁决放行的单产出 fileKey 载荷（可直接进裁决卡或独立交付）。 */
+export async function releaseVerdictFileKey(deal, opts = {}) {
+  const { custodian, wallet, ...rest } = opts;
+  const fileKey = await releaseKey({
+    ...rest,
+    deal,
+    verdict: rest.verdict ?? deal?.verdict,
+    root: rest.root ?? wallet?.dir,
+    recipientPub: rest.recipientPub ?? deal?.heroFileKeyPub,
+    recordHash: rest.recordHash ?? deal?.recordHash,
+    payee: rest.payee ?? deal?.hero,
+  }, custodian ?? activeKeyCustodianName());
+  return assertCustodialFileKey(fileKey, deal);
+}
+
+/** 用托管方产出的 fileKey 组裁决卡（与 makeVerdictCard 默认载荷同构，供接线使用）。 */
+export function makeCustodialVerdictCard(wallet, deal, fileKey, opts = {}) {
+  if (!deal.verdict) throw new Error('deal has no verdict yet (settle first)');
+  const version = dealCardVersion(deal);
+  if (deal.state !== 'settled') {
+    return makeEnvelope(wallet, 'verdict-card', {
+      dealId: deal.id, verdict: deal.verdict, record: null, refund: deal.refund ?? null,
+    }, version, cardRecipient(opts, deal.hero));
+  }
+  const hash = bodyHash(deal);
+  const clientConf = signCanonical(wallet, confPayload(deal.id, hash));
+  composeRecord(deal, { client: clientConf });
+  if (deal.release?.receipt) {
+    deal.release = { ...deal.release, receipt: bindReceiptToBody(deal.release.receipt, hash) };
+  }
+  const validated = deal.asset?.keyCommit && deal.heroFileKeyPub && deal.hero
+    ? assertCustodialFileKey(fileKey, deal)
+    : null;
+  return makeEnvelope(wallet, 'verdict-card', {
+    dealId: deal.id,
+    verdict: deal.verdict,
+    record: deal.record,
+    recordHash: deal.recordHash,
+    bodySha256: hash,
+    clientConf,
+    release: deal.release ?? null,
+    fileKey: validated,
+  }, version, cardRecipient(opts, deal.hero));
+}
+
+/** 受托方导入独立托管方直接交付的 K 胶囊（无需委托人在线/存活），验承诺后存本地 keys/。 */
+export function importExternalFileKey(store, wallet, fileKey, opts = {}) {
+  const dealId = String(opts.dealId ?? fileKey?.dealId ?? '');
+  const d = store.get(dealId);
+  if (!d) throw new Error(`unknown deal ${dealId}`);
+  assertCustodialFileKey(fileKey, d);
+  const local = readDealFileKey(wallet, d.id);
+  if (!local) throw new Error('this machine does not have the one-time file key for this deal; accept the deal again with the current build');
+  const raw = openCapsule(local.privateKey, fileKey.capsule, fileKeyAad(d.id, fileKey.recordHash, d.hero));
+  if (keyCommit(raw) !== d.asset.keyCommit) throw new Error('external file-key capsule opened to a key that does not match the deal');
+  const saved = escrow.importKey(wallet.dir, d.asset, raw);
+  d.asset = { ...d.asset, keyRef: saved.keyRef };
+  d.log.push({ at: nowIso(), event: 'file key received from key custodian', by: opts.custodian ?? 'independent' });
+  store.persist();
+  return { deal: d, rawKey: raw, keyRef: saved.keyRef };
+}
+

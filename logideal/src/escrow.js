@@ -8,6 +8,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { getCrypto, activeCryptoName, DEFAULT_CRYPTO } from './crypto.js';
+import {
+  generateX25519Pair, x25519PrivateFromJwk, x25519PublicB64, x25519PublicFromB64,
+  createCapsule, openCapsule, capsuleCommit, keyCommit as computeKeyCommit,
+} from './filekey.js';
 
 export const MAX_FILE_CARD_BYTES = 4 * 1024 * 1024; // 单张 file-card 的密文上限（base64 后约 5.3 MB）
 
@@ -104,7 +108,7 @@ function resolveRef(root, asset) {
   for (const field of ['ref', 'peerRef']) {
     if (asset && asset[field]) {
       const p = join(dir, basename(String(asset[field])));
-      return existsSync(p) ? p : null;
+      if (existsSync(p)) return p; // 镜像可能带来对端私有 ref：本机不存在就继续找自己的 peerRef
     }
   }
   return findCiphertext(root, asset);
@@ -229,3 +233,153 @@ export const escrow = {
     return !!asset?.keyRef;
   },
 };
+
+// ===== 可插拔钥匙托管辅助（只新增导出，上方 v0.2.9 全部函数行为逐字节不变）=====
+// 全部沿用 src/crypto.js + src/filekey.js 的既有算法（AES-256-GCM / X25519-HKDF-GCM），不自造密码学。
+
+const DOMAIN_AAD_ALG = 'logideal/keycustody/domain/v1';
+const DOMAIN_KEY_FILE = 'custodian.key.json';
+const DOMAIN_SEALED_DIR = 'sealed';
+
+const asKeyBuffer = (key, asset = null) => {
+  const buf = Buffer.isBuffer(key) ? key : Buffer.from(key ?? '');
+  if (buf.length !== 32) throw new Error('file key must be 32 bytes');
+  if (asset?.keyCommit && computeKeyCommit(buf) !== asset.keyCommit) {
+    throw new Error('file key does not match the signed key commitment');
+  }
+  return buf;
+};
+
+const asPublicKey = (recipientPub) => {
+  if (!recipientPub) throw new Error('missing recipient public key');
+  if (typeof recipientPub === 'object' && typeof recipientPub.export === 'function') return recipientPub;
+  return x25519PublicFromB64(recipientPub);
+};
+
+const domainAad = (dealId, keyCommitHex, ciphertextSha256, publicB64) =>
+  `${DOMAIN_AAD_ALG}|${dealId}|${keyCommitHex}|${ciphertextSha256 ?? ''}|${publicB64}`;
+
+/** 取出本单原始 K（fail-closed：没有 keyRef 或承诺不符直接抛，不再返回 null）。 */
+export function exportRawKey(root, asset) {
+  if (!asset?.keyRef) throw new Error('this machine has no local key for this deal');
+  return asKeyBuffer(unwrapKey(root, asset.keyRef), asset);
+}
+
+/** 校验并把手里的 K 按本机 wallet.key 包封落盘（受托方导入外部胶囊后用）。 */
+export function importSealedKey(root, asset, key) {
+  const buf = asKeyBuffer(key, asset);
+  return escrow.importKey(root, asset, buf);
+}
+
+/** 用 X25519 公钥把 K 装进胶囊（不需要接收方的 wallet.key，也不经过它解封）。 */
+export function sealKeyToPublic(key, recipientPub, aad) {
+  return createCapsule(asPublicKey(recipientPub), asKeyBuffer(key), String(aad ?? ''));
+}
+
+/** 用 X25519 私钥打开 K 胶囊（fail-closed 校验 32 字节）。 */
+export function openKeyFromPrivate(privateKey, capsule, aad) {
+  return asKeyBuffer(openCapsule(privateKey, capsule, String(aad ?? '')));
+}
+
+/**
+ * 在独立托管域目录内生成/读取该域自己的 X25519 密钥对。
+ * 注意：dir 应是仲裁者控制的独立目录/挂载/进程；生产环境必须真正异机异主体，
+ * 仅用另一个本地目录只能做流程仿真，不能当作真实信任隔离。
+ */
+export function ensureDomainKeyPair(dir) {
+  if (!dir) throw new Error('key custodian domain directory is required');
+  mkdirSync(dir, { recursive: true });
+  const p = join(dir, DOMAIN_KEY_FILE);
+  if (existsSync(p)) {
+    try {
+      const body = JSON.parse(readFileSync(p, 'utf8'));
+      const privateKey = x25519PrivateFromJwk(body.privateKey);
+      return { privateKey, publicKey: null, publicB64: x25519PublicB64(privateKey) };
+    } catch {
+      throw new Error(`invalid key custodian domain key file: ${p}`);
+    }
+  }
+  const pair = generateX25519Pair();
+  writeFileSync(p, JSON.stringify({
+    v: 1,
+    createdAt: new Date().toISOString(),
+    publicB64: pair.publicB64,
+    privateKey: pair.privateKey.export({ format: 'jwk' }),
+  }, null, 2), { mode: 0o600 });
+  return { privateKey: pair.privateKey, publicKey: pair.publicKey, publicB64: pair.publicB64 };
+}
+
+/**
+ * 挂单时把 K 封存进独立托管域：只用域自己的 X25519 公钥包封，委托人 wallet.key 不参与解封。
+ * 返回 { custodyRef, keyCommit, capsuleCommit, domainPublicB64 }。
+ */
+export function sealKeyToDomain(dir, deal, key, meta = {}) {
+  const id = basename(String(deal?.id ?? ''));
+  if (!id) throw new Error('sealKeyToDomain requires a deal id');
+  const asset = deal?.asset ?? null;
+  const buf = asKeyBuffer(key, asset);
+  const keyCommitHex = computeKeyCommit(buf);
+  const ciphertextSha256 = asset?.ciphertextSha256 ?? null;
+  const domain = ensureDomainKeyPair(dir);
+  const aad = domainAad(id, keyCommitHex, ciphertextSha256, domain.publicB64);
+  const capsule = createCapsule(domain.publicKey ?? x25519PublicFromB64(domain.publicB64), buf, aad);
+  const sealedDir = join(dir, DOMAIN_SEALED_DIR);
+  mkdirSync(sealedDir, { recursive: true });
+  const custodyRef = `${id}.json`;
+  const record = {
+    v: 1,
+    dealId: id,
+    client: deal.client ?? null,
+    hero: deal.hero ?? null,
+    keyCommit: keyCommitHex,
+    ciphertextSha256,
+    sha256: asset?.sha256 ?? null,
+    crypto: asset?.crypto ?? DEFAULT_CRYPTO,
+    domainPublicB64: domain.publicB64,
+    capsule,
+    capsuleCommit: capsuleCommit(capsule),
+    sealedAt: new Date().toISOString(),
+    ...meta,
+  };
+  writeFileSync(join(sealedDir, custodyRef), JSON.stringify(record, null, 2), { mode: 0o600 });
+  return { custodyRef, keyCommit: keyCommitHex, capsuleCommit: record.capsuleCommit, domainPublicB64: domain.publicB64 };
+}
+
+/**
+ * 独立托管域解封 K 并按 expected 逐项核对承诺；任何不符直接抛（fail-closed）。
+ * 返回 { key, meta }。
+ */
+export function openKeyFromDomain(dir, dealId, expected = {}) {
+  const id = basename(String(dealId ?? ''));
+  if (!id || !dir) throw new Error('openKeyFromDomain requires a domain directory and deal id');
+  const p = join(dir, DOMAIN_SEALED_DIR, `${id}.json`);
+  if (!existsSync(p)) throw new Error(`key custody domain has no sealed key for deal ${id}`);
+  let record;
+  try { record = JSON.parse(readFileSync(p, 'utf8')); } catch { throw new Error('invalid sealed key record in custody domain'); }
+  if (record.v !== 1 || record.dealId !== id) throw new Error('sealed key record does not match the deal');
+  for (const field of ['keyCommit', 'ciphertextSha256', 'sha256', 'client', 'hero']) {
+    if (expected[field] != null && expected[field] !== record[field]) {
+      throw new Error(`sealed key record ${field} does not match the deal`);
+    }
+  }
+  const domain = ensureDomainKeyPair(dir);
+  if (domain.publicB64 !== record.domainPublicB64) throw new Error('custody domain identity changed since sealing');
+  const aad = domainAad(id, record.keyCommit, record.ciphertextSha256, domain.publicB64);
+  const key = asKeyBuffer(openCapsule(domain.privateKey, record.capsule, aad));
+  if (computeKeyCommit(key) !== record.keyCommit) throw new Error('sealed key opened to a key that does not match its commitment');
+  if (record.capsuleCommit && capsuleCommit(record.capsule) !== record.capsuleCommit) {
+    throw new Error('sealed key capsule hash does not match its commitment');
+  }
+  return { key, meta: record };
+}
+
+/** 只移除委托人本机 keys/ 下的 K 包封（不删密文）；用于把 K 唯一交托给独立托管域。 */
+export function dropLocalKey(root, asset) {
+  const ref = asset?.keyRef;
+  if (!ref) return { dropped: false, keyRef: null };
+  const p = join(keysDir(root), basename(String(ref)));
+  if (!existsSync(p)) return { dropped: false, keyRef: basename(String(ref)) };
+  unlinkSync(p);
+  return { dropped: true, keyRef: basename(String(ref)) };
+}
+

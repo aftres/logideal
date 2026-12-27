@@ -1,6 +1,15 @@
 // LogiDeal v0.1 — public exports（模块化：任何模块可独立 import，供 opencode/Agent 复用）
 export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationAllowed, checkAuthorityRevocationPolicy, checkAuthorityRevocationEntry, authorityRevocationGateScope, authorityRevocationPayload, verifyAuthorityRevocationSignature, REVOCATION_CLOCK_SKEW_MS, syncMirrors, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
-export { escrow, loadOrCreateWalletKey } from './escrow.js';
+export {
+  escrow, loadOrCreateWalletKey,
+  exportRawKey, importSealedKey, sealKeyToPublic, openKeyFromPrivate,
+  ensureDomainKeyPair, sealKeyToDomain, openKeyFromDomain, dropLocalKey,
+} from './escrow.js';
+export {
+  KEY_CUSTODY_CONTRACT_VERSION, DEFAULT_KEY_CUSTODIAN,
+  registerKeyCustodian, getKeyCustodian, listKeyCustodians,
+  setActiveKeyCustodian, activeKeyCustodianName, sealKey, releaseKey,
+} from './keycustody.js';
 export {
   DEFAULT_CRYPTO, registerCrypto, getCrypto, listCryptos, setActiveCrypto, activeCryptoName,
 } from './crypto.js';
@@ -13,7 +22,19 @@ export {
   OpenAICompatibleAdjudicator, registerAdjudicatorFromEnv, exportDealFile,
   callOpenAICompatible, readLocalConfig, effectiveAiSettings, ensureAiAdjudicator,
   AML_SYSTEM_PROMPT, AML_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_SHA256,
+  adjudicatorIdentityOf,
 } from './adjudicator.js';
+export {
+  VERDICT_INPUT_COMMIT_SCHEMA, VERDICT_RECEIPT_SCHEMA, NEGATIVE_RECORD_SCHEMA,
+  VERDICT_AUDIT_SEMANTICS, DEFAULT_NEGATIVE_ITEMS,
+  dealVerdictInput, normalizeAdjudicatorIdentity, commitVerdictInput,
+  buildVerdictReceipt, verifyVerdictChain,
+} from './verdict-audit.js';
+export {
+  registerAuthorityProvider, getAuthorityProvider, listAuthorityProviders,
+  setActiveAuthorityProvider, activeAuthorityProviderName, checkAuthority,
+  isAuthorityBlocked, describeAuthorityResult, loadAuthorityPlugin, AUTHORITY_STATUSES,
+} from './authority.js';
 export { startApi } from './api.js';
 export {
   registerRail, getRail, listRails, railLock, railRelease, railRefund,
@@ -38,6 +59,7 @@ export {
 } from './deal-receipt.js';
 export {
   DEAL_PROOF_SCHEMA, makeDealProof, verifyDealProof, exportDealProof,
+  attachVerdictAudit, verifyVerdictAudit,
 } from './deal-proof.js';
 export {
   makePairCard, addPeerFromCard, listPeers, readPeers,
@@ -46,6 +68,7 @@ export {
   makeObjectionCard, importObjectionCard, makeVerdictCard, importVerdictCard,
   makeConfirmCard, importConfirmCard, makeCoinPresignCard, importCoinPresignCard, composeRecord, bodyHash,
   makeFileCard, importFileCard, makeRevocationCard, importRevocationCard, importCard,
+  releaseVerdictFileKey, makeCustodialVerdictCard, importExternalFileKey,
   CARD_TYPES, ENVELOPE_VERSION, signCanonical, verifyCanonical, publicKeyB64, walletIdOfPublicKeyB64,
 } from './peer.js';
 export {

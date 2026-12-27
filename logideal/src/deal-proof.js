@@ -23,6 +23,7 @@ import { publicKeyB64, publicKeyFromB64, readPeers } from './peer.js';
 import { verifyWithKey } from './wallet.js';
 import { canonicalize } from './canonical.js';
 import { sameValue } from './value.js';
+import { verifyVerdictChain } from './verdict-audit.js';
 
 export const DEAL_PROOF_SCHEMA = 'logideal-deal-proof@1';
 
@@ -583,4 +584,22 @@ export function verifyDealProof(input) {
     result.ok = false;
     return result;
   }
+}
+
+// ===== 裁决审计挂接（只新增导出；不改 DEAL_PROOF_SCHEMA / exportDealProof / verifyDealProof）=====
+// 把裁决前输入 commit 与独立裁决收据作为附加字段挂到证明包旁，第三方可离线复算裁决链。
+export function attachVerdictAudit(proof, { inputCommit, verdictReceipt }) {
+  const base = typeof proof === 'string' ? JSON.parse(proof) : proof;
+  if (!base || typeof base !== 'object' || Array.isArray(base)) throw new Error('proof must be a JSON object');
+  return { ...base, verdictAudit: { inputCommit, verdictReceipt } };
+}
+
+// 接受挂接后的证明包或 verdictAudit 对象本身；语义同 verifyVerdictChain。
+export function verifyVerdictAudit(input, deal = null) {
+  const audit = input?.verdictAudit ?? input;
+  return verifyVerdictChain({
+    inputCommit: audit?.inputCommit,
+    verdictReceipt: audit?.verdictReceipt,
+    deal,
+  });
 }

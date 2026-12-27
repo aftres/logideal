@@ -251,3 +251,20 @@ export function exportDealFile(store, deal, dir = 'protocols') {
   writeFileSync(path, JSON.stringify(deal, null, 2));
   return path;
 }
+
+// ===== 裁决可审计辅助（只新增导出；不改任何现有提示词、类行为与注册逻辑）=====
+// 从裁决器实例提取确定性身份/版本/提示词哈希；绝不把 apiKey 等秘密写进承诺或收据。
+export function adjudicatorIdentityOf(adjudicator, label = 'unknown') {
+  const ctor = adjudicator?.constructor?.name;
+  const out = {
+    label: String(label ?? 'unknown'),
+    kind: typeof ctor === 'string' && ctor ? ctor : 'object',
+    judgePromptVersion: JUDGE_SYSTEM_PROMPT_VERSION,
+    judgePromptSha256: JUDGE_SYSTEM_PROMPT_SHA256,
+    amlPromptVersion: AML_SYSTEM_PROMPT_VERSION,
+    amlPromptSha256: AML_SYSTEM_PROMPT_SHA256,
+  };
+  if (typeof adjudicator?.model === 'string' && adjudicator.model) out.model = adjudicator.model;
+  if (typeof adjudicator?.baseUrl === 'string' && adjudicator.baseUrl) out.baseUrl = adjudicator.baseUrl;
+  return out;
+}
