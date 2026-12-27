@@ -49,6 +49,7 @@
     },
     "Z-1-auditable-verdict-chain": {
       "description": "Pre-verdict input commit + independent verdict receipt + negativeRecord + optional AER-1 evidence (unverified locally) + offline recomputation. Proves recorded verdict was rendered unchanged, not that it is correct.",
+      "formNote": "executionReceiptCommit 5d125d59... is produced when aer1Receipt is passed through the AER-1 plugin's normalizeAer1Receipt before commitVerdictInput. Feeding the raw aer1Receipt object directly to commitVerdictInput (core clones objects untouched; normalization is the plugin's step) yields a7486cc0450f4f2b897b56455db4bf9dc5f71ec4b014448f8c937f55acb9eb8d instead. Both are valid forms; use the plugin-normalized form to reproduce the published value.",
       "input": {
         "deal": {
           "id": "deal-joint-2026-12-28",
