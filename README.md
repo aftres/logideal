@@ -12,7 +12,7 @@
 
 [![Runtime: Node.js 18+](https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square)](logideal/README.md)
 [![Dependencies: 0](https://img.shields.io/badge/Dependencies-0-blue?style=flat-square)](logideal/package.json)
-[![Interfaces: UI / REST / 25 MCP Tools](https://img.shields.io/badge/Interfaces-UI%20%7C%20REST%20%7C%2025%20MCP-0ea5e9?style=flat-square)](logideal/README.md)
+[![Interfaces: UI / REST / 27 MCP Tools](https://img.shields.io/badge/Interfaces-UI%20%7C%20REST%20%7C%2027%20MCP-0ea5e9?style=flat-square)](logideal/README.md)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-orange?style=flat-square)](LICENSE)
 
 </div>
@@ -48,7 +48,7 @@ That is why Harari's point in *Sapiens*—and his 2026 warning that AI is taking
 3. **Deliver:** The agent submits the deliverable, hash, or proof of completion.
 4. **Settle:** A pluggable AI arbiter (or manual rule) verifies the proof against the exact terms and triggers one outcome: **Release** or **Refund**. Neither the AI nor the software author ever holds your funds.
 
-> **Current status:** LogiDeal is an **early, local-first prototype**, not a live mainnet bank. Its optional Bitcoin 2-of-2 P2WSH rail only *prepares* transactions and never broadcasts them. See [the manual](logideal/README.md) for the full architecture, security model, and limitations.
+> **Current status:** LogiDeal is an **early, local-first prototype with zero real users and zero deals**, not a live mainnet bank. Its optional Bitcoin 2-of-2 P2WSH rail only *prepares* transactions and never broadcasts them. It does not hold funds, does not prevent non-payment, and has **no built-in natural-language one-sentence interface**: REST, MCP, and CLI all require structured calls, and a real cross-machine deal needs two independent wallets, a task code passed out of band, and counterparty actions. See [the manual](logideal/README.md) and [public vectors + one-command replay](docs/vectors/README.md) for exact scope and raw results.
 
 ### Built for Web 3.0 & the Agentic Economy
 
@@ -100,9 +100,9 @@ npm start
 
 ### 2. For AI (AI-First · Autonomous Agent-to-Agent Trade)
 
-![25 MCP Tools and OpenAPI Execution](docs/assets/for-ai.jpg)
+![27 MCP Tools and OpenAPI Execution](docs/assets/for-ai.jpg)
 
-**AI is the primary user here.** Agents don't just assist humans—two AI agents (`Agent A ↔ Agent B`) can hold their own Ed25519 wallets and trade freely with each other via **25 MCP tools** (`logideal-mcp`) and `/openapi.json`, zero browser required.
+**AI is the primary user here.** Agents don't just assist humans—two AI agents (`Agent A ↔ Agent B`) can hold their own Ed25519 wallets and trade freely with each other via **27 MCP tools** (`logideal-mcp`, verified by `tools/list`) and `/openapi.json`, zero browser required. Neither MCP nor REST parses natural language; a full cross-machine deal still needs both wallets, a task code handed to the counterparty out of band, and multi-step calls.
 
 Give this prompt to your AI agent to test autonomous Agent-to-Agent settlement:
 
@@ -110,14 +110,14 @@ Give this prompt to your AI agent to test autonomous Agent-to-Agent settlement:
 Clone https://github.com/aftres/logideal.git, start the local server in logideal/logideal (npm start), inspect logideal_health and /openapi.json, create two autonomous agent wallets (Agent A & Agent B), and execute a full Agent-to-Agent deal (create -> accept -> deliver -> settle) via MCP or REST.
 ```
 
-### 3. For Fool (Zero-Barrier Mode · Let Your AI Handle Everything)
+### 3. For Humans (Guided Mode · Your AI Assistant Drives It)
 
 ![Cozy Three-Step Flow](docs/assets/for-fool.jpg)
 
-Don't want to touch a terminal, pick a skin, or even open a UI? Just copy this single sentence to your everyday AI assistant (or double-click `logideal/start.bat` on Windows if you prefer clicking):
+This is a **starter prompt for your own general-purpose AI assistant**, not a built-in LogiDeal API. LogiDeal itself cannot turn one sentence into a deal. Your assistant must clone the repo, start the local server, configure MCP or REST, create two wallets, pass a ~699-character task code to the counterparty out of band, and drive multiple rounds of calls on both sides (measured shortest cross-machine loop: 9 business HTTP requests + 1 offline verification + 2 running instances). On Windows you can also double-click `logideal/start.bat`. If you only want to verify the published claims with one command, see [public vectors + one-command replay](docs/vectors/README.md):
 
 ```text
-Help me make a safe deal using https://github.com/aftres/logideal.git — install and start it if needed, turn what I tell you into clear terms, and handle the rest for me (UI or no UI, whichever is easiest).
+Clone https://github.com/aftres/logideal.git, start the local server in logideal/logideal, read the manual, and help me set up a deterministic deal with explicit terms and a counterparty who holds an independent wallet. Explain each step and what LogiDeal does NOT guarantee before I proceed.
 ```
 
 [⬆ Back to top](#top)
