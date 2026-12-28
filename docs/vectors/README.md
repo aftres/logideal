@@ -14,6 +14,10 @@ All files here are fixed inputs or verbatim raw outputs. No private keys, no cip
 | `revoked-agent-delivery-2026-12-29.json` | T-3: revoked agent attempting delivery is blocked, and revoking agent authority does not cancel the two-party deal |
 | `aer1-corpus-replay-2026-12-29.txt` | Raw replay of Brennan Zambo's AER-1 public corpus (144 vectors / 147 checks, official Node and Python runners CONFORMANCE OK; our narrow evidence plugin is fail-closed and is not an AER-1 implementation) |
 | `aps-conformance-suite-replay-2026-12-29.txt` | Raw replay of the APS public conformance suite at `51dfad1` (13 files, 97 vectors, 93 passed, 0 failed, 4 corpus-declared skips; Mode A reproduction of the official runner, not an APS implementation claim) |
+| `c4-cross-chain-revocation-boundary.json` | C-4 cross-chain revocation boundary vector by Brennan Zambo, raw bytes from gist `635e4481`, SHA-256 `9efc7c9b…c0834` |
+| `c4-replay.mjs` | C-4 replay harness (control + denial), zero dependencies beyond repo core |
+| `c4-replay-result-2026-12-29.json` | Raw C-4 control/denial output on main `b82ee38` (SHA-256 `d99ed2b5…8881`) |
+| `c4-cross-chain-revocation-replay-2026-12-29.md` | C-4 public replay record: committed values, control/denial findings, item-by-item check against gist expectations, limitations |
 
 ## Rerun commands
 
@@ -54,6 +58,13 @@ C-3 | 8a443cddca3eefc4e5f3eac5616fc967429c9978e1aaf1d52abb34695a2181dc | ok=fals
 
 Expected values are deliberately not embedded in the command; see `public-challenge-2026-12-29-results.txt` for the raw two-build comparison.
 - AER-1 and APS corpora: exact download URLs, pins, commands and verbatim output digests are in their respective replay records.
+
+- C-4 cross-chain revocation boundary (one command from repository root, raw bytes unmodified):
+
+```bash
+node docs/vectors/c4-replay.mjs docs/vectors/c4-cross-chain-revocation-boundary.json
+```
+
 
 ## Scope
 

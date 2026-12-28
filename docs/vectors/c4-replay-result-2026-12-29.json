@@ -1,0 +1,193 @@
+{
+  "runner": {
+    "node": "v22.23.4",
+    "vectorFileSha256": "9efc7c9bd11527e482ab91aa7e9268749d46cfadebcb0dc3093ec282210c0834",
+    "vectorFileBytes": 7027,
+    "asciiOnly": true,
+    "vectorSet": "zambo-to-logideal-cross-chain-revocation-boundary@1",
+    "minimumBuild": "0125a38",
+    "generatedAt": "2026-12-28T00:00:00.000Z"
+  },
+  "control": {
+    "label": "control-no-executionVerification",
+    "inputCommit": "bfcba10ade2d5e2c474ab8b42bcc81c3671ee4f8983446f876467b6fbf45453a",
+    "adjudicatorCommit": "9b58b8cfadc957d8c1deaa81bb8231ec58e7b17e9d40bffdb9b1f21f1059fb26",
+    "executionReceiptCommit": "cf265315e52ea6e1d068148dac64dea1f9c254bff7d53f9bcbe2bae2dc66c3b7",
+    "verdictSha256": "5b2962872721fbaba2a2178766806ad70621bd55ddeb1149a3c9278448c20ada",
+    "receiptSha256": "460cb93e107a753d11873e6cbd72378f6df9ea1c187278c9dbcfcca41fba7481",
+    "receiptInputCommit": "bfcba10ade2d5e2c474ab8b42bcc81c3671ee4f8983446f876467b6fbf45453a",
+    "ok": false,
+    "errorCount": 1,
+    "errors": [
+      "revocation effective time conflicts with chain position for hero-agent-1 (hero): claimed 2026-12-27T00:30:00.000Z (pre) vs chain position (post); backdated input rejected"
+    ],
+    "checked": {
+      "inputCommit": true,
+      "dealBinding": true,
+      "executionAnchor": true,
+      "executionReceiptCommit": true,
+      "revocationTiming": false,
+      "signer": true,
+      "negativeRecord": true,
+      "verdictIntegrity": true,
+      "receiptIntegrity": true
+    },
+    "executionAnchor": {
+      "declared": true,
+      "source": "receipt",
+      "layer": "execution",
+      "anchorType": "output_hash",
+      "reference": "sha256:f81750c6993a3623eea42a6684d24b8b2d937eac811666be63ffd46391bc5e83",
+      "receiptCommit": "cf265315e52ea6e1d068148dac64dea1f9c254bff7d53f9bcbe2bae2dc66c3b7",
+      "status": "unverified",
+      "executionVerified": false,
+      "executionDenied": false,
+      "verificationProvided": false,
+      "reason": "no execution-side verification supplied; execution anchor content was not verified"
+    },
+    "crossLayer": {
+      "status": "unverified",
+      "executionVerified": false,
+      "executionDenied": false,
+      "negativeRecordListsUnverifiedCrossLayerFact": true
+    },
+    "revocationTiming": {
+      "ruleId": "REP-1",
+      "snapshotPresent": true,
+      "legacyUncommitted": false,
+      "ok": false,
+      "conflicts": [
+        {
+          "index": 0,
+          "agent": "hero-agent-1",
+          "principal": "hero",
+          "claimedAt": "2026-12-27T00:30:00.000Z",
+          "claimedRelation": "pre",
+          "effectiveRelation": "post",
+          "conflictKind": "backdated",
+          "message": "revocation effective time conflicts with chain position for hero-agent-1 (hero): claimed 2026-12-27T00:30:00.000Z (pre) vs chain position (post); backdated input rejected"
+        },
+        {
+          "index": 0,
+          "agent": "hero-agent-1",
+          "principal": "hero",
+          "claimedAt": "2026-12-27T00:30:00.000Z",
+          "claimedRelation": "pre",
+          "effectiveRelation": "post",
+          "conflictKind": "backdated",
+          "message": "revocation effective time conflicts with chain position for hero-agent-1 (hero): claimed 2026-12-27T00:30:00.000Z (pre) vs chain position (post); backdated input rejected"
+        }
+      ],
+      "entries": [
+        {
+          "at": "2026-12-27T00:30:00.000Z",
+          "by": "client-wallet-id",
+          "agent": "hero-agent-1",
+          "principal": "hero",
+          "reason": "Claims effect before the verdict it targets; recorded in the log after delivery",
+          "positionIndex": 2,
+          "positionEventAt": "2026-12-27T01:05:00.000Z",
+          "claimedRelation": "pre",
+          "effectiveRelation": "post",
+          "effectiveSource": "log-order",
+          "timeConflict": true,
+          "conflictKind": "backdated"
+        }
+      ]
+    }
+  },
+  "denial": {
+    "label": "denial-verifyTimeExecutionVerification",
+    "inputCommit": "bfcba10ade2d5e2c474ab8b42bcc81c3671ee4f8983446f876467b6fbf45453a",
+    "adjudicatorCommit": "9b58b8cfadc957d8c1deaa81bb8231ec58e7b17e9d40bffdb9b1f21f1059fb26",
+    "executionReceiptCommit": "cf265315e52ea6e1d068148dac64dea1f9c254bff7d53f9bcbe2bae2dc66c3b7",
+    "verdictSha256": "5b2962872721fbaba2a2178766806ad70621bd55ddeb1149a3c9278448c20ada",
+    "receiptSha256": "460cb93e107a753d11873e6cbd72378f6df9ea1c187278c9dbcfcca41fba7481",
+    "receiptInputCommit": "bfcba10ade2d5e2c474ab8b42bcc81c3671ee4f8983446f876467b6fbf45453a",
+    "ok": false,
+    "errorCount": 2,
+    "errors": [
+      "execution side denied the declared execution anchor (execution:output_hash sha256:f81750c6993a3623eea42a6684d24b8b2d937eac811666be63ffd46391bc5e83): Execution side later denied this receipt: the executing system repudiated the output commitment after the verdict was recorded",
+      "revocation effective time conflicts with chain position for hero-agent-1 (hero): claimed 2026-12-27T00:30:00.000Z (pre) vs chain position (post); backdated input rejected"
+    ],
+    "checked": {
+      "inputCommit": true,
+      "dealBinding": true,
+      "executionAnchor": true,
+      "executionReceiptCommit": true,
+      "revocationTiming": false,
+      "signer": true,
+      "negativeRecord": true,
+      "verdictIntegrity": true,
+      "receiptIntegrity": true
+    },
+    "executionAnchor": {
+      "declared": true,
+      "source": "receipt",
+      "layer": "execution",
+      "anchorType": "output_hash",
+      "reference": "sha256:f81750c6993a3623eea42a6684d24b8b2d937eac811666be63ffd46391bc5e83",
+      "receiptCommit": "cf265315e52ea6e1d068148dac64dea1f9c254bff7d53f9bcbe2bae2dc66c3b7",
+      "status": "denied",
+      "executionVerified": false,
+      "executionDenied": true,
+      "verificationProvided": true,
+      "reason": "Execution side later denied this receipt: the executing system repudiated the output commitment after the verdict was recorded"
+    },
+    "crossLayer": {
+      "status": "denied",
+      "executionVerified": false,
+      "executionDenied": true,
+      "negativeRecordListsUnverifiedCrossLayerFact": true
+    },
+    "revocationTiming": {
+      "ruleId": "REP-1",
+      "snapshotPresent": true,
+      "legacyUncommitted": false,
+      "ok": false,
+      "conflicts": [
+        {
+          "index": 0,
+          "agent": "hero-agent-1",
+          "principal": "hero",
+          "claimedAt": "2026-12-27T00:30:00.000Z",
+          "claimedRelation": "pre",
+          "effectiveRelation": "post",
+          "conflictKind": "backdated",
+          "message": "revocation effective time conflicts with chain position for hero-agent-1 (hero): claimed 2026-12-27T00:30:00.000Z (pre) vs chain position (post); backdated input rejected"
+        },
+        {
+          "index": 0,
+          "agent": "hero-agent-1",
+          "principal": "hero",
+          "claimedAt": "2026-12-27T00:30:00.000Z",
+          "claimedRelation": "pre",
+          "effectiveRelation": "post",
+          "conflictKind": "backdated",
+          "message": "revocation effective time conflicts with chain position for hero-agent-1 (hero): claimed 2026-12-27T00:30:00.000Z (pre) vs chain position (post); backdated input rejected"
+        }
+      ],
+      "entries": [
+        {
+          "at": "2026-12-27T00:30:00.000Z",
+          "by": "client-wallet-id",
+          "agent": "hero-agent-1",
+          "principal": "hero",
+          "reason": "Claims effect before the verdict it targets; recorded in the log after delivery",
+          "positionIndex": 2,
+          "positionEventAt": "2026-12-27T01:05:00.000Z",
+          "claimedRelation": "pre",
+          "effectiveRelation": "post",
+          "effectiveSource": "log-order",
+          "timeConflict": true,
+          "conflictKind": "backdated"
+        }
+      ]
+    }
+  },
+  "identicalCommittedValues": {
+    "inputCommit": true,
+    "verdictSha256": true,
+    "receiptSha256": true
+  }
+}
