@@ -4,8 +4,8 @@
   "format": "ascii-json",
   "encoding": "ASCII",
   "vectorCount": 3,
-  "minimumBuild": "30f4846",
-  "note": "Public challenge pack: three fixed verdict-chain inputs only. For each vector compute inputCommit with commitVerdictInput, build the verdict receipt with buildVerdictReceipt, and verify with verifyVerdictChain using the public core API of build 30f4846 or later. Canonical JSON (sorted keys, no whitespace) hashed with SHA-256. No private keys, secret key material, ciphertext bytes, absolute paths, or placeholder values; hashes named keyCommit/ciphertextSha256 are public commitments only.",
+  "minimumBuild": "0125a38",
+  "note": "Public challenge pack: three fixed verdict-chain inputs only. For each vector compute inputCommit with commitVerdictInput, build the verdict receipt with buildVerdictReceipt, and verify with verifyVerdictChain using the public core API of build 0125a38 or later. Canonical JSON (sorted keys, no whitespace) hashed with SHA-256. No private keys, secret key material, ciphertext bytes, absolute paths, or placeholder values; hashes named keyCommit/ciphertextSha256 are public commitments only.",
   "digestContract": {
     "algorithm": "sha256",
     "canonicalJson": "sorted object keys, no whitespace",
