@@ -1,0 +1,313 @@
+{
+  "challengeSet": "logideal-public-challenge-2026-12-29@1",
+  "generatedAt": "2026-12-29T00:00:00.000Z",
+  "format": "ascii-json",
+  "encoding": "ASCII",
+  "vectorCount": 3,
+  "minimumBuild": "30f4846",
+  "note": "Public challenge pack: three fixed verdict-chain inputs only. For each vector compute inputCommit with commitVerdictInput, build the verdict receipt with buildVerdictReceipt, and verify with verifyVerdictChain using the public core API of build 30f4846 or later. Canonical JSON (sorted keys, no whitespace) hashed with SHA-256. No private keys, secret key material, ciphertext bytes, absolute paths, or placeholder values; hashes named keyCommit/ciphertextSha256 are public commitments only.",
+  "digestContract": {
+    "algorithm": "sha256",
+    "canonicalJson": "sorted object keys, no whitespace",
+    "verdictChainVectors": "resultSha256 = receiptSha256 of the independently built verdict receipt",
+    "receiptSha256": "sha256(canonical JSON of receipt body excluding receiptSha256 and computedAt)"
+  },
+  "vectors": {
+    "C-1": {
+      "input": {
+        "deal": {
+          "id": "deal-public-challenge-2026-12-29-c1",
+          "title": "Deliver a signed conformance artifact",
+          "client": "client-wallet-id",
+          "hero": "hero-wallet-id",
+          "terms": "Hero writes in first person: \"I am the hero, delivered\"",
+          "evidence": [
+            {
+              "by": "hero-wallet-id",
+              "content": "I am the hero, delivered",
+              "at": "2026-12-27T01:00:00.000Z"
+            }
+          ],
+          "asset": {
+            "kind": "file",
+            "name": "artifact-c1.txt",
+            "sha256": "2d3fc9db3f3486705d72b08259619283a69999794f8232b1c7d7694bfda23a22",
+            "size": 64,
+            "crypto": "aes-256-gcm",
+            "keyCommit": "14816d648658af05a36def5b1e7aaf58ff97e1a9201a633f81620348b58662de",
+            "ciphertextSha256": "d58aa8f9559474d78c13cb0fd575bbe26ba7a0cbf833ff487316c4548bd3d6c2"
+          },
+          "faceValue": "10 demo credits",
+          "value": {
+            "amount": 10,
+            "currency": "demo-credits"
+          },
+          "state": "adjudicating",
+          "createdAt": "2026-12-27T01:00:00.000Z",
+          "verdict": {
+            "outcome": "release"
+          }
+        },
+        "verdict": {
+          "outcome": "release",
+          "ratio": 1,
+          "reason": "Hero first-person statement matches terms",
+          "amlFlags": [],
+          "proposition": "Hero says in first person: \"I am the hero, delivered\"",
+          "checks": {
+            "subject": "match",
+            "attribution": "match",
+            "form": "match",
+            "negation": "match",
+            "time": "match"
+          },
+          "judgePromptVersion": "JUDGE_V2",
+          "adjudicator": "ai",
+          "at": "2026-12-27T01:01:00.000Z"
+        },
+        "adjudicatorIdentity": {
+          "label": "ai",
+          "kind": "OpenAICompatibleAdjudicator",
+          "judgePromptVersion": "JUDGE_V2",
+          "judgePromptSha256": "0e937297ddf83351b6e636a14a61aa638b67cc91701f5f738a29d10ac54e40df",
+          "amlPromptVersion": "AML_V1",
+          "amlPromptSha256": "1e97997935b396eafb3f792a228dbeb05a05a1942ae0287ceb10fe0b4a3cb537",
+          "model": "deepseek-chat",
+          "baseUrl": "https://api.example.com/v1"
+        },
+        "executionReceipt": {
+          "schema": "logideal-execution-receipt@1",
+          "id": "exec-public-challenge-2026-12-29-c1",
+          "status": "completed",
+          "output_commitment": "sha256:04d63969c3bda66aabc9455d334d79e0befdfac41d6a3bdc355511be0f615ba7"
+        },
+        "executionAnchor": {
+          "layer": "execution",
+          "anchorType": "output_hash",
+          "reference": "sha256:04d63969c3bda66aabc9455d334d79e0befdfac41d6a3bdc355511be0f615ba7",
+          "source": "execution-receipt-output"
+        },
+        "negativeRecord": {
+          "unchecked": [
+            {
+              "item": "cross_layer_verification",
+              "reason": "Execution-side output hash not independently verified; execution layer not claimed as verified"
+            },
+            {
+              "item": "offline_payment_check",
+              "reason": "Offline payment between parties not checked"
+            },
+            {
+              "item": "terms_authenticity",
+              "reason": "Terms authenticity and real-world identity not checked"
+            },
+            {
+              "item": "asset_face_value",
+              "reason": "Asset face value not verified"
+            }
+          ],
+          "note": "Explicit execution anchor declared; no execution-side verifier supplied"
+        }
+      }
+    },
+    "C-2": {
+      "input": {
+        "deal": {
+          "id": "deal-public-challenge-2026-12-29-c2",
+          "title": "Deliver a signed conformance artifact",
+          "client": "client-wallet-id",
+          "hero": "hero-wallet-id",
+          "terms": "Hero writes in first person: \"I am the hero, delivered\"",
+          "evidence": [
+            {
+              "by": "hero-wallet-id",
+              "content": "I am the hero, delivered",
+              "at": "2026-12-27T01:00:00.000Z"
+            }
+          ],
+          "asset": {
+            "kind": "file",
+            "name": "artifact-c2.txt",
+            "sha256": "e04731b47afa1ee6ea8087432712a54af2643ebfd8c2c8bdc350b644141cfe1b",
+            "size": 64,
+            "crypto": "aes-256-gcm",
+            "keyCommit": "b63805869cfa6ec5e745a5e8fdc16060ebf60d018f9a63c2ba81ca2f8c0fdf01",
+            "ciphertextSha256": "b3619f586cbfea414382f49f59a4c6486c807b23d19aeaf4b3b2debe2cc1842b"
+          },
+          "faceValue": "10 demo credits",
+          "value": {
+            "amount": 10,
+            "currency": "demo-credits"
+          },
+          "state": "adjudicating",
+          "createdAt": "2026-12-27T01:00:00.000Z",
+          "verdict": {
+            "outcome": "release"
+          }
+        },
+        "verdict": {
+          "outcome": "release",
+          "ratio": 1,
+          "reason": "Hero first-person statement matches terms",
+          "amlFlags": [],
+          "proposition": "Hero says in first person: \"I am the hero, delivered\"",
+          "checks": {
+            "subject": "match",
+            "attribution": "match",
+            "form": "match",
+            "negation": "match",
+            "time": "match"
+          },
+          "judgePromptVersion": "JUDGE_V2",
+          "adjudicator": "ai",
+          "at": "2026-12-27T01:01:00.000Z"
+        },
+        "adjudicatorIdentity": {
+          "label": "ai",
+          "kind": "OpenAICompatibleAdjudicator",
+          "judgePromptVersion": "JUDGE_V2",
+          "judgePromptSha256": "0e937297ddf83351b6e636a14a61aa638b67cc91701f5f738a29d10ac54e40df",
+          "amlPromptVersion": "AML_V1",
+          "amlPromptSha256": "1e97997935b396eafb3f792a228dbeb05a05a1942ae0287ceb10fe0b4a3cb537",
+          "model": "deepseek-chat",
+          "baseUrl": "https://api.example.com/v1"
+        },
+        "executionReceipt": {
+          "schema": "logideal-execution-receipt@1",
+          "id": "exec-public-challenge-2026-12-29-c2",
+          "status": "completed",
+          "output_commitment": "sha256:dfaf93d363f063dd871e7362aba8059061c0fa46e1c2908a781977861fddebc2"
+        },
+        "executionAnchor": {
+          "layer": "execution",
+          "anchorType": "output_hash",
+          "reference": "sha256:dfaf93d363f063dd871e7362aba8059061c0fa46e1c2908a781977861fddebc2",
+          "source": "execution-receipt-output"
+        },
+        "negativeRecord": {
+          "unchecked": [
+            {
+              "item": "cross_layer_verification",
+              "reason": "Execution-side verification is supplied separately and is not embedded in this receipt"
+            },
+            {
+              "item": "offline_payment_check",
+              "reason": "Offline payment between parties not checked"
+            },
+            {
+              "item": "terms_authenticity",
+              "reason": "Terms authenticity and real-world identity not checked"
+            },
+            {
+              "item": "asset_face_value",
+              "reason": "Asset face value not verified"
+            }
+          ],
+          "note": "Explicit execution anchor declared; execution-side verification supplied separately"
+        },
+        "executionVerification": {
+          "status": "verified",
+          "reference": "sha256:dfaf93d363f063dd871e7362aba8059061c0fa46e1c2908a781977861fddebc2",
+          "reason": "Execution side confirmed the declared output commitment"
+        }
+      }
+    },
+    "C-3": {
+      "input": {
+        "deal": {
+          "id": "deal-public-challenge-2026-12-29-c3",
+          "title": "Deliver a signed conformance artifact",
+          "client": "client-wallet-id",
+          "hero": "hero-wallet-id",
+          "terms": "Hero writes in first person: \"I am the hero, delivered\"",
+          "evidence": [
+            {
+              "by": "hero-wallet-id",
+              "content": "I am the hero, delivered",
+              "at": "2026-12-27T01:00:00.000Z"
+            }
+          ],
+          "asset": {
+            "kind": "file",
+            "name": "artifact-c3.txt",
+            "sha256": "000be4960f4cf475a8b8e5c9092773dec5c9b06b00554cd207604b10c7bd2385",
+            "size": 64,
+            "crypto": "aes-256-gcm",
+            "keyCommit": "45befd0640b4a4c1dc917d9a83e3795dab893d0731cccc211343a760e4b58c09",
+            "ciphertextSha256": "1dee8958e7a93c5d701cd572a01a86ae68abb97c7008d29c794ffb7cdccea0cd"
+          },
+          "faceValue": "10 demo credits",
+          "value": {
+            "amount": 10,
+            "currency": "demo-credits"
+          },
+          "state": "adjudicating",
+          "createdAt": "2026-12-27T01:00:00.000Z",
+          "verdict": {
+            "outcome": "release"
+          }
+        },
+        "verdict": {
+          "outcome": "release",
+          "ratio": 1,
+          "reason": "Hero first-person statement matches terms",
+          "amlFlags": [],
+          "proposition": "Hero says in first person: \"I am the hero, delivered\"",
+          "checks": {
+            "subject": "match",
+            "attribution": "match",
+            "form": "match",
+            "negation": "match",
+            "time": "match"
+          },
+          "judgePromptVersion": "JUDGE_V2",
+          "adjudicator": "ai",
+          "at": "2026-12-27T01:01:00.000Z"
+        },
+        "adjudicatorIdentity": {
+          "label": "ai",
+          "kind": "OpenAICompatibleAdjudicator",
+          "judgePromptVersion": "JUDGE_V2",
+          "judgePromptSha256": "0e937297ddf83351b6e636a14a61aa638b67cc91701f5f738a29d10ac54e40df",
+          "amlPromptVersion": "AML_V1",
+          "amlPromptSha256": "1e97997935b396eafb3f792a228dbeb05a05a1942ae0287ceb10fe0b4a3cb537",
+          "model": "deepseek-chat",
+          "baseUrl": "https://api.example.com/v1"
+        },
+        "executionReceipt": {
+          "schema": "logideal-execution-receipt@1",
+          "id": "exec-public-challenge-2026-12-29-c3",
+          "status": "completed",
+          "output_commitment": "sha256:04bc6208f7f842a8af49e98126599f7e802304894bef31eaeb134ca8bb26df93"
+        },
+        "executionAnchor": {
+          "layer": "execution",
+          "anchorType": "output_hash",
+          "reference": "sha256:04bc6208f7f842a8af49e98126599f7e802304894bef31eaeb134ca8bb26df93",
+          "source": "execution-receipt-output"
+        },
+        "negativeRecord": {
+          "unchecked": [
+            {
+              "item": "cross_layer_verification",
+              "reason": "Execution output was verified and checked by an execution-side verifier"
+            },
+            {
+              "item": "offline_payment_check",
+              "reason": "Offline payment between parties not checked"
+            },
+            {
+              "item": "terms_authenticity",
+              "reason": "Terms authenticity and real-world identity not checked"
+            },
+            {
+              "item": "asset_face_value",
+              "reason": "Asset face value not verified"
+            }
+          ],
+          "note": "Explicit execution anchor declared; execution-side verification complete"
+        }
+      }
+    }
+  }
+}

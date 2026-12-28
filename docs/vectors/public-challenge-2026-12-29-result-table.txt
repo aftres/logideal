@@ -1,0 +1,6 @@
+LOGIDEAL PUBLIC CHALLENGE 2026-12-29 RESULT TABLE TEMPLATE
+Keep the header row; fill one row per challenge vector by replacing each angle-bracket field.
+RUNNER_SIGNATURE | ENVIRONMENT | VECTOR_ID | ACTUAL_SHA256 | EXPECTED_SHA256 | MATCH | NEGATIVE_CONTROL_BLOCKED | DATE
+<runner name or handle> | <OS; Node version; build commit> | C-1 | <64-hex sha256> | <64-hex sha256> | <YES or NO> | <YES or NO or N/A> | <YYYY-MM-DD>
+<runner name or handle> | <OS; Node version; build commit> | C-2 | <64-hex sha256> | <64-hex sha256> | <YES or NO> | <YES or NO or N/A> | <YYYY-MM-DD>
+<runner name or handle> | <OS; Node version; build commit> | C-3 | <64-hex sha256> | <64-hex sha256> | <YES or NO> | <YES or NO or N/A> | <YYYY-MM-DD>
