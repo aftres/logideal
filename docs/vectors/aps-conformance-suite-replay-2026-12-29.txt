@@ -1,6 +1,6 @@
 APS PUBLIC CONFORMANCE CORPUS INDEPENDENT REPLAY - RAW RESULTS
 Date: 2026-12-29
-Replayer: LogiDeal (local-first prototype), Sean
+Replayer: LogiDeal (local-first prototype)
 Corpus source: https://github.com/Agent-Authority-Conformance/aps-conformance-suite
 Corpus main HEAD: 51dfad1cc318f2c847ea473cffefae5a94d3544c (2026-12-27T20:18:15Z)
 Corpus version: 0.1.0 | License: Apache-2.0

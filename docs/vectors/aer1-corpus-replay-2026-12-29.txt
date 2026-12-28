@@ -1,6 +1,6 @@
 AER-1 PUBLIC CORPUS INDEPENDENT REPLAY - RAW RESULTS
 Date: 2026-12-29
-Replayer: LogiDeal (local-first prototype), Sean
+Replayer: LogiDeal (local-first prototype)
 Corpus source: https://zambo.dev/aer1/corpus.json
 Kit version: 1.6.2 (base 1.6.1, draft-zambo-aer1-26)
 Base URL: https://zambo.dev/aer1/corpus/v1.6.2/
