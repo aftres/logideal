@@ -1,0 +1,56 @@
+LogiDeal public three-vector challenge - raw results table (both builds)
+Date: 2026-12-29
+Challenge pack: docs/vectors/public-challenge-2026-12-29.json
+Result table template: docs/vectors/public-challenge-2026-12-29-result-table.txt
+
+Digest contract: SHA-256 of receiptSha256 as printed by buildVerdictReceipt()
+on the fixed published inputs; chainOk is verifyVerdictChain().ok.
+A refusal means verifyVerdictChain returns ok:false even though the receipt
+still renders. No values below were edited or reconciled; both builds are
+listed side by side.
+
+Build 0dfb902 (public main before core sync; v0.2.10 core, ignored anchor
+and executionVerification fields)
+Runner: Brennan Zambo (independent implementation + cross-language recompute)
+Vector | receiptSha256 | chainOk | matches host answer
+C-1 | 2c1c111fe8e52a1aa66da9aa693c7fab6174913c1772ac6743c08254d26a4c59 | true | NO
+C-2 | 4c6cc5e1df13fba4c724bfe22e3adaa01c4cae3f650baa20b81aab4c444cb1ac | true | NO
+C-3 | 03c2f0d1ca583058b1420c08d7f1b6b7784874cf18ee724dc0dd1b1610a911cc | true | NO
+Reason: this core never consumed executionAnchor or executionVerification,
+so the C-3 negative record prose claiming execution-side verification rode
+through unchecked.
+
+Build 0125a38 (current public main; minimumBuild in the challenge pack)
+Runner: Brennan Zambo (independent implementation + cross-language recompute)
+Vector | receiptSha256 | chainOk | matches host answer
+C-1 | 208c76f7a6812c12a4af90fbe5351ae3e0fd095616ebaa3d04a6268067fb30e3 | true | YES
+C-2 | 80d23fa22d00f51f77510165cdfc157815fc80c10068bc716fd4bd1150375787 | true | YES
+C-3 | 8a443cddca3eefc4e5f3eac5616fc967429c9978e1aaf1d52abb34695a2181dc | false (refusal) | YES
+C-3 verifyVerdictChain() first error:
+  negativeRecord unchecked item "cross_layer_verification" must not claim
+  execution was checked/verified
+Two further errors require the cross-layer execution fact to be listed as
+unverified instead. C-2's supplied executionVerification reads as verified
+against its declared anchor.
+
+Runner: Sean / LogiDeal host (public main 0125a38 replay)
+Vector | receiptSha256 | chainOk | matches host answer
+C-1 | 208c76f7a6812c12a4af90fbe5351ae3e0fd095616ebaa3d04a6268067fb30e3 | true | YES
+C-2 | 80d23fa22d00f51f77510165cdfc157815fc80c10068bc716fd4bd1150375787 | true | YES
+C-3 | 8a443cddca3eefc4e5f3eac5616fc967429c9978e1aaf1d52abb34695a2181dc | false (refusal) | YES
+
+Cross-checks reported by Brennan Zambo on 0125a38:
+- One-space terms tamper is blocked on all three vectors. C-1 and C-2 return
+  "deal pre-verdict fields do not match committed input (terms/evidence/asset
+  changed)"; C-3 returns that error plus the three negativeRecord errors.
+- All fifteen recomputed values matched byte for byte across an independent
+  language implementation.
+- Receipt digests moved between 0dfb902 and 0125a38 because the committed
+  input now carries the declared executionAnchor; execution receipt commits
+  and verdict digests are byte-identical across both builds.
+
+Summary: on the published minimumBuild 0125a38, independent replay matches
+the host answer on 3 of 3 vectors, including the honest refusal on C-3.
+The 0dfb902 results above are preserved as the raw record of the version
+mismatch that exposed the gap. LogiDeal is an early local-first prototype
+with zero real users and zero deals.
