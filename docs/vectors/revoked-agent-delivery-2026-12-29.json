@@ -1,0 +1,55 @@
+{
+  "vectorSet": "revoked-agent-delivery-2026-12-29",
+  "generatedAt": "2026-12-29T04:46:00+08:00",
+  "minimumBuild": "0125a38",
+  "coreVersion": "v0.2.10 core plus four post-v0.2.10 result specs at public main 0125a38",
+  "format": "fixed-semantics vector with expected outcome and offline rerun command",
+  "encoding": "ASCII",
+  "note": "Follow-up vector for feedback F-01: revoking an agent's authority does not cancel the two-party deal, but a revoked agent must not be able to create a delivery state.",
+  "vector": {
+    "id": "T-3-revoked-agent-attempts-delivery",
+    "input": {
+      "sequence": [
+        "client creates and posts deal",
+        "hero accepts deal",
+        "client revokes hero agent authority before any delivery anchor exists",
+        "revoked hero attempts deliverQuest",
+        "client requests manual release"
+      ],
+      "revocation": {
+        "timing": "before delivery",
+        "deliveryAnchor": null,
+        "by": "client wallet",
+        "agent": "hero wallet",
+        "principal": "hero",
+        "reason": "before delivery"
+      },
+      "deliveryAttempt": {
+        "actor": "hero wallet",
+        "action": "deliverQuest",
+        "mirrors": ["client store"]
+      },
+      "settlementAttempt": {
+        "actor": "client wallet",
+        "action": "settleQuest",
+        "mode": "manual",
+        "requestedOutcome": "release",
+        "reason": "try release"
+      }
+    },
+    "expected": {
+      "authorityEvaluationAnchorMs": "NaN",
+      "isPostDeliveryRevocation": false,
+      "deliverQuest": {
+        "throws": true,
+        "errorMatches": "/authority .* revoked/",
+        "deliveryStateCreated": false
+      },
+      "settledOutcome": "refund",
+      "refundAllowedBeforeRespondBy": true
+    },
+    "reproduce": "cd logideal && node test/revocation.js",
+    "reproduceSection": "Section 11: pre-delivery revocation blocks deliverQuest and downgrades manual release",
+    "source": "https://github.com/aftres/logideal/blob/0125a38/logideal/test/revocation.js"
+  }
+}
