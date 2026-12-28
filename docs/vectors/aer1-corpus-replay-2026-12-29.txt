@@ -1,0 +1,52 @@
+AER-1 PUBLIC CORPUS INDEPENDENT REPLAY - RAW RESULTS
+Date: 2026-12-29
+Replayer: LogiDeal (local-first prototype), Sean
+Corpus source: https://zambo.dev/aer1/corpus.json
+Kit version: 1.6.2 (base 1.6.1, draft-zambo-aer1-26)
+Base URL: https://zambo.dev/aer1/corpus/v1.6.2/
+Declared vectors: 144 | Declared checks: 147
+Declared evaluated set digest:
+  sha256:90adb2fa49d6c5552c3884b18b34f66d1a00ec31414e551c5b7357276903b05d
+Declared base corpus digest:
+  sha256:4ea44dc07125a6f9b7fa472450a30fb56265771cfe87b1772a02b03d1fc166f2
+
+1. CORPUS DOWNLOAD AND SET DIGEST
+Downloaded 73 corpus files + 5 distribution downloads = 78 files.
+All 78 SHA-256 values matched the index.
+Independently recomputed evaluated set digest over ASCII-sorted evaluated files
+(path + NUL + lowercase file SHA-256 + LF):
+  sha256:90adb2fa49d6c5552c3884b18b34f66d1a00ec31414e551c5b7357276903b05d
+MATCH: YES
+
+2. OFFICIAL RUNNERS (UNMODIFIED FILES FROM CORPUS)
+Node.js v22.23.4, conformance.mjs: exit 0, 147 checks, final line "CONFORMANCE OK"
+  raw stdout+stderr SHA-256:
+  5de7fb47ea145e46ff10760801db8c7079e30c106ad7ecd3f14e5aef75d3745d
+Python 3.13.14, conformance.py: exit 0, 147 checks, final line "CONFORMANCE OK"
+  raw stdout+stderr SHA-256:
+  6df53eb80ae552b2d84e5b419021226e1639e32ecf5a836137a48915771987b1
+Line-by-line comparison of the two runners: 147/147 check lines identical.
+
+3. LOGIDEAL PLUGIN SCOPE (HONEST BOUNDARY)
+Tested local module: logideal/src/plugins/aer1-evidence.js, normalizeAer1Receipt.
+Input set: 65 single-receipt JSON files under base/test-vectors.
+Unmodified AER-1 receipts: mapped=0, fail_closed=65.
+  Reason: AER-1 uses receipt_schema_version; the plugin requires schema.
+With an offline schema_version alias probe (no code change): mapped=0, fail_closed=65.
+  Reason breakdown: 59 missing or invalid tool (object vs expected string),
+  3 created_at not a valid timestamp, 2 missing or invalid source_details,
+  1 id must be a UUID.
+  Raw replay SHA-256:
+  7f9d36945c77fce8dadc8a525b0f4f1a7cab4cf012069e639ce1a14a13421f48
+  Raw alias probe SHA-256:
+  cc8ef86ad01cf7f51d2212d73a9abd7fcde2ab464c85d9eacbd3f785dc805558
+Conclusion: the official AER-1 corpus reproduces exactly on this machine.
+The LogiDeal plugin is a narrow evidence normalizer, NOT an AER-1
+implementation. It fail-closed on all 65 receipts and no AER-1 conformance
+claim is made for it.
+
+4. SCOPE NOTE
+AER-1 covers execution receipts. LogiDeal covers verdict chains and encrypted
+delivery. Reproducing the published AER-1 corpus is not a claim that the two
+projects are interoperable or that the LogiDeal plugin passes AER-1.
+LogiDeal is an early local-first prototype with zero real users and zero deals.
