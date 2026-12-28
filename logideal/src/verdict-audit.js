@@ -12,10 +12,18 @@
 // 不修改 verdict 形状、不改状态机、不改提示词、不绑任何付费托管服务。
 import { createHash } from 'node:crypto';
 import { canonicalize } from './canonical.js';
+import {
+  validateRevocationSnapshot, validateRevocationSnapshotAgainstDeal, revocationChainSnapshot,
+  REVOCATION_POSITION_RULE_ID,
+} from './revocation-rule.js';
 
 export const VERDICT_INPUT_COMMIT_SCHEMA = 'logideal-verdict-input-commit@1';
 export const VERDICT_RECEIPT_SCHEMA = 'logideal-verdict-receipt@1';
 export const NEGATIVE_RECORD_SCHEMA = 'logideal-verdict-negative-record@1';
+export const EXECUTION_ANCHOR_SCHEMA = 'logideal-execution-anchor@1';
+export const EXECUTION_ANCHOR_TYPES = Object.freeze([
+  'none', 'output_hash', 'receipt_reference', 'receipt_digest', 'verdict_digest',
+]);
 export const VERDICT_AUDIT_SEMANTICS = '证明记录在案的裁决确实是当时渲染的那一份、未被改动；不证明裁决正确。';
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -88,12 +96,252 @@ function normalizeExecutionReceipt(receipt) {
   return clone(receipt);
 }
 
+const HASH_REF_RE = /^(?:sha256:)?[0-9a-f]{64}$/i;
+
+function receiptOutputRef(receipt) {
+  if (!isObject(receipt)) return null;
+  for (const k of ['outputCommitment', 'output_commitment', 'output_hash', 'outputHash', 'output_sha256']) {
+    if (typeof receipt[k] === 'string' && receipt[k].trim()) return receipt[k].trim();
+  }
+  return null;
+}
+
+function receiptReference(receipt) {
+  if (!isObject(receipt)) return null;
+  for (const k of ['receiptId', 'receipt_id', 'id', 'reference']) {
+    if (typeof receipt[k] === 'string' && receipt[k].trim()) return receipt[k].trim();
+  }
+  return null;
+}
+
+// Explicit execution-anchor declaration: which layer/hash/receipt reference the
+// verdict receipt anchors to. It declares the anchor only; it never claims the
+// execution layer verified it (verification is supplied separately offline).
+export function normalizeExecutionAnchor(anchor, { executionReceipt = null, executionReceiptCommit = null } = {}) {
+  if (anchor === undefined || anchor === null) return null;
+  if (anchor === 'auto') return inferExecutionAnchor(executionReceipt, executionReceiptCommit);
+  let src;
+  if (typeof anchor === 'string') {
+    const ref = anchor.trim();
+    if (!ref) throw new Error('executionAnchor must not be empty');
+    src = {
+      layer: 'execution',
+      anchorType: HASH_REF_RE.test(ref) ? 'output_hash' : 'receipt_reference',
+      reference: ref,
+    };
+  } else if (isObject(anchor)) {
+    src = anchor;
+  } else {
+    throw new Error('executionAnchor must be a JSON object or non-empty string');
+  }
+  const anchorType = typeof src.anchorType === 'string' ? src.anchorType.trim() : '';
+  if (!EXECUTION_ANCHOR_TYPES.includes(anchorType)) {
+    throw new Error(`executionAnchor.anchorType must be one of ${EXECUTION_ANCHOR_TYPES.join(', ')}`);
+  }
+  const layer = typeof src.layer === 'string' && src.layer.trim()
+    ? src.layer.trim().slice(0, 80)
+    : (anchorType === 'none' ? 'none' : 'execution');
+  let reference = null;
+  if (anchorType !== 'none') {
+    if (typeof src.reference !== 'string' || !src.reference.trim()) {
+      throw new Error('executionAnchor.reference is required for a non-"none" anchorType');
+    }
+    reference = src.reference.trim().slice(0, 500);
+  } else if (src.reference != null) {
+    throw new Error('executionAnchor.reference must be null/absent when anchorType is "none"');
+  }
+  if (anchorType === 'none' && layer !== 'none') {
+    throw new Error('executionAnchor.layer must be "none" when anchorType is "none"');
+  }
+  if (anchorType !== 'none' && layer === 'none') {
+    throw new Error('executionAnchor.layer cannot be "none" when anchorType is not "none"');
+  }
+  if (executionReceipt !== null && executionReceipt !== undefined) {
+    const outRef = receiptOutputRef(executionReceipt);
+    if (anchorType === 'output_hash' && outRef && outRef !== reference) {
+      throw new Error('executionAnchor.reference does not match the execution receipt output hash/commitment');
+    }
+    if (anchorType === 'receipt_reference' && typeof executionReceipt === 'string'
+      && executionReceipt.trim() !== reference) {
+      throw new Error('executionAnchor.reference does not match the execution receipt string reference');
+    }
+  }
+  const out = {
+    schema: EXECUTION_ANCHOR_SCHEMA,
+    layer,
+    anchorType,
+    reference,
+  };
+  if (typeof src.source === 'string' && src.source.trim()) out.source = src.source.trim().slice(0, 120);
+  if (typeof src.note === 'string' && src.note.trim()) out.note = src.note.trim().slice(0, 500);
+  const rc = src.receiptCommit ?? executionReceiptCommit;
+  if (anchorType !== 'none' && typeof rc === 'string' && HEX64.test(rc.toLowerCase())) {
+    out.receiptCommit = rc.toLowerCase();
+  }
+  return out;
+}
+
+// Build the explicit declaration a caller should pass for a receipt. When no
+// execution receipt exists this declares layer/anchorType "none" (so the receipt
+// is explicit rather than silent).
+export function inferExecutionAnchor(executionReceipt = null, executionReceiptCommit = null) {
+  if (executionReceipt === null || executionReceipt === undefined) {
+    if (typeof executionReceiptCommit === 'string' && HEX64.test(executionReceiptCommit.toLowerCase())) {
+      return normalizeExecutionAnchor({
+        layer: 'execution',
+        anchorType: 'receipt_digest',
+        reference: executionReceiptCommit.toLowerCase(),
+        source: 'executionReceiptCommit',
+      }, { executionReceiptCommit });
+    }
+    return { schema: EXECUTION_ANCHOR_SCHEMA, layer: 'none', anchorType: 'none', reference: null };
+  }
+  if (typeof executionReceipt === 'string') {
+    const ref = executionReceipt.trim();
+    const isHash = HASH_REF_RE.test(ref);
+    return normalizeExecutionAnchor({
+      layer: 'execution',
+      anchorType: isHash ? 'output_hash' : 'receipt_reference',
+      reference: ref,
+      source: 'executionReceipt-string',
+    }, { executionReceipt, executionReceiptCommit });
+  }
+  const outRef = receiptOutputRef(executionReceipt);
+  if (outRef) {
+    return normalizeExecutionAnchor({
+      layer: 'execution',
+      anchorType: 'output_hash',
+      reference: outRef,
+      source: executionReceipt.source || 'executionReceipt-output',
+    }, { executionReceipt, executionReceiptCommit });
+  }
+  const ref = receiptReference(executionReceipt);
+  if (ref) {
+    return normalizeExecutionAnchor({
+      layer: 'execution',
+      anchorType: 'receipt_reference',
+      reference: ref,
+      source: executionReceipt.source || 'executionReceipt-reference',
+    }, { executionReceipt, executionReceiptCommit });
+  }
+  return normalizeExecutionAnchor({
+    layer: 'execution',
+    anchorType: 'receipt_digest',
+    reference: executionReceiptCommit,
+    source: executionReceipt.source || 'executionReceipt-payload',
+  }, { executionReceipt, executionReceiptCommit });
+}
+
+function checkExecutionAnchorShape(anchor, { executionReceiptCommit = null, executionReceipt = null } = {}) {
+  const errs = [];
+  if (!isObject(anchor)) return { ok: false, errors: ['executionAnchor must be a JSON object'], anchor: null };
+  if (anchor.schema !== undefined && anchor.schema !== EXECUTION_ANCHOR_SCHEMA) {
+    errs.push(`unsupported executionAnchor schema: ${anchor.schema}`);
+  }
+  const layer = anchor.layer;
+  const anchorType = anchor.anchorType;
+  const reference = anchor.reference ?? null;
+  if (typeof layer !== 'string' || !layer.trim()) errs.push('executionAnchor.layer is missing');
+  if (!EXECUTION_ANCHOR_TYPES.includes(anchorType)) {
+    errs.push(`executionAnchor.anchorType is invalid: ${String(anchorType)}`);
+  }
+  if (anchorType !== 'none' && (typeof reference !== 'string' || !reference.trim())) {
+    errs.push('executionAnchor.reference is missing');
+  }
+  if (anchorType === 'none' && reference !== null) errs.push('executionAnchor.reference must be null for anchorType "none"');
+  if (anchorType === 'none' && layer !== 'none') errs.push('executionAnchor.layer must be "none" for anchorType "none"');
+  if (anchorType !== 'none' && layer === 'none') errs.push('executionAnchor.layer cannot be "none" for a non-"none" anchorType');
+  if (anchor.receiptCommit !== undefined && anchor.receiptCommit !== executionReceiptCommit) {
+    errs.push('executionAnchor.receiptCommit does not match committed executionReceiptCommit');
+  }
+  if (anchorType === 'none' && executionReceiptCommit !== null) {
+    errs.push('executionAnchor declares anchorType "none" but an executionReceiptCommit is present');
+  }
+  if (anchorType !== 'none' && executionReceiptCommit === null) {
+    errs.push(`executionAnchor declares ${anchorType} but no executionReceiptCommit is present`);
+  }
+  if (anchorType === 'output_hash' && executionReceipt != null) {
+    const outRef = receiptOutputRef(executionReceipt);
+    if (outRef && outRef !== reference) {
+      errs.push('executionAnchor.reference does not match the execution receipt output hash/commitment');
+    }
+    if (typeof executionReceipt === 'string' && executionReceipt.trim() !== reference) {
+      errs.push('executionAnchor.reference does not match the execution receipt string reference');
+    }
+  }
+  return { ok: errs.length === 0, errors: errs, anchor: clone(anchor) };
+}
+
+const EXECUTION_DENIED_STATUSES = new Set(['denied', 'invalid', 'revoked', 'rejected', 'failed', 'blocked', 'mismatch']);
+
+function normalizeExecutionVerification(input) {
+  if (input === null || input === undefined) {
+    return {
+      provided: false, status: 'unverified', verified: false, denied: false,
+      reason: 'no execution-side verification supplied; execution anchor content was not verified',
+    };
+  }
+  const src = typeof input === 'string' ? { status: input } : (isObject(input) ? input : null);
+  if (!src || typeof src.status !== 'string' || !src.status.trim()) {
+    return {
+      provided: true, status: 'unverified', verified: false, denied: false,
+      reason: 'malformed execution-side verification input; treated as unverified',
+    };
+  }
+  const rawStatus = src.status.trim().toLowerCase();
+  const verified = rawStatus === 'verified'
+    && (src.ok === undefined || src.ok === true)
+    && (src.checked === undefined || src.checked === true);
+  const denied = !verified
+    && (EXECUTION_DENIED_STATUSES.has(rawStatus) || src.denied === true);
+  const ref = src.reference ?? src.anchor ?? src.output_hash ?? src.outputHash ?? src.output_commitment ?? src.outputCommitment ?? null;
+  return {
+    provided: true,
+    status: verified ? 'verified' : (denied ? 'denied' : 'unverified'),
+    rawStatus,
+    verified,
+    denied,
+    reference: typeof ref === 'string' && ref.trim() ? ref.trim().slice(0, 500) : null,
+    reason: src.reason != null ? String(src.reason).slice(0, 500) : '',
+    evidence: src.evidence ?? null,
+  };
+}
+
+const CROSS_LAYER_ITEM_RE = /^(?:aer1_local_verification|execution_layer_verification|cross_layer_verification|execution_anchor_verification|execution_receipt)$/;
+const CROSS_LAYER_DEFAULT_ITEM = {
+  item: 'execution_layer_verification',
+  reason: 'Execution-layer anchor content was not independently verified when constructing this verdict receipt; no claim that execution was verified',
+};
+
+function isCrossLayerUncheckedItem(entry) {
+  const item = typeof entry === 'string' ? entry.trim() : (isObject(entry) ? String(entry.item ?? '').trim() : '');
+  return CROSS_LAYER_ITEM_RE.test(item);
+}
+
+// Detect whether a negativeRecord (unchecked) reason affirmatively claims that
+// execution was verified/checked, while allowing honest negations such as
+// "not verified" / "未经本地校验器验证".
+function claimsPositiveExecutionVerification(reason) {
+  if (reason === undefined || reason === null) return false;
+  let s = String(reason);
+  // Keep honest negations from being mistaken for a positive verification claim.
+  s = s.replace(/\bno\s+claim\s+(?:that\s+|of\s+)?[^.;,]*\b(?:verified|checked|validated|verification)\b/gi, ' ');
+  s = s.replace(/\bnot\s+(?:claimed|asserted|represented|reported)\s+(?:as\s+|to\s+be\s+)?(?:verified|checked|validated)\b/gi, ' ');
+  s = s.replace(/\b(?:not|no|never|without|un)\s*(?:yet\s+)?(?:been\s+)?(?:independently\s+|locally\s+|actually\s+)?(?:verified|checked|validated)\b/gi, ' ');
+  s = s.replace(/(?:未|没有|尚未|未经|不|无)(?:经)?(?:本地)?(?:开源)?(?:独立)?(?:校验器)?(?:核查|验证|校验|检查)(?:过)?/g, ' ');
+  if (/\b(?:verified|checked|validated)\b/i.test(s)) return true;
+  if (/(?:已核查|已验证|已校验|已检查)/.test(s)) return true;
+  return false;
+}
+
 // 裁决前 commit：返回确定性哈希与可离线复算的规范化输入快照。
 // committedAt 只是外部元数据，不参与任何哈希，保证同输入恒得同哈希。
 export function commitVerdictInput({
   deal = null,
   verdictInput = null,
   executionReceipt = null,
+  executionAnchor = undefined,
+  revocations = undefined,
   adjudicatorIdentity: identity,
   committedAt = null,
 } = {}) {
@@ -117,6 +365,13 @@ export function commitVerdictInput({
   }
   const receiptNorm = normalizeExecutionReceipt(executionReceipt);
   const executionReceiptCommit = receiptNorm === null ? null : sha256Hex(canon(receiptNorm));
+  const anchorNorm = executionAnchor === undefined || executionAnchor === null
+    ? null
+    : normalizeExecutionAnchor(executionAnchor, { executionReceipt: receiptNorm, executionReceiptCommit });
+  const revSource = Array.isArray(revocations)
+    ? revocations
+    : (deal && Array.isArray(deal.authorityRevocations) ? deal.authorityRevocations : []);
+  const revSnapshot = revSource.length && deal ? revocationChainSnapshot(deal, revSource) : null;
   const adjudicatorCommit = sha256Hex(canon(identityNorm));
   const input = {
     schema: VERDICT_INPUT_COMMIT_SCHEMA,
@@ -126,6 +381,8 @@ export function commitVerdictInput({
     asset: base ? base.asset : publicAssetOf(explicit.asset ?? null),
     adjudicator: identityNorm,
     executionReceiptCommit,
+    ...(anchorNorm ? { executionAnchor: anchorNorm } : {}),
+    ...(revSnapshot ? { revocations: revSnapshot } : {}),
     ...(base ? { deal: base } : {}),
     ...(explicit ? { verdictInput: clone(explicit) } : {}),
   };
@@ -139,6 +396,8 @@ export function commitVerdictInput({
     input,
     adjudicator: identityNorm,
     executionReceipt: receiptNorm,
+    executionAnchor: anchorNorm,
+    ...(revSnapshot ? { revocations: revSnapshot } : {}),
   };
 }
 
@@ -180,6 +439,9 @@ function normalizeNegativeRecord(negativeRecord, { hasExecutionReceipt }) {
   for (const d of defaults) {
     if (!seen.has(d.item)) merged.push({ ...d });
   }
+  if (hasExecutionReceipt && !merged.some(isCrossLayerUncheckedItem)) {
+    merged.push({ ...CROSS_LAYER_DEFAULT_ITEM });
+  }
   const out = { unchecked: merged };
   if (!Array.isArray(src) && src.note !== undefined && src.note !== null) out.note = String(src.note);
   return out;
@@ -220,6 +482,7 @@ export function buildVerdictReceipt({
   verdict,
   signer,
   executionReceipt = null,
+  executionAnchor = undefined,
   negativeRecord,
   computedAt = null,
 } = {}) {
@@ -238,11 +501,27 @@ export function buildVerdictReceipt({
     ? (commitObj.executionReceiptCommit ?? null)
     : (executionReceipt == null ? null : sha256Hex(canon(normalizeExecutionReceipt(executionReceipt))));
   const adjudicatorCommit = commitObj?.adjudicatorCommit ?? null;
+  const committedAnchor = commitObj?.executionAnchor ?? commitObj?.input?.executionAnchor ?? null;
+  let explicitAnchor = null;
+  if (executionAnchor !== undefined && executionAnchor !== null) {
+    explicitAnchor = normalizeExecutionAnchor(executionAnchor, {
+      executionReceipt: executionReceipt ?? commitObj?.executionReceipt ?? null,
+      executionReceiptCommit,
+    });
+    if (committedAnchor && canon(explicitAnchor) !== canon(committedAnchor)) {
+      throw new Error('executionAnchor does not match the committed executionAnchor in inputCommit');
+    }
+    if (commitObj && !committedAnchor) {
+      throw new Error('executionAnchor must be committed in inputCommit before rendering the verdict receipt');
+    }
+  }
+  const receiptAnchor = committedAnchor ?? explicitAnchor;
   const nr = normalizeNegativeRecord(negativeRecord, { hasExecutionReceipt });
   const body = {
     schema: VERDICT_RECEIPT_SCHEMA,
     inputCommit: String(hash).toLowerCase(),
     executionReceiptCommit,
+    ...(receiptAnchor ? { executionAnchor: clone(receiptAnchor) } : {}),
     ...(adjudicatorCommit ? { adjudicatorCommit } : {}),
     signer: signerNorm,
     verdict: clone(verdict),
@@ -258,36 +537,51 @@ export function buildVerdictReceipt({
   };
 }
 
-function validateNegativeRecord(nr, { hasExecutionReceipt }) {
+function validateNegativeRecord(nr, { hasExecutionReceipt, requiresCrossLayerUnverified = false }) {
   const errs = [];
   const raw = Array.isArray(nr) ? nr : (isObject(nr) ? nr.unchecked : null);
+  const info = { crossLayerUnverifiedItem: false };
   if (!Array.isArray(raw) || raw.length === 0) {
     errs.push('negativeRecord is missing or has no unchecked items');
-    return errs;
+    return { errors: errs, ...info };
   }
   let canonicalNoExecutionItem = false;
   for (const entry of raw) {
+    let item = '';
+    let reason = '';
     if (typeof entry === 'string') {
-      if (!entry.trim()) errs.push('negativeRecord contains an empty unchecked entry');
-      if (entry.trim() === 'execution_receipt') canonicalNoExecutionItem = true;
+      item = entry.trim();
+      if (!item) errs.push('negativeRecord contains an empty unchecked entry');
     } else if (isObject(entry) && typeof entry.item === 'string' && entry.item.trim()) {
-      if (entry.item.trim() === 'execution_receipt') {
-        const reason = entry.reason == null ? '' : String(entry.reason);
-        // 禁止「未核查执行收据」条目里写「已核查/verified」这类自相矛盾的谎称
-        if (/(已核查|已验证|已校验|verified|checked|validated)/i.test(reason)) {
-          errs.push('negativeRecord execution_receipt reason must not claim execution was checked');
-        } else {
-          canonicalNoExecutionItem = true;
-        }
-      }
+      item = entry.item.trim();
+      reason = entry.reason == null ? '' : String(entry.reason);
     } else {
       errs.push('negativeRecord contains a malformed unchecked entry');
+      continue;
+    }
+    if (item === 'execution_receipt' && !hasExecutionReceipt) {
+      // 禁止「未核查执行收据」条目里写「已核查/verified」这类自相矛盾的谎称
+      if (claimsPositiveExecutionVerification(reason)) {
+        errs.push('negativeRecord execution_receipt reason must not claim execution was checked');
+      } else {
+        canonicalNoExecutionItem = true;
+      }
+    }
+    if (CROSS_LAYER_ITEM_RE.test(item) || /(?:verified|checked|validated)$/i.test(item)) {
+      if (claimsPositiveExecutionVerification(reason)) {
+        errs.push(`negativeRecord unchecked item "${item}" must not claim execution was checked/verified`);
+      } else if (CROSS_LAYER_ITEM_RE.test(item)) {
+        if (item !== 'execution_receipt' || hasExecutionReceipt) info.crossLayerUnverifiedItem = true;
+      }
     }
   }
   if (!hasExecutionReceipt && !canonicalNoExecutionItem) {
     errs.push('negativeRecord must include the canonical unchecked item "execution_receipt" when no execution receipt was checked');
   }
-  return errs;
+  if (hasExecutionReceipt && requiresCrossLayerUnverified && !info.crossLayerUnverifiedItem) {
+    errs.push('negativeRecord must list an unverified cross-layer execution fact when the execution side did not verify the declared anchor');
+  }
+  return { errors: errs, ...info };
 }
 
 function resolveCommitment(inputCommit, receipt) {
@@ -307,18 +601,45 @@ function resolveCommitment(inputCommit, receipt) {
 
 // 离线复算整条链；永不抛错。inputCommit 可传 commitVerdictInput 的返回对象或裸 sha256 字符串
 // （裸字符串时依赖 verdictReceipt.committedInput 快照复算）。
-export function verifyVerdictChain({ inputCommit, verdictReceipt, deal = null } = {}) {
+// executionVerification 是可选的外部执行层核验结果：未提供 → 明确标 unverified（绝不声称验证过执行）；
+// 提供 denied/invalid/revoked 等 → 暴露执行层否认并使复算不通过。
+export function verifyVerdictChain({
+  inputCommit,
+  verdictReceipt,
+  deal = null,
+  executionVerification = null,
+  executionSideVerification = null,
+} = {}) {
   const errors = [];
   const checked = {
     inputCommit: false,
     dealBinding: false,
+    executionAnchor: false,
     executionReceiptCommit: false,
+    revocationTiming: false,
     signer: false,
     negativeRecord: false,
     verdictIntegrity: false,
     receiptIntegrity: false,
   };
-  const result = { ok: false, errors, checked, semantics: VERDICT_AUDIT_SEMANTICS };
+  const result = {
+    ok: false,
+    errors,
+    checked,
+    semantics: VERDICT_AUDIT_SEMANTICS,
+    executionAnchor: {
+      declared: false, source: 'none', layer: null, anchorType: null, reference: null,
+      receiptCommit: null, status: 'none', executionVerified: false, executionDenied: false,
+      verificationProvided: false, reason: '',
+    },
+    crossLayer: {
+      status: 'not_applicable', executionVerified: false, executionDenied: false,
+      negativeRecordListsUnverifiedCrossLayerFact: false,
+    },
+    revocationTiming: {
+      ruleId: REVOCATION_POSITION_RULE_ID, snapshotPresent: false, ok: true, conflicts: [], entries: [],
+    },
+  };
   try {
     const receipt = typeof verdictReceipt === 'string' ? JSON.parse(verdictReceipt) : verdictReceipt;
     if (!isObject(receipt)) {
@@ -380,6 +701,101 @@ export function verifyVerdictChain({ inputCommit, verdictReceipt, deal = null } 
       errors.push('executionReceiptCommit present but executionReceipt payload is unavailable for offline check');
     }
 
+    // 规格3：执行锚点显式声明。新收据必须在 commit 时声明 layer/anchorType/reference；
+    // 旧版收据（无显式字段）按 executionReceiptCommit 推断并明确标记 declared=false，保持 v0.2.10 兼容。
+    const receiptAnchor = receipt.executionAnchor ?? null;
+    const committedAnchor = (isObject(snapshot) ? snapshot.executionAnchor : null)
+      ?? commitObj?.executionAnchor ?? null;
+    let anchorObj = null;
+    let anchorDeclared = false;
+    let anchorSource = 'implicit-none';
+    if (receiptAnchor !== null && receiptAnchor !== undefined) {
+      anchorObj = receiptAnchor;
+      anchorDeclared = true;
+      anchorSource = 'receipt';
+      if (committedAnchor !== null && committedAnchor !== undefined
+        && canon(receiptAnchor) !== canon(committedAnchor)) {
+        errors.push('verdictReceipt.executionAnchor does not match the committed executionAnchor');
+      } else if (isObject(snapshot) && (committedAnchor === null || committedAnchor === undefined)) {
+        errors.push('verdictReceipt.executionAnchor was not committed in inputCommit before the verdict');
+      }
+    } else if (committedAnchor !== null && committedAnchor !== undefined) {
+      anchorObj = committedAnchor;
+      anchorDeclared = true;
+      anchorSource = 'committed-input';
+      errors.push('verdictReceipt.executionAnchor is missing while committed input declares one');
+    } else if (commitERC !== null) {
+      anchorObj = inferExecutionAnchor(commitObj?.executionReceipt ?? null, commitERC);
+      anchorSource = 'inferred-from-legacy-executionReceipt';
+    } else {
+      anchorObj = inferExecutionAnchor(null, null);
+      anchorSource = 'implicit-none';
+    }
+    const anchorShape = checkExecutionAnchorShape(anchorObj, {
+      executionReceiptCommit: snapERC,
+      executionReceipt: commitObj?.executionReceipt ?? null,
+    });
+    if (!anchorShape.ok) {
+      errors.push(...anchorShape.errors);
+      result.executionAnchor = {
+        ...result.executionAnchor,
+        declared: anchorDeclared, source: anchorSource,
+        layer: anchorObj?.layer ?? null, anchorType: anchorObj?.anchorType ?? null,
+        reference: anchorObj?.reference ?? null, receiptCommit: anchorObj?.receiptCommit ?? null,
+        status: 'invalid',
+      };
+    } else {
+      checked.executionAnchor = true;
+    }
+
+    // 外部执行层核验结果：只读取调用方提供的离线结果，绝不伪称已验证。
+    const execVer = normalizeExecutionVerification(
+      executionVerification !== null && executionVerification !== undefined
+        ? executionVerification
+        : executionSideVerification,
+    );
+    let execStatus;
+    let execReason = execVer.reason || '';
+    if (!anchorShape.ok) {
+      execStatus = 'invalid';
+    } else if (!anchorObj || anchorObj.anchorType === 'none') {
+      execStatus = 'none';
+      if (!execReason) execReason = 'verdict receipt declares no execution anchor';
+    } else if (!execVer.provided) {
+      execStatus = 'unverified';
+      if (!execReason) {
+        execReason = 'no execution-side verification supplied; execution anchor content was not verified';
+      }
+    } else if (execVer.reference && execVer.reference !== anchorObj.reference) {
+      execStatus = 'denied';
+      execReason = `execution-side verification references ${execVer.reference}, not the declared anchor ${anchorObj.reference}`;
+    } else if (execVer.verified) {
+      execStatus = 'verified';
+    } else if (execVer.denied) {
+      execStatus = 'denied';
+    } else {
+      execStatus = 'unverified';
+    }
+    if (execStatus === 'denied') {
+      errors.push(
+        `execution side denied the declared execution anchor (${anchorObj?.layer}:${anchorObj?.anchorType} `
+        + `${anchorObj?.reference}): ${execReason || 'denied'}`,
+      );
+    }
+    result.executionAnchor = {
+      declared: anchorDeclared,
+      source: anchorSource,
+      layer: anchorObj?.layer ?? null,
+      anchorType: anchorObj?.anchorType ?? null,
+      reference: anchorObj?.reference ?? null,
+      receiptCommit: anchorObj?.receiptCommit ?? null,
+      status: execStatus,
+      executionVerified: execStatus === 'verified',
+      executionDenied: execStatus === 'denied',
+      verificationProvided: execVer.provided,
+      reason: execReason,
+    };
+
     // 签署者：AI 裁决器就是 verdict 的 signer；必须与提交时的模型身份一致。
     const signerNorm = normalizeSigner(receipt.signer);
     if (!signerNorm) {
@@ -397,10 +813,94 @@ export function verifyVerdictChain({ inputCommit, verdictReceipt, deal = null } 
       }
     }
 
-    // 负面记录：存在、格式正确、无执行收据时必须写明未核查执行。
-    const nrErrors = validateNegativeRecord(receipt.negativeRecord, { hasExecutionReceipt: commitERC !== null });
-    if (nrErrors.length) errors.push(...nrErrors);
+    // 负面记录：存在、格式正确、无执行收据时必须写明未核查执行；
+    // 有执行锚点但未获执行侧验证时，必须诚实列出未验证的跨层事实。
+    const requiresCrossLayerUnverified = commitERC !== null && execStatus !== 'verified';
+    const nrRes = validateNegativeRecord(receipt.negativeRecord, {
+      hasExecutionReceipt: commitERC !== null,
+      requiresCrossLayerUnverified,
+    });
+    if (nrRes.errors.length) errors.push(...nrRes.errors);
     else checked.negativeRecord = true;
+    result.crossLayer = {
+      status: execStatus === 'verified'
+        ? 'verified'
+        : (execStatus === 'denied' || execStatus === 'invalid'
+          ? 'denied'
+          : (execStatus === 'none' ? 'not_applicable' : 'unverified')),
+      executionVerified: execStatus === 'verified',
+      executionDenied: execStatus === 'denied' || execStatus === 'invalid',
+      negativeRecordListsUnverifiedCrossLayerFact: !!nrRes.crossLayerUnverifiedItem,
+    };
+    if (requiresCrossLayerUnverified && !nrRes.crossLayerUnverifiedItem) {
+      errors.push('negativeRecord must honestly list an unverified cross-layer execution fact');
+    }
+
+    // 规格4：撤销生效时间以 deal 链上的日志顺序为准；提交的撤销快照必须与链一致，
+    // 回填/伪造的生效时间（claimed at 与链位置冲突）被拒绝，绝不静默翻盘。
+    const snapRevocations = isObject(snapshot) ? (snapshot.revocations ?? null) : null;
+    const commitRevocations = commitObj?.revocations ?? null;
+    if (commitObj && commitRevocations !== null && commitRevocations !== undefined
+      && (snapRevocations === null || canon(commitRevocations) !== canon(snapRevocations))) {
+      errors.push('committed revocations snapshot does not match the committed input snapshot');
+    }
+    let revOk = true;
+    let revConflicts = [];
+    let revEntries = [];
+    let revDistinct = null;
+    if (snapRevocations !== null && snapRevocations !== undefined) {
+      revDistinct = snapRevocations;
+    }
+    if (revDistinct !== null) {
+      const vr = validateRevocationSnapshot(revDistinct);
+      revOk = revOk && vr.ok;
+      if (!vr.ok) errors.push(...vr.errors);
+      revConflicts = [...vr.conflicts];
+      revEntries = vr.entries;
+      if (deal != null) {
+        const cross = validateRevocationSnapshotAgainstDeal(revDistinct, deal);
+        revOk = revOk && cross.ok;
+        if (!cross.ok) {
+          for (const e of cross.errors) if (!errors.includes(e)) errors.push(e);
+        }
+        revConflicts = [...revConflicts, ...cross.conflicts];
+      }
+      result.revocationTiming = {
+        ruleId: REVOCATION_POSITION_RULE_ID,
+        snapshotPresent: true,
+        legacyUncommitted: false,
+        ok: revOk,
+        conflicts: revConflicts,
+        entries: revEntries,
+      };
+    } else if (deal != null && Array.isArray(deal.authorityRevocations) && deal.authorityRevocations.length) {
+      // 旧版链没有提交快照：仍按同一规则对当前 deal 链复算并暴露时间冲突。
+      const legacySnap = revocationChainSnapshot(deal, deal.authorityRevocations);
+      const lv = validateRevocationSnapshot(legacySnap);
+      const cross = validateRevocationSnapshotAgainstDeal(legacySnap, deal);
+      revOk = lv.ok && cross.ok;
+      for (const e of [...lv.errors, ...cross.errors]) if (!errors.includes(e)) errors.push(e);
+      revConflicts = [...lv.conflicts, ...cross.conflicts];
+      revEntries = lv.entries;
+      result.revocationTiming = {
+        ruleId: REVOCATION_POSITION_RULE_ID,
+        snapshotPresent: false,
+        legacyUncommitted: true,
+        ok: revOk,
+        conflicts: revConflicts,
+        entries: revEntries,
+      };
+    } else {
+      result.revocationTiming = {
+        ruleId: REVOCATION_POSITION_RULE_ID,
+        snapshotPresent: false,
+        legacyUncommitted: false,
+        ok: true,
+        conflicts: [],
+        entries: [],
+      };
+    }
+    checked.revocationTiming = revOk;
 
     // 裁决内容与收据整体完整性。
     if (!isObject(receipt.verdict)) {

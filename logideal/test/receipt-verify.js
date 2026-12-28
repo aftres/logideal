@@ -565,7 +565,7 @@ try {
     assert.equal(r.authorityRevocations.digestMatches, false);
     assert.ok(r.errors.some((e) => /does not match record\.authorityRevocations/.test(e)));
 
-    // 11.2 refundQuest 路径（cancel + refund 记录）同样可导出并离线复算
+    // 11.2 refundQuest 路径（timeout + refund 记录）同样可导出并离线复算
     const qDeal = await postQuest(store, {
       client: alice.walletId, title: '取消退款收据', filePath: money,
       faceValue: '1 图片币', terms: '送达即完成', timeoutSec: 3600, signer: alice,
@@ -574,6 +574,13 @@ try {
     revokeAgentAuthority(store, qDeal.id, alice.walletId, {
       agent: 'external-agent-42', principal: 'hero', reason: 'revoked external agent', signer: alice,
     });
+    // 规格2：撤销不提供即时退款；走原超时兜底路径（将 createdAt 回拨到超时之前）。
+    await assert.rejects(
+      () => refundQuest(store, qDeal.id, { caller: alice.walletId }),
+      /not timed out/,
+      'revocation does not create an immediate refund shortcut',
+    );
+    store.get(qDeal.id).createdAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
     await refundQuest(store, qDeal.id, { caller: alice.walletId });
     const qFailed = store.get(qDeal.id);
     assert.equal(qFailed.state, 'failed');

@@ -10,6 +10,9 @@ import { escrow } from './escrow.js';
 import { createCapsule, capsuleCommit, fileKeyAad, keyCommit, x25519PublicFromB64 } from './filekey.js';
 import { getAdjudicator, propositionGate, adjudicatorIdentityOf, AML_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_SHA256 } from './adjudicator.js';
 import { commitVerdictInput, buildVerdictReceipt, DEFAULT_NEGATIVE_ITEMS } from './verdict-audit.js';
+import {
+  authorityAnchor, evaluateRevocationTiming, REVOCATION_POSITION_RULE_ID,
+} from './revocation-rule.js';
 import { ConnectorRegistry } from './connector.js';
 import { getRail, railLock, railRelease, railRefund, railAfterAcceptSync, railFund, railVerifyExecution } from './rail.js';
 import { checkAuthority, isAuthorityBlocked, describeAuthorityResult } from './authority.js';
@@ -382,26 +385,17 @@ export function activeAuthorityRevocations(d, nowMs = Date.now()) {
   });
 }
 
-// 规格1时间语义：撤回只管撤销之后 agent 还能做什么；已经交付/已裁决的活按原条款评估。
-// 锚点取最早的交付/裁决/结算时刻；老证据流程（无 deadlines/delivery）没有锚点，撤销照常生效。
+// 规格1/4时间语义：撤回只管撤销之后 agent 还能做什么；已经交付/已裁决的活按原条款评估。
+// 锚点取最早的交付/裁决/异议/结算时刻（有 deal.log 时按链上位置，legacy/manual 回退到时间戳）。
+// 老证据流程（无 deadlines/delivery）没有锚点，撤销照常生效。
 export function authorityEvaluationAnchorMs(d) {
-  const times = [
-    d?.delivery?.at,
-    d?.verdict?.at,
-    d?.review?.objection?.at,
-    d?.release?.at,
-    d?.refund?.at,
-  ].map(strictIsoMs).filter(Number.isFinite);
-  return times.length ? Math.min(...times) : NaN;
+  return authorityAnchor(d).atMs;
 }
 
-// 纯函数：撤销时刻是否晚于（或等于）交付/裁决时刻。
-// true = 事后撤权，不翻盘已交付工作，不把 release 强降成 refund，也不阻断按原条款放行。
+// 纯函数：撤销是否晚于（或等于）交付/裁决锚点。
+// 规格4 REP-1：有日志链位置时以链位置为准，claimed at 只是元数据；回填/前移时间不得静默翻盘。
 export function isPostDeliveryRevocation(d, rev) {
-  const anchor = authorityEvaluationAnchorMs(d);
-  if (!Number.isFinite(anchor)) return false;
-  const at = strictIsoMs(rev?.at);
-  return Number.isFinite(at) && at >= anchor;
+  return evaluateRevocationTiming(d, rev).effectiveRelation === 'post';
 }
 
 // 外部授权结果的撤销时刻：provider 明确给出 revokedAt 时优先（外部记录为真值），
@@ -419,12 +413,17 @@ function externalRevocationAt(d, result, side, agent) {
 // 外部阻断是否属于「已交付/已裁决之后」的事后撤权，与本地 isPostDeliveryRevocation 同规则。
 function isPostDeliveryExternalBlock(d, result, side, agent) {
   if (!isAuthorityBlocked(result)) return false;
-  const anchor = authorityEvaluationAnchorMs(d);
-  if (!Number.isFinite(anchor)) return false;
-  const at = externalRevocationAt(d, result, side, agent);
-  if (!at) return false;
-  const atMs = strictIsoMs(at);
-  return Number.isFinite(atMs) && atMs >= anchor;
+  if (typeof result?.revokedAt === 'string' && Number.isFinite(strictIsoMs(result.revokedAt))) {
+    const anchor = authorityEvaluationAnchorMs(d);
+    if (!Number.isFinite(anchor)) return false;
+    return strictIsoMs(result.revokedAt) >= anchor;
+  }
+  // 无 provider revokedAt 时回退到本地同引用/同侧撤销条目，并按日志链位置判时间。
+  const revs = activeAuthorityRevocations(d);
+  const byRef = result?.reference ? revs.find((r) => r.authorityRecordRef === result.reference) : null;
+  const rev = byRef ?? revs.find((r) => (r.principal ?? 'hero') === side && agent && r.agent === agent);
+  if (!rev) return false;
+  return evaluateRevocationTiming(d, rev).effectiveRelation === 'post';
 }
 
 // Optional external authority check (Agent Passport / CAAR provider). No active
@@ -1188,6 +1187,11 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
       autoConfirmed: !!opts.autoConfirmed,
     } : null,
     executionReceipt: opts.executionReceipt ?? null,
+    // 规格3：系统新生成收据显式声明锚点层；无执行收据时明确声明 none，
+    // 既不再静默，也保持直接调用 commitVerdictInput 的旧版 Z-1/Z-2 哈希兼容。
+    executionAnchor: opts.executionAnchor !== undefined
+      ? opts.executionAnchor
+      : (opts.executionReceipt ? 'auto' : { layer: 'none', anchorType: 'none', reference: null }),
     adjudicatorIdentity: verdictIdentity,
   });
   const prev = d.state;
@@ -1224,15 +1228,41 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   // AI / mock / manual / autoConfirm 全部适用；交付/裁决之后的事后撤权不翻盘原条款评估。
   // client 侧撤销只阻断交付前的 autoConfirmQuest，client 本人 manual 裁决仍可处置自己的钱。
   // 方向只更保守（release → refund），与 propositionGate 同向。
-  const revokedHero = activeAuthorityRevocations(d)
-    .find((r) => (r.principal ?? 'hero') === 'hero' && !isPostDeliveryRevocation(d, r));
+  const revocationTimings = activeAuthorityRevocations(d).map((r) => ({
+    rev: r,
+    timing: evaluateRevocationTiming(d, r),
+  }));
+  const revokedHero = revocationTimings
+    .find(({ rev, timing }) => (rev.principal ?? 'hero') === 'hero' && timing.effectiveRelation !== 'post');
   if (verdict.outcome === 'release' && revokedHero) {
+    const { rev: rv, timing } = revokedHero;
     verdict = {
       ...verdict,
       outcome: 'refund',
       ratio: 0,
-      reason: `agent authority revoked at ${revokedHero.at}${revokedHero.authorityRecordRef ? ` (${revokedHero.authorityRecordRef})` : ''}${verdict.reason ? ` | prior verdict: ${verdict.reason}` : ''}`,
-      gate: { ...(verdict.gate || {}), authorityRevoked: revokedHero.at },
+      reason: `agent authority revoked at ${timing.effectiveAt ?? rv.at}${rv.authorityRecordRef ? ` (${rv.authorityRecordRef})` : ''}${verdict.reason ? ` | prior verdict: ${verdict.reason}` : ''}`,
+      gate: { ...(verdict.gate || {}), authorityRevoked: rv.at },
+    };
+  }
+  // 规格4：明确标出 claimed at 与链位置冲突的撤销输入（绝不静默改变裁决结果）。
+  const timingConflicts = revocationTimings
+    .filter(({ timing }) => timing.timeConflict)
+    .map(({ rev: rv, timing }) => ({
+      agent: rv.agent,
+      principal: rv.principal ?? 'hero',
+      claimedAt: timing.claimedAt,
+      claimedRelation: timing.claimedRelation,
+      effectiveRelation: timing.effectiveRelation,
+      conflictKind: timing.conflictKind,
+      positionIndex: timing.position ? timing.position.index : null,
+    }));
+  if (timingConflicts.length) {
+    verdict = {
+      ...verdict,
+      authorityRevocationTiming: {
+        ruleId: REVOCATION_POSITION_RULE_ID,
+        conflicts: timingConflicts,
+      },
     };
   }
   // Optional external authority provider: fail closed on hero-side non-valid
@@ -1358,12 +1388,9 @@ export async function refundQuest(store, id, opts = {}) {
   if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not refundable`);
   const caller = opts.caller ?? null;
   const now = Date.now();
-  // 有效撤销存在时，委托方可立即取消/退款闭环（accepted 未交付、adjudicating 不等 respondBy），
-  // 不必等交付截止/异议复核结束；只放行委托方本人，方向始终更保守。
-  // 撤权只管之后：仅交付/裁决前生效的撤销可走即时取消捷径；
-  // 已交付后撤权不得借 refundQuest 绕过「已交付按原条款评估」。
-  const hasRevocation = activeAuthorityRevocations(d)
-    .filter((r) => !isPostDeliveryRevocation(d, r)).length > 0;
+  // 规格2：授权撤销不是取消，也不改变付款方合同结算权或退款时限。
+  // 不再提供「有撤销即可立即退款」捷径；只按原期限/复核窗口/超时规则退款，
+  // 交付/裁决前的撤销仍可由双方走 settleQuest（manual refund / 降级）处理。
   let isCancel = false;
   let cancelReason = '';
   if (d.deadlines) {
@@ -1378,36 +1405,22 @@ export async function refundQuest(store, id, opts = {}) {
     } else if (d.state === 'accepted') {
       // 已交付 = 进入确认/复核流程，不能再走退款；未交付且过了交付截止 + 24h 缓冲，委托方可手动取消。
       if (d.delivery) throw new Error('这张委托已经交付；请走确认收货或有异议流程');
-      if (caller === d.client && hasRevocation) {
-        isCancel = true;
-        cancelReason = 'cancelled by client — agent authority revoked';
-      } else {
-        const graceMs = (d.deadlines.deliveryGraceSec ?? 0) * 1000;
-        const base = Date.parse(d.deadlines.deliverBy) + graceMs;
-        if (now < base) {
-          throw new Error(`交付截止还没过（含 ${Math.round(graceMs / 3600000)} 小时缓冲，${new Date(base).toISOString()}），不能取消`);
-        }
-        if (caller !== d.client) throw new Error('交付截止已过，只有委托方可以手动取消并退款');
-        isCancel = true;
-        cancelReason = 'cancelled by client — hero missed the delivery deadline';
+      const graceMs = (d.deadlines.deliveryGraceSec ?? 0) * 1000;
+      const base = Date.parse(d.deadlines.deliverBy) + graceMs;
+      if (now < base) {
+        throw new Error(`交付截止还没过（含 ${Math.round(graceMs / 3600000)} 小时缓冲，${new Date(base).toISOString()}），不能取消`);
       }
+      if (caller !== d.client) throw new Error('交付截止已过，只有委托方可以手动取消并退款');
+      isCancel = true;
+      cancelReason = 'cancelled by client — hero missed the delivery deadline';
     } else {
-      // adjudicating：有效撤销时委托方可立即退款；否则等异议复核时限过后再兜底退款。
-      if (caller === d.client && hasRevocation) {
-        isCancel = true;
-        cancelReason = 'cancelled by client — agent authority revoked';
-      } else {
-        const respondBy = d.review?.objection?.respondBy ? Date.parse(d.review.objection.respondBy) : null;
-        if (!respondBy || now < respondBy) throw new Error('异议复核还没结束，不能退款');
-      }
+      // adjudicating：等异议复核时限过后再兜底退款（撤销不能绕过 respondBy 复核窗口）。
+      const respondBy = d.review?.objection?.respondBy ? Date.parse(d.review.objection.respondBy) : null;
+      if (!respondBy || now < respondBy) throw new Error('异议复核还没结束，不能退款');
     }
   } else {
     isCancel = d.state === 'posted' && caller != null && caller === d.client;
     if (isCancel) cancelReason = 'cancelled by client — nobody took the quest';
-    else if (caller === d.client && hasRevocation && (d.state === 'accepted' || d.state === 'adjudicating')) {
-      isCancel = true;
-      cancelReason = 'cancelled by client — agent authority revoked';
-    }
     if (!isCancel) {
       const expiresAt = new Date(d.createdAt).getTime() + d.timeoutSec * 1000;
       if (now < expiresAt) throw new Error(`deal ${id} not timed out`);

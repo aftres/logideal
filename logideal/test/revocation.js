@@ -11,7 +11,7 @@ import {
   deliverQuest, submitEvidence, settleQuest, autoConfirmQuest, refundQuest,
   buildRecord, dealSnapshot, normalizeDeadlines,
   sign as walletSign, makeDealReceipt, verifyDealReceipt,
-  publicKeyB64, verifyWithKey,
+  publicKeyB64, verifyWithKey, REVOCATION_OUTCOME_MATRIX,
 } from '../src/index.js';
 import { objectQuest, askHearing, answerHearing, isPostDeliveryRevocation, authorityEvaluationAnchorMs } from '../src/deal.js';
 import { registerAuthorityProvider, setActiveAuthorityProvider } from '../src/authority.js';
@@ -439,18 +439,27 @@ try {
     assert.equal(ownerRelease.verdict.gate?.authorityRevoked, undefined);
   }
 
-  // ===== 7. 三条即时退款路径 =====
+  // ===== 7. 规格2：撤销不是取消，不提供绕过期限/复核窗口的即时退款捷径 =====
   {
-    // (a) accepted + 无 delivery + client 撤销 agent → refundQuest 立即退款，不等交付截止
+    // (a) accepted + 无 delivery + client 撤销 agent → refundQuest 仍须等交付截止（无即时退款捷径）
     const w = wallets('refund-accepted');
     const d = await newDeal(w, 'refund-accepted');
     accept(w, d);
     revokeAgentAuthority(w.clientStore, d.id, w.client.walletId, {
       agent: 'client-agent-1', principal: 'client', signer: w.client, signerWalletId: w.client.walletId, mirrors: [w.heroStore],
     });
+    await assert.rejects(
+      () => refundQuest(w.clientStore, d.id, { caller: w.client.walletId, mirrors: [w.heroStore] }),
+      /交付截止还没过/,
+      'client revocation does not create an immediate refund shortcut',
+    );
+    // 到期后按原期限规则可正常取消退款；原因记录为错过交付期限，不是撤销取消。
+    const deadlineDeal = w.clientStore.get(d.id);
+    deadlineDeal.deadlines.deliverBy = iso(Date.now() - 2 * HOUR);
+    deadlineDeal.deadlines.deliveryGraceSec = 0;
     const refunded = await refundQuest(w.clientStore, d.id, { caller: w.client.walletId, mirrors: [w.heroStore] });
     assert.equal(refunded.state, 'failed');
-    assert.match(refunded.verdict.reason, /agent authority revoked/);
+    assert.match(refunded.verdict.reason, /hero missed the delivery deadline/);
     assert.equal(w.heroStore.get(d.id).state, 'failed', 'refund mirrored');
 
     // (b) accepted + 交付前撤权 + 已交付 → autoConfirmQuest 明确指向 manual settle refund，refundQuest 不可用但闭环可走通
@@ -478,8 +487,8 @@ try {
     assert.equal(settledRefund.state, 'failed');
     assert.equal(settledRefund.verdict.outcome, 'refund');
 
-    // (c) 交付前撤销 + adjudicating → refundQuest 允许 client 不等 respondBy 立即退款；
-    //     交付后撤销不得借这条捷径绕过「已交付按原条款评估」。
+    // (c) 交付前撤销 + adjudicating → refundQuest 不得绕过 respondBy 异议复核窗口（规格2 明确要求）。
+    //     复核时限过后才可按原兜底规则退款。
     const wc = wallets('refund-adjudicating');
     const dc = await newDeal(wc, 'refund-adjudicating');
     accept(wc, dc);
@@ -489,9 +498,16 @@ try {
     deliverQuest(wc.heroStore, dc.id, wc.hero.walletId, { mirrors: [wc.clientStore] });
     objectQuest(wc.clientStore, dc.id, wc.client.walletId, 'not as described', { mirrors: [wc.heroStore] });
     assert.equal(wc.clientStore.get(dc.id).state, 'adjudicating');
-    const early = await refundQuest(wc.clientStore, dc.id, { caller: wc.client.walletId, mirrors: [wc.heroStore] });
-    assert.equal(early.state, 'failed');
-    assert.match(early.verdict.reason, /agent authority revoked/);
+    await assert.rejects(
+      () => refundQuest(wc.clientStore, dc.id, { caller: wc.client.walletId, mirrors: [wc.heroStore] }),
+      /异议复核还没结束，不能退款/,
+      'client-side agent revocation must not bypass the objection review window',
+    );
+    const cd = wc.clientStore.get(dc.id);
+    cd.review.objection.respondBy = iso(Date.now() - 1000);
+    const afterWindow = await refundQuest(wc.clientStore, dc.id, { caller: wc.client.walletId, mirrors: [wc.heroStore] });
+    assert.equal(afterWindow.state, 'failed');
+    assert.match(afterWindow.verdict.reason, /timeout — fallback refund/);
     assert.equal(wc.heroStore.get(dc.id).state, 'failed');
 
     // (c2) 交付后撤权：adjudicating 未到 respondBy，refundQuest 必须拒绝即时退款
@@ -777,22 +793,81 @@ try {
       assert.equal(downgraded.verdict.gate.externalAuthority.status, 'revoked');
       assert.equal(downgraded.state, 'failed');
 
-      // 退款/超时安全路径永不阻断
+      // 退款/超时安全路径永不因外部 provider 阻断（但撤销本身不再给出即时退款捷径）
       const wc = wallets('ext-refund-safety');
       const dc = await newDeal(wc, 'ext-refund-safety');
       accept(wc, dc);
       revokeAgentAuthority(wc.clientStore, dc.id, wc.client.walletId, {
         agent: 'client-agent-1', principal: 'client', mirrors: [wc.heroStore],
       });
+      await assert.rejects(
+        () => refundQuest(wc.clientStore, dc.id, { caller: wc.client.walletId, mirrors: [wc.heroStore] }),
+        /交付截止还没过/,
+        'revocation is not cancellation: normal deadline still applies',
+      );
+      const cdd = wc.clientStore.get(dc.id);
+      cdd.deadlines.deliverBy = iso(Date.now() - 2 * HOUR);
+      cdd.deadlines.deliveryGraceSec = 0;
       const safeRefund = await refundQuest(wc.clientStore, dc.id, { caller: wc.client.walletId, mirrors: [wc.heroStore] });
-      assert.equal(safeRefund.state, 'failed', 'refundQuest never blocked by external provider');
+      assert.equal(safeRefund.state, 'failed', 'refundQuest deadline path never blocked by external provider');
       setActiveAuthorityProvider(null);
     } finally {
       setActiveAuthorityProvider(null);
     }
   }
 
-  console.log('✅ revocation v2.1 tests passed (matrix/by-client-revokes-hero/5-gates/sig-verify/fail-closed/hardening/unsigned/settlement-gate/3-refund-paths/idempotent/mirror/backward-compatible/post-delivery-time-semantics/external-provider-time-semantics)');
+  // ===== 14. 规格4：链位置优先——回填/前移 claimed at 不能翻转已裁决结果 =====
+  {
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+    // (a) 交付后撤权被回填到交付前：链位置仍是 post-delivery，release 保持 release，并明确标记 backdated
+    const w = wallets('backdated-post-revoke');
+    const d = await newDeal(w, 'backdated-post-revoke');
+    accept(w, d);
+    await tick();
+    deliverQuest(w.heroStore, d.id, w.hero.walletId, { mirrors: [w.clientStore] });
+    const deliveredAt = w.clientStore.get(d.id).delivery.at;
+    const revoked = revokeAgentAuthority(w.clientStore, d.id, w.client.walletId, {
+      agent: w.hero.walletId, principal: 'hero', reason: 'after delivery', mirrors: [w.heroStore],
+    });
+    // 篡改 claimed at 到交付前 1ms（仍晚于 acceptedAt），企图触发 release→refund 降级
+    revoked.authorityRevocations[0].at = new Date(Date.parse(deliveredAt) - 1).toISOString();
+    assert.equal(isPostDeliveryRevocation(revoked, revoked.authorityRevocations[0]), true,
+      'chain position controls: revocation log entry is after delivered');
+    const kept = await settleQuest(w.clientStore, d.id, 'manual', {
+      outcome: 'release', party: w.client.walletId, reason: 'delivered work evaluated under original terms',
+      signers: { client: w.client, hero: w.hero }, mirrors: [w.heroStore],
+    });
+    assert.equal(kept.verdict.outcome, 'release', 'backdated claimed at cannot flip post-delivery release into refund');
+    assert.equal(kept.verdict.authorityRevocationTiming.ruleId, 'REP-1');
+    assert.equal(kept.verdict.authorityRevocationTiming.conflicts[0].conflictKind, 'backdated');
+
+    // (b) 交付前撤权被前移到交付后：链位置仍是 pre-delivery，release 仍降级 refund，并标记 forward-dated
+    const w2 = wallets('forward-dated-pre-revoke');
+    const d2 = await newDeal(w2, 'forward-dated-pre-revoke');
+    accept(w2, d2);
+    await tick();
+    const rev2 = revokeAgentAuthority(w2.clientStore, d2.id, w2.client.walletId, {
+      agent: 'hero-subagent', principal: 'hero', reason: 'before delivery', mirrors: [w2.heroStore],
+    });
+    deliverQuest(w2.heroStore, d2.id, w2.hero.walletId, { mirrors: [w2.clientStore] });
+    const d2delivered = w2.clientStore.get(d2.id).delivery.at;
+    w2.clientStore.get(d2.id).authorityRevocations[0].at = new Date(Date.parse(d2delivered) + 60000).toISOString();
+    assert.equal(isPostDeliveryRevocation(w2.clientStore.get(d2.id), w2.clientStore.get(d2.id).authorityRevocations[0]), false,
+      'chain position controls: revocation log entry precedes delivered');
+    const down = await settleQuest(w2.clientStore, d2.id, 'manual', {
+      outcome: 'release', party: w2.client.walletId, reason: 'try release',
+    });
+    assert.equal(down.verdict.outcome, 'refund', 'forward-dated claimed at cannot avoid pre-delivery refund downgrade');
+    assert.equal(down.verdict.authorityRevocationTiming.conflicts[0].conflictKind, 'forward-dated');
+
+    // (c) 离线裁决链快照对上述回填输入拒绝（测试在 verdict-audit.js）；此处确认矩阵常量为 4 格齐全
+    const matrix = REVOCATION_OUTCOME_MATRIX.cells;
+    assert.deepEqual(Object.keys(matrix).sort(), [
+      'post-delivery/client', 'post-delivery/hero', 'pre-delivery/client', 'pre-delivery/hero',
+    ]);
+  }
+
+  console.log('✅ revocation v2.1 tests passed (matrix/by-client-revokes-hero/5-gates/sig-verify/fail-closed/hardening/unsigned/settlement-gate/3-refund-paths/idempotent/mirror/backward-compatible/post-delivery-time-semantics/external-provider-time-semantics/REP-1-chain-position/backdated+forward-dated)');
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

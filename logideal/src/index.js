@@ -1,5 +1,5 @@
 // LogiDeal v0.1 — public exports（模块化：任何模块可独立 import，供 opencode/Agent 复用）
-export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationAllowed, checkAuthorityRevocationPolicy, checkAuthorityRevocationEntry, authorityRevocationGateScope, authorityRevocationPayload, verifyAuthorityRevocationSignature, REVOCATION_CLOCK_SKEW_MS, syncMirrors, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
+export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationAllowed, checkAuthorityRevocationPolicy, checkAuthorityRevocationEntry, authorityRevocationGateScope, authorityRevocationPayload, verifyAuthorityRevocationSignature, REVOCATION_CLOCK_SKEW_MS, authorityEvaluationAnchorMs, isPostDeliveryRevocation, syncMirrors, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
 export {
   escrow, loadOrCreateWalletKey,
   exportRawKey, importSealedKey, sealKeyToPublic, openKeyFromPrivate,
@@ -26,10 +26,18 @@ export {
 } from './adjudicator.js';
 export {
   VERDICT_INPUT_COMMIT_SCHEMA, VERDICT_RECEIPT_SCHEMA, NEGATIVE_RECORD_SCHEMA,
+  EXECUTION_ANCHOR_SCHEMA, EXECUTION_ANCHOR_TYPES,
   VERDICT_AUDIT_SEMANTICS, DEFAULT_NEGATIVE_ITEMS,
   dealVerdictInput, normalizeAdjudicatorIdentity, commitVerdictInput,
   buildVerdictReceipt, verifyVerdictChain,
+  normalizeExecutionAnchor, inferExecutionAnchor,
 } from './verdict-audit.js';
+export {
+  REVOCATION_POSITION_RULE_ID, AUTHORITATIVE_REVOCATION_RULE, REVOCATION_OUTCOME_MATRIX,
+  strictIsoMs as strictRevocationIsoMs, authorityAnchor, revocationChainPosition,
+  evaluateRevocationTiming, isPostDeliveryRevocationByRule, revocationChainSnapshot,
+  validateRevocationSnapshot, validateRevocationSnapshotAgainstDeal,
+} from './revocation-rule.js';
 export {
   registerAuthorityProvider, getAuthorityProvider, listAuthorityProviders,
   setActiveAuthorityProvider, activeAuthorityProviderName, checkAuthority,

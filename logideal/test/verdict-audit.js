@@ -277,4 +277,197 @@ flipped.verdictSha256 = createHash('sha256').update(canonicalize(flipped.verdict
 rehashReceipt(flipped);
 assertFails(verifyVerdictChain({ inputCommit: manualCommit, verdictReceipt: flipped, deal }), /verdictInput\.outcome/, 'committed manual outcome must bind rendered verdict');
 
-console.log('✅ verdict-audit tests passed (pre-verdict commit / offline recompute / tamper detection / negativeRecord / no execution receipt / AER-1 optional plugin fail-closed + local verifier / bare run / negativeRecord honesty / manual input commit)');
+// ===== 9. 规格3：执行锚点显式声明 + 离线暴露执行侧否认 + negativeRecord 诚实 =====
+// 无执行收据也可显式声明 none（新版本收据不再静默；旧版未声明收据仍兼容）
+const noneCommit = commitVerdictInput({
+  deal,
+  adjudicatorIdentity: identity,
+  executionAnchor: { layer: 'none', anchorType: 'none', reference: null },
+});
+assert.equal(noneCommit.executionAnchor.anchorType, 'none');
+assert.equal(noneCommit.executionAnchor.layer, 'none');
+const noneReceipt = buildVerdictReceipt({
+  inputCommit: noneCommit, verdict, signer: identity, negativeRecord,
+});
+assert.equal(noneReceipt.executionAnchor.anchorType, 'none', 'explicit none anchor is declared on receipt');
+res = verifyVerdictChain({ inputCommit: noneCommit, verdictReceipt: noneReceipt, deal });
+assert.equal(res.ok, true, JSON.stringify(res.errors));
+assert.equal(res.executionAnchor.declared, true);
+assert.equal(res.executionAnchor.status, 'none');
+assert.equal(res.executionAnchor.executionVerified, false);
+assert.equal(res.crossLayer.status, 'not_applicable');
+const anchoredCommit = commitVerdictInput({
+  deal,
+  adjudicatorIdentity: identity,
+  executionReceipt: aer1Evidence,
+  executionAnchor: {
+    layer: 'execution',
+    anchorType: 'output_hash',
+    reference: aer1.output_commitment,
+    source: 'aer1-output-commitment',
+  },
+});
+assert.equal(anchoredCommit.executionAnchor.layer, 'execution');
+assert.equal(anchoredCommit.executionAnchor.anchorType, 'output_hash');
+assert.equal(anchoredCommit.executionAnchor.reference, aer1.output_commitment);
+assert.equal(anchoredCommit.input.executionAnchor.anchorType, 'output_hash');
+const anchoredReceipt = buildVerdictReceipt({
+  inputCommit: anchoredCommit,
+  verdict,
+  signer: identity,
+  negativeRecord: { unchecked: aer1NegativeItems(noVerifier) },
+});
+assert.equal(anchoredReceipt.executionAnchor.anchorType, 'output_hash', 'receipt explicitly declares its anchor');
+res = verifyVerdictChain({ inputCommit: anchoredCommit, verdictReceipt: anchoredReceipt, deal });
+assert.equal(res.ok, true, `declared anchor chain must verify: ${JSON.stringify(res.errors)}`);
+assert.equal(res.executionAnchor.declared, true);
+assert.equal(res.executionAnchor.status, 'unverified', 'no execution-side verifier -> never claims verified');
+assert.equal(res.executionAnchor.executionVerified, false);
+assert.equal(res.crossLayer.status, 'unverified');
+assert.equal(res.crossLayer.negativeRecordListsUnverifiedCrossLayerFact, true);
+
+// 执行层明确否认锚点 → 离线复算暴露 denied，绝不静默通过
+const deniedRes = verifyVerdictChain({
+  inputCommit: anchoredCommit,
+  verdictReceipt: anchoredReceipt,
+  deal,
+  executionVerification: { status: 'revoked', reason: 'execution receipt was revoked upstream' },
+});
+assert.equal(deniedRes.ok, false, 'execution-side denial must fail offline recomputation');
+assert.equal(deniedRes.executionAnchor.status, 'denied');
+assert.equal(deniedRes.executionAnchor.executionDenied, true);
+assert.equal(deniedRes.crossLayer.status, 'denied');
+assert.ok(deniedRes.errors.some((e) => /execution side denied the declared execution anchor/.test(e)), JSON.stringify(deniedRes.errors));
+
+// 执行侧确认的锚点引用必须与声明一致；不一致视为否认
+const mismatchRes = verifyVerdictChain({
+  inputCommit: anchoredCommit,
+  verdictReceipt: anchoredReceipt,
+  deal,
+  executionVerification: { status: 'verified', reference: 'sha256:' + 'f'.repeat(64) },
+});
+assert.equal(mismatchRes.ok, false);
+assert.equal(mismatchRes.executionAnchor.status, 'denied');
+assert.equal(mismatchRes.crossLayer.executionDenied, true);
+
+// 提供匹配锚点的 verified 结果 → 状态 verified
+const verifiedRes = verifyVerdictChain({
+  inputCommit: anchoredCommit,
+  verdictReceipt: anchoredReceipt,
+  deal,
+  executionVerification: { status: 'verified', reference: aer1.output_commitment },
+});
+assert.equal(verifiedRes.ok, true, JSON.stringify(verifiedRes.errors));
+assert.equal(verifiedRes.executionAnchor.status, 'verified');
+assert.equal(verifiedRes.crossLayer.status, 'verified');
+
+// 证明包挂接入口 verifyVerdictAudit 也可透传执行侧否认结论
+const anchoredProof = attachVerdictAudit(proof, { inputCommit: anchoredCommit, verdictReceipt: anchoredReceipt });
+const wrapperDenied = verifyVerdictAudit(anchoredProof, deal, {
+  executionVerification: { status: 'revoked', reason: 'execution receipt was revoked upstream' },
+});
+assert.equal(wrapperDenied.ok, false, 'verifyVerdictAudit must expose execution-side denial');
+assert.equal(wrapperDenied.executionAnchor.status, 'denied');
+assert.equal(wrapperDenied.crossLayer.status, 'denied');
+
+// negativeRecord 必须诚实列出未验证的跨层事实，不得在 unchecked 条目谎称已核查
+{
+  const nrMissing = clone(anchoredReceipt);
+  nrMissing.negativeRecord.unchecked = nrMissing.negativeRecord.unchecked
+    .filter((i) => !/^(?:aer1_local_verification|execution_layer_verification|cross_layer_verification|execution_anchor_verification)$/.test(i.item));
+  rehashReceipt(nrMissing);
+  assertFails(verifyVerdictChain({ inputCommit: anchoredCommit, verdictReceipt: nrMissing, deal }), /negativeRecord/, 'missing cross-layer unchecked fact');
+}
+{
+  const nrLie = clone(anchoredReceipt);
+  const item = nrLie.negativeRecord.unchecked.find((i) => i.item === 'aer1_local_verification');
+  item.reason = '已核查执行收据与全部结果';
+  rehashReceipt(nrLie);
+  assertFails(verifyVerdictChain({ inputCommit: anchoredCommit, verdictReceipt: nrLie, deal }), /negativeRecord/, 'cross-layer unchecked fact must not claim verified');
+}
+// 篡改已提交锚点（重算 receiptSha 也逃不过 commit 绑定）
+{
+  const badAnchor = clone(anchoredReceipt);
+  badAnchor.executionAnchor.reference = 'sha256:' + 'e'.repeat(64);
+  rehashReceipt(badAnchor);
+  assertFails(verifyVerdictChain({ inputCommit: anchoredCommit, verdictReceipt: badAnchor, deal }), /executionAnchor/, 'anchor tamper must fail commit binding');
+}
+// 旧版未显式声明锚点的收据仍兼容，但明确标记 declared=false 与推断来源
+res = verifyVerdictChain({ inputCommit: aer1Commit, verdictReceipt: aer1Receipt, deal });
+assert.equal(res.ok, true, JSON.stringify(res.errors));
+assert.equal(res.executionAnchor.declared, false);
+assert.equal(res.executionAnchor.source, 'inferred-from-legacy-executionReceipt');
+assert.equal(res.executionAnchor.status, 'unverified');
+
+// ===== 10. 规格4：撤销生效时间以 deal 日志链位置为准（REP-1），回填/前移不翻盘 =====
+const ruleDealBase = clone(deal);
+ruleDealBase.log = [
+  { event: 'delivered', at: '2026-12-27T00:00:00.000Z', by: 'hero-wallet-id' },
+  {
+    event: 'authority revoked', at: '2026-12-27T00:05:00.000Z',
+    by: 'client-wallet-id', agent: 'hero-wallet-id', principal: 'hero',
+  },
+];
+ruleDealBase.authorityRevocations = [{
+  at: '2026-12-27T00:05:00.000Z', by: 'client-wallet-id',
+  agent: 'hero-wallet-id', principal: 'hero', reason: 'after delivery',
+}];
+const postRevCommit = commitVerdictInput({ deal: ruleDealBase, adjudicatorIdentity: identity });
+assert.equal(postRevCommit.revocations.anchor.event, 'delivered');
+assert.equal(postRevCommit.revocations.entries[0].effectiveRelation, 'post');
+assert.equal(postRevCommit.input.revocations.entries[0].positionIndex, 1);
+const postRevReceipt = buildVerdictReceipt({ inputCommit: postRevCommit, verdict, signer: identity, negativeRecord });
+res = verifyVerdictChain({ inputCommit: postRevCommit, verdictReceipt: postRevReceipt, deal: ruleDealBase });
+assert.equal(res.ok, true, `post-delivery revocation chain must verify: ${JSON.stringify(res.errors)}`);
+assert.equal(res.revocationTiming.snapshotPresent, true);
+assert.equal(res.revocationTiming.ok, true);
+assert.deepEqual(res.revocationTiming.conflicts, []);
+
+// 回填 claimed at 到交付前，企图把 post-delivery 撤销伪装成 pre-delivery → 拒绝并标 backdated
+const backdatedDeal = clone(ruleDealBase);
+backdatedDeal.authorityRevocations[0].at = '2026-12-26T23:55:00.000Z';
+const backdatedCommit = commitVerdictInput({ deal: backdatedDeal, adjudicatorIdentity: identity });
+assert.equal(backdatedCommit.revocations.entries[0].effectiveRelation, 'post', 'chain position still post-delivery');
+assert.equal(backdatedCommit.revocations.entries[0].timeConflict, true);
+assert.equal(backdatedCommit.revocations.entries[0].conflictKind, 'backdated');
+const backdatedReceipt = buildVerdictReceipt({ inputCommit: backdatedCommit, verdict, signer: identity, negativeRecord });
+res = verifyVerdictChain({ inputCommit: backdatedCommit, verdictReceipt: backdatedReceipt, deal: backdatedDeal });
+assert.equal(res.ok, false, 'backdated effective-time input must be rejected offline');
+assert.equal(res.revocationTiming.conflicts[0].conflictKind, 'backdated');
+assert.ok(res.errors.some((e) => /conflicts with chain position.*backdated/.test(e)), JSON.stringify(res.errors));
+
+// 前移 claimed at 到交付后，企图把 pre-delivery 撤销伪装成 post-delivery → 拒绝并标 forward-dated
+const forwardDeal = clone(deal);
+forwardDeal.log = [
+  {
+    event: 'authority revoked', at: '2026-12-26T23:55:00.000Z',
+    by: 'client-wallet-id', agent: 'hero-wallet-id', principal: 'hero',
+  },
+  { event: 'delivered', at: '2026-12-27T00:00:00.000Z', by: 'hero-wallet-id' },
+];
+forwardDeal.authorityRevocations = [{
+  at: '2026-12-27T00:05:00.000Z', by: 'client-wallet-id',
+  agent: 'hero-wallet-id', principal: 'hero', reason: 'forward-dated',
+}];
+const forwardCommit = commitVerdictInput({ deal: forwardDeal, adjudicatorIdentity: identity });
+assert.equal(forwardCommit.revocations.entries[0].effectiveRelation, 'pre');
+assert.equal(forwardCommit.revocations.entries[0].timeConflict, true);
+assert.equal(forwardCommit.revocations.entries[0].conflictKind, 'forward-dated');
+const forwardReceipt = buildVerdictReceipt({ inputCommit: forwardCommit, verdict, signer: identity, negativeRecord });
+res = verifyVerdictChain({ inputCommit: forwardCommit, verdictReceipt: forwardReceipt, deal: forwardDeal });
+assert.equal(res.ok, false, 'forward-dated effective-time input must be rejected offline');
+assert.equal(res.revocationTiming.conflicts[0].conflictKind, 'forward-dated');
+
+// 伪造快照：改写位置/生效关系并重算 inputCommit/receiptSha，仍被链复算与 deal 交叉校验拦住
+{
+  const forgedCommit = clone(postRevCommit);
+  forgedCommit.input.revocations.entries[0].positionIndex = 0;
+  forgedCommit.input.revocations.entries[0].effectiveRelation = 'pre';
+  forgedCommit.inputCommit = createHash('sha256').update(canonicalize(forgedCommit.input)).digest('hex');
+  const forgedReceipt = buildVerdictReceipt({ inputCommit: forgedCommit, verdict, signer: identity, negativeRecord });
+  res = verifyVerdictChain({ inputCommit: forgedCommit, verdictReceipt: forgedReceipt, deal: ruleDealBase });
+  assert.equal(res.ok, false, 'forged revocation position snapshot must be rejected');
+  assert.ok(res.errors.some((e) => /chain position|position does not match|conflicts with chain position/.test(e)), JSON.stringify(res.errors));
+}
+
+console.log('✅ verdict-audit tests passed (pre-verdict commit / offline recompute / tamper detection / negativeRecord / no execution receipt / AER-1 optional plugin fail-closed + local verifier / bare run / negativeRecord honesty / manual input commit / explicit execution anchor + denial / REP-1 revocation chain position + backdated/forward-dated rejection)');

@@ -595,11 +595,15 @@ export function attachVerdictAudit(proof, { inputCommit, verdictReceipt }) {
 }
 
 // 接受挂接后的证明包或 verdictAudit 对象本身；语义同 verifyVerdictChain。
-export function verifyVerdictAudit(input, deal = null) {
+// opts 可继续透传执行侧校验结论 (executionVerification) 与撤销快照，供离线复算暴露执行侧否认。
+export function verifyVerdictAudit(input, deal = null, opts = {}) {
   const audit = input?.verdictAudit ?? input;
-  return verifyVerdictChain({
+  const args = {
     inputCommit: audit?.inputCommit,
     verdictReceipt: audit?.verdictReceipt,
     deal,
-  });
+  };
+  if (opts && opts.executionVerification !== undefined) args.executionVerification = opts.executionVerification;
+  if (opts && opts.revocations !== undefined) args.revocations = opts.revocations;
+  return verifyVerdictChain(args);
 }

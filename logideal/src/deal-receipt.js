@@ -587,14 +587,28 @@ export function verifyDealReceipt(input) {
     errors.push('refund receipt requires at least one valid authority revocation');
   }
   const confirmation = record.autoConfirmed === true ? 'auto' : (record.autoConfirmed === false ? 'reviewed' : null);
-  // 契约：任何有效撤销都会阻断 autoConfirmQuest；auto 确认与有效撤销并存 = 外部可见矛盾。
-  const confirmationConflict = confirmation === 'auto' && revs.validCount > 0;
+  // 规格2/4：矛盾检测必须区分撤销发生在交付/裁决前还是后（事后撤权不翻盘已交付工作）。
+  // 新单 record.deliveredAt 提供交付锚点；旧/无交付记录回退到 record.date（裁决时刻）。
+  const parseMs = (v) => {
+    if (typeof v !== 'string' || !v) return NaN;
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : NaN;
+  };
+  const deliveredMs = parseMs(record.deliveredAt);
+  const timingAnchorMs = Number.isFinite(deliveredMs) ? deliveredMs : parseMs(record.date);
+  const validEntries = revs.entries.filter((e) => e.valid);
+  const isPostDeliveryEntry = (e) => Number.isFinite(timingAnchorMs)
+    && Number.isFinite(parseMs(e.at)) && parseMs(e.at) >= timingAnchorMs;
+  const preDeliveryValidEntries = validEntries.filter((e) => !isPostDeliveryEntry(e));
+  const preDeliveryValidCount = preDeliveryValidEntries.length;
+  // 契约：交付/裁决前生效的有效撤销阻断 autoConfirmQuest；交付后的撤销按原条款放行。
+  const confirmationConflict = confirmation === 'auto' && preDeliveryValidCount > 0;
   if (confirmationConflict) {
-    errors.push('auto confirmation conflicts with active authority revocation(s) (any valid revocation must block autoConfirmQuest)');
+    errors.push('auto confirmation conflicts with active authority revocation(s) (any valid pre-delivery revocation must block autoConfirmQuest)');
   }
-  // 契约：hero 侧任一有效撤销 → release 强制降 refund；release 与 hero 有效撤销并存 = 矛盾。
+  // 契约：hero 侧交付/裁决前有效撤销 → release 强制降 refund；交付后 hero 侧撤权不翻盘 release。
   const releaseRevocationConflict = record.outcome === 'release'
-    && revs.validCount > 0 && revs.principals.includes('hero');
+    && preDeliveryValidEntries.some((e) => e.principal === 'hero');
   if (releaseRevocationConflict) {
     errors.push('release outcome conflicts with active hero-side authority revocation(s) (hero revocation must force refund)');
   }
@@ -617,6 +631,9 @@ export function verifyDealReceipt(input) {
       signedCount: revs.signedCount,
       principals: revs.principals,
       digest: revs.digest,
+      timingAnchor: Number.isFinite(deliveredMs) ? 'deliveredAt' : 'record.date',
+      preDeliveryValidCount,
+      postDeliveryValidCount: validEntries.length - preDeliveryValidCount,
       confirmationConflict,
       releaseRevocationConflict,
     },
