@@ -1,0 +1,61 @@
+APS PUBLIC CONFORMANCE CORPUS INDEPENDENT REPLAY - RAW RESULTS
+Date: 2026-12-29
+Replayer: LogiDeal (local-first prototype), Sean
+Corpus source: https://github.com/Agent-Authority-Conformance/aps-conformance-suite
+Corpus main HEAD: 51dfad1cc318f2c847ea473cffefae5a94d3544c (2026-12-27T20:18:15Z)
+Corpus version: 0.1.0 | License: Apache-2.0
+Environment: Node.js v22.23.4, npm 10.9.9, Windows
+Command (verbatim): npm ci --include=dev && npm test
+Mode A: official corpus runner, unmodified corpus files.
+
+1. DEPENDENCY INSTALL
+npm ci --include=dev: exit 0, 30 packages installed, 0 vulnerabilities.
+After install, the run makes no network calls (per corpus README).
+
+2. OFFICIAL GATE RESULT
+npm test: exit 0.
+Raw stdout+stderr: 4239 lines, SHA-256:
+  bab6993bf744a861ac4cc73ed2db20cb0bee97b49968b78124951e19c3994565
+Full raw output retained locally by the replayer; not cherry-picked.
+
+3. CORPUS VERIFIER SUMMARY (tsx runners/ts/verify.ts)
+APS conformance suite v0.1.0, fixtures: 13 files
+  bilateral-delegation         pass=10  fail=0  skip=0
+  inference-session            pass=4   fail=0  skip=3
+  instruction-provenance       pass=10  fail=0  skip=0
+  aivss-scenarios              pass=10  fail=0  skip=0
+  canonical-bytes              pass=18  fail=0  skip=1
+  accountability-record        pass=12  fail=0  skip=0
+  read-fidelity-receipt        pass=9   fail=0  skip=0
+  actionref-canonical          pass=6   fail=0  skip=0
+  bilateral-pair               pass=6   fail=0  skip=0
+  bilateral-golden             pass=2   fail=0  skip=0
+  merkle-root-parity           pass=6   fail=0  skip=0
+TOTAL: 97 vectors  pass=93  fail=0  skip=4
+
+The four skips are declared by the corpus itself, not failures:
+- 3 inference-session vectors (expired validity window, sequence gap,
+  replayed sequence) are declared unasserted negatives: no verifier in the
+  corpus evaluates validity windows or sequence continuity, and the vectors
+  carry no rejection_kind or expected_error_code to assert against. The
+  corpus marks them SKIP and does not count them as passing.
+- 1 canonical-bytes single-object preimage-diff fixture is an explicit skip,
+  deep-verified in runners/ts/canonical-bytes-qntm-v0.3.2.test.ts.
+The fail-loud test confirmed "skipped names == allowlist (no unexpected skip
+appearing)" and "no declared skip disappearing".
+
+Final PASSED line of the full gate:
+  PASSED: reference-boundary matched every presentation, every defective
+  policy matched its declared categories
+
+4. HONEST SCOPE NOTE
+This is a Mode A reproduction: the published corpus was installed unchanged
+and executed with its own official runner on this machine. It establishes
+that the published APS corpus reproduces cleanly here. It is NOT a claim
+that LogiDeal implements APS, that LogiDeal passes APS conformance, or that
+the two projects are interoperable. APS covers agent identity, delegation,
+revocation and signed action receipts; LogiDeal covers verdict chains and
+encrypted delivery. Section 7 of the LogiDeal promotion plan calls for
+replaying other parties' public corpora and publishing the raw results first;
+this record is that step. LogiDeal is an early local-first prototype with
+zero real users and zero deals.
