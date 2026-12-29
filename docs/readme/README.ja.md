@@ -10,11 +10,7 @@
 
 <div align="center">
 
-### 目次
-
-- [1. What：何であり、どの空白を埋めるのか](#what-ja)
-- [2. Why：なぜ結果が揺るがず信頼できるのか](#why-ja)
-- [3. How：3 つの入り口](#how-ja)
+### 目次[1️⃣ What](#what-ja)[2️⃣Why](#why-ja)[3️⃣How](#how-ja)
 
 </div>
 
