@@ -23,6 +23,8 @@
 5. 交付后由 AI 判断是否真执行，再自动进入结算；默认 `reviewSec=0` 即时放行。
 6. 安全问题请自己或让 agent 读源码。目前没有外部安全审计或公开审计报告，风险自担。
 
+![LogiDeal](../assets/hero-banner.jpg)
+
 <a id="what-cn"></a>
 
 ### 1. What：它是什么，解决什么缺口
