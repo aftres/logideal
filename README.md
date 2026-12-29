@@ -75,13 +75,6 @@ When a deal settles, both wallets' Ed25519 signatures, the deal snapshots, deliv
 
 ## <a id="3-how"></a>3. How
 
-| Layer                  | Implementation                                                                                         |
-| ---------------------- | ------------------------------------------------------------------------------------------------------ |
-| **Identity**           | Ed25519 key pair (`wallet = account = identity`); names are mutable labels, keys stay permanent.       |
-| **Escrow**             | AES-256-GCM local encryption with per-wallet keys; plaintext never touches disk; SHA-256 verification. |
-| **Optional Coin Rail** | Bitcoin 2-of-2 P2WSH PSBT preparation (prepare-only, never broadcasts).                                |
-| **Zero Bloat**         | Pure Node.js 18+ standard library (`0` runtime dependencies), single-file Web UI, `AGPL-3.0-only`.     |
-
 ### 1. For Dev (Co-Develop With Your Coding Agent)
 
 ![Minimalist Kernel and Pluggable Modules](docs/assets/for-dev.jpg)
