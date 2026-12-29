@@ -12,7 +12,13 @@
 
 </div>
 
-## <a id="english"></a>Contents[1️⃣ What](#1-what)[2️⃣Why](#2-why)[3️⃣How](#3-how)
+<div align="center">
+
+## <a id="english"></a>Contents
+
+[1️⃣ What](#1-what) · [2️⃣Why](#2-why) · [3️⃣How](#3-how)
+
+</div>
 
 ### Quick Start
 
