@@ -23,7 +23,7 @@
 5. 納品後に AI が実際に履行されたかを判定し、自動で決済へ進む（デフォルト `reviewSec=0` なら即時放行）。
 6. 安全性は自分で読むか agent にソースを読ませてください。外部セキュリティ監査や公開監査レポートはなく、利用は自己責任です。
 
-![LogiDeal](hero-banner.jpg)
+![LogiDeal](../assets/hero-banner.jpg)
 
 ### <a id="what-ja"></a>1. What：何であり、どの空白を埋めるのか
 
