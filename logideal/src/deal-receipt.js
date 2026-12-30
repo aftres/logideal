@@ -7,9 +7,9 @@
 //
 // 0.2.9 增加两类扩展，且「无撤销的 release 收据」逐字节/哈希形状完全不变：
 //   1. 撤销证据：带有效撤销时，顶层附 authorityRevocations 与 authorityRevocationsDigest；
-//   2. 撤销/退款收据（state==='failed' 且有有效撤销 + 已裁决/已退款）：
-//      top-level outcome:'refund' + refund 结论 + 由 buildRecord 重建的 refund record（不含
-//      release / settleConfirmedSig / real），含现有 clientSig/heroSig 与撤销信息、摘要。
+//   2. 交易失败收据（state==='failed' 且已裁决/已退款，wire outcome 仍为 'refund'）：
+//      top-level outcome:'refund' + refund 结论 + 失败结算时锁定的 record/recordHash。
+//      旧版本失败单没有 record 时仍按 buildRecord 重建；新版本失败单保留双签确认字段。
 //
 // 校验内容：
 //   1. 双方公钥指纹（walletId = sha256(SPKI DER) 前 16 hex）与 record.parties 一致；
@@ -258,14 +258,26 @@ function checkPublicKey(publicKey, expectedWalletId) {
   return key;
 }
 
-// failed 单可导出「撤销/退款收据」的充要条件：已失败 + 有效撤销 + 已裁决/已退款。
+// failed 单可导出「交易失败收据」的充要条件：已失败 + 已裁决/已退款。
+// 新版本失败单会产出双签 record（outcome='refund'）；旧版本失败单没有 record，仍可重建。
 export function isRefundEligible(deal) {
   if (!deal || deal.state !== 'failed') return false;
-  if (!activeAuthorityRevocations(deal).length) return false;
   return !!(deal.verdict && deal.verdict.outcome === 'refund') || !!deal.refund;
 }
 
-// 导出成交收据（release）或撤销/退款收据（failed + 有效撤销 + 已裁决/退款）。
+function refundConclusionOf(deal, record) {
+  return {
+    outcome: 'refund',
+    at: record.date ?? deal.verdict?.at ?? deal.refund?.at ?? null,
+    reason: record.reason ?? null,
+    adjudicator: deal.verdict?.adjudicator ?? null,
+    rail: deal.refund?.rail ?? deal.rail ?? null,
+    ...(deal.refund?.ref != null ? { ref: deal.refund.ref } : {}),
+    ...(deal.refund?.receipt ? { receipt: clone(deal.refund.receipt) } : {}),
+  };
+}
+
+// 导出成交收据（release）或交易失败收据（failed，wire outcome 仍为 'refund'）。
 // deal 双方公钥由调用方（API 从本机钱包/peers.json 或本机另一钱包）提供。
 export function makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt }) {
   if (!deal || typeof deal !== 'object' || !deal.id) throw new Error('deal object is required');
@@ -284,10 +296,33 @@ export function makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt
   };
   if (deal.record) {
     if (typeof deal.record !== 'object' || Array.isArray(deal.record)) {
-      throw new Error('deal has no settled record yet (only release settlements or revoked refunds produce a record)');
+      throw new Error('deal has no settled record yet (only release or failed transaction records produce a receipt)');
     }
     if (!deal.recordHash) throw new Error('deal has no recordHash yet');
     const revocations = revocationsOf(deal);
+    const revFields = revocations.length
+      ? {
+        authorityRevocations: revocations,
+        authorityRevocationsDigest: revocationsDigest(revocations),
+      }
+      : {};
+    if (deal.record.outcome === 'refund') {
+      // 交易失败收据：直接复用失败结算时锁定的 record/recordHash（保留双签确认字段），
+      // 不重新 buildRecord、不重新签名、不改 recordHash。
+      const record = clone(deal.record);
+      const refund = refundConclusionOf(deal, record);
+      return {
+        ...base,
+        outcome: 'refund',
+        recordHash: deal.recordHash,
+        amlPromptSha256: AML_SYSTEM_PROMPT_SHA256,
+        amlPromptVersion: AML_SYSTEM_PROMPT_VERSION,
+        record,
+        refund,
+        parties,
+        ...revFields,
+      };
+    }
     return {
       ...base,
       recordHash: deal.recordHash,
@@ -296,17 +331,13 @@ export function makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt
       record: JSON.parse(JSON.stringify(deal.record)),
       parties,
       // 无撤销时不写这两个字段：旧收据逐字节与哈希完全不变。
-      ...(revocations.length
-        ? {
-          authorityRevocations: revocations,
-          authorityRevocationsDigest: revocationsDigest(revocations),
-        }
-        : {}),
+      ...revFields,
     };
   }
   if (!isRefundEligible(deal)) {
-    throw new Error('deal has no settled record yet (only release settlements or revoked refunds produce a record)');
+    throw new Error('deal has no settled record yet (only release or failed transaction records produce a receipt)');
   }
+  // 旧版本失败单没有 record：按原规则重建，并保持旧收据形状。
   const verdict = deal.verdict && deal.verdict.outcome === 'refund'
     ? deal.verdict
     : { outcome: 'refund', at: deal.refund?.at ?? new Date().toISOString(), reason: deal.refund?.reason ?? 'refunded' };
@@ -321,6 +352,12 @@ export function makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt
     ...(deal.refund?.ref != null ? { ref: deal.refund.ref } : {}),
     ...(deal.refund?.receipt ? { receipt: clone(deal.refund.receipt) } : {}),
   };
+  const revFields = revocations.length
+    ? {
+      authorityRevocations: revocations,
+      authorityRevocationsDigest: revocationsDigest(revocations),
+    }
+    : {};
   return {
     ...base,
     outcome: 'refund',
@@ -330,8 +367,7 @@ export function makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt
     record,
     refund,
     parties,
-    authorityRevocations: revocations,
-    authorityRevocationsDigest: revocationsDigest(revocations),
+    ...revFields,
   };
 }
 
@@ -352,7 +388,7 @@ export function exportDealReceipt({ host, callerWallet, dealId, peerHint = 'POST
     throw err;
   }
   if (!deal.record && !isRefundEligible(deal)) {
-    throw new Error('deal has no settled record yet (only release settlements or revoked refunds produce a receipt)');
+    throw new Error('deal has no settled record yet (only release settlements or failed transactions produce a receipt)');
   }
   const pubOf = (id) => {
     if (id === callerId) return publicKeyB64(callerWallet);
@@ -537,16 +573,42 @@ export function verifyDealReceipt(input) {
 
   let refundResult = null;
   if (refundMode) {
-    // 3a. 撤销/退款收据：不含 release 字段，核对退款结论与现有发布/接单签名字段。
-    for (const k of ['settleConfirmedSig', 'real', 'realLabel', 'release']) {
-      if (record[k] !== undefined) errors.push(`refund receipt must not carry release field record.${k}`);
-    }
+    // 3a. 交易失败收据：不含 release 放行字段；新失败单带双签确认字段（settleConfirmedSig/real/realLabel），
+    // 旧撤销/退款收据没有这些字段。存在时逐一验签，不存在时保持旧口径。
+    if (record.release !== undefined) errors.push('refund receipt must not carry release field record.release');
     if (record.outcome !== 'refund') errors.push('refund receipt record.outcome is not refund');
     if (record.payAmount !== '0') errors.push('refund receipt record.payAmount must be "0"');
     for (const k of ['clientSig', 'heroSig']) {
       if (typeof record[k] !== 'string' || !record[k]) errors.push(`refund receipt record.${k} is missing`);
     }
     if (record.test) errors.push('this is a test deal (record.test=true): nothing real was settled');
+    const snapshot = stripSettleFields(record);
+    const conf = record.settleConfirmedSig;
+    if (conf !== undefined) {
+      if (!conf || typeof conf !== 'object' || Array.isArray(conf)) {
+        errors.push('refund receipt record.settleConfirmedSig must be an object');
+      } else {
+        for (const role of ['client', 'hero']) {
+          if (conf[role] === undefined) continue;
+          const party = bound[role];
+          if (!party) continue;
+          const mode = verifyConfirmSig(party, conf[role], snapshot);
+          result.signatures.mode[role] = mode;
+          result.signatures[role] = !!mode;
+          if (!mode) errors.push(`${role} settlement confirmation signature is missing or invalid`);
+        }
+      }
+    }
+    const signedBoth = !record.test && result.signatures.client && result.signatures.hero;
+    if (record.real !== undefined) {
+      const declaredReal = !!record.real;
+      if (declaredReal !== signedBoth) {
+        errors.push(`record.real is ${record.real} but signature verification says ${signedBoth}`);
+      }
+    }
+    if (record.realLabel !== undefined && typeof record.realLabel !== 'string') {
+      errors.push('record.realLabel must be a string');
+    }
     refundResult = checkRefundConclusion(receipt, record, bound, errors);
     result.refund = refundResult;
   } else {
@@ -567,9 +629,9 @@ export function verifyDealReceipt(input) {
     }
   }
 
-  // 4. release 收据重算 real 并核对声明；refund 收据无结算确认签名，real 恒 false。
-  const recomputedReal = !refundMode && !record.test && result.signatures.client && result.signatures.hero;
-  result.real = recomputedReal;
+  // 4. release 收据重算 real 并核对声明；refund 收据只在带双签确认字段时才能 real=true。
+  const recomputedReal = !record.test && result.signatures.client && result.signatures.hero;
+  result.real = refundMode ? (record.real === true && recomputedReal) : recomputedReal;
   if (!refundMode) {
     if (record.test) errors.push('this is a test deal (record.test=true): nothing real was settled');
     if (record.real !== recomputedReal) {
@@ -580,12 +642,7 @@ export function verifyDealReceipt(input) {
   // 5. 授权撤销复算（无撤销时为空摘要，不影响旧收据）
   const revs = checkAuthorityRevocations(receipt, record, bound, errors);
   result.authorityRevocations = revs;
-  if (refundMode && !revs.count) {
-    errors.push('refund receipt requires at least one authority revocation');
-  }
-  if (refundMode && revs.validCount === 0) {
-    errors.push('refund receipt requires at least one valid authority revocation');
-  }
+  // 交易失败收据不再强制要求存在授权撤销：失败结算可能源自超时、取消、普通裁决或撤权降级。
   const confirmation = record.autoConfirmed === true ? 'auto' : (record.autoConfirmed === false ? 'reviewed' : null);
   // 规格2/4：矛盾检测必须区分撤销发生在交付/裁决前还是后（事后撤权不翻盘已交付工作）。
   // 新单 record.deliveredAt 提供交付锚点；旧/无交付记录回退到 record.date（裁决时刻）。
@@ -615,7 +672,7 @@ export function verifyDealReceipt(input) {
 
   result.ok = errors.length === 0
     && (refundMode
-      ? (result.recordHashMatches && result.partiesBound && !!refundResult?.ok && revs.validCount > 0)
+      ? (result.recordHashMatches && result.partiesBound && !!refundResult?.ok)
       : (recomputedReal && record.real === true));
 
   result.summary = {

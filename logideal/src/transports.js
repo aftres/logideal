@@ -18,8 +18,8 @@
 //   relay  —— 自己开的中继（bin/logideal-relay.js），零依赖、盲存、离线可补送
 //   folder —— 一个普通文件夹（U 盘、Syncthing、网盘都行），完全不需要服务器
 // 想接别的东西（Nostr、邮件附件、公司内网）就自己 registerTransport()，不用改核心。
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, openSync, closeSync, writeSync, fsyncSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, watch as fsWatch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLocalConfig } from './adjudicator.js';
@@ -221,6 +221,48 @@ const BOX_NAME = /^[0-9a-f]{64}\.box$/;
 
 export const folderChannel = (dir) => ({ kind: 'folder', path: String(dir) });
 
+function fsyncDirBestEffort(dir) {
+  try {
+    const fd = openSync(dir, 'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch { /* Windows / unsupported filesystems */ }
+}
+
+function sha256Of(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+// F-04 folder mailbox shape: append-only content-addressed log.
+// A message is only visible under `<sha256>.box` after a complete write,
+// file fsync and atomic rename. Temporary, partial or renamed-in-flight files
+// do not match BOX_NAME and are therefore ignored until complete.
+function quarantineEntry(dir, name) {
+  try {
+    const safe = `.quarantine.${Date.now().toString(36)}.${randomBytes(4).toString('hex')}.${name}`;
+    renameSync(join(dir, name), join(dir, safe));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readFolderBox(dir, name) {
+  const file = join(dir, name);
+  let size;
+  try { size = statSync(file).size; } catch { return null; }
+  if (size > MAX_BOX_BYTES) return { ref: name, size, oversize: true };
+  let box;
+  try { box = readFileSync(file); } catch { return null; }
+  const expected = name.slice(0, 64);
+  const actual = sha256Of(box);
+  if (actual !== expected) {
+    // Partial, corrupted or misnamed content is never half-applied: quarantine it.
+    quarantineEntry(dir, name);
+    return null;
+  }
+  return { ref: name, box, sha256: actual };
+}
+
 registerTransport('folder', {
   label: '共享文件夹（U 盘 / 同步盘）',
   capabilities: () => ({
@@ -231,14 +273,32 @@ registerTransport('folder', {
     const dir = resolve(String(channel?.path ?? ''));
     if (!channel?.path) throw new Error('folder channel is missing its path');
     mkdirSync(dir, { recursive: true });
-    const sha256 = createHash('sha256').update(box).digest('hex');
+    const sha256 = sha256Of(box);
     const name = `${sha256}.box`;
     const target = join(dir, name);
-    if (existsSync(target)) return { ref: name, duplicate: true };
-    // 先写临时名再改名：同步盘看到的一定是完整盒子，不会读到半个文件。
-    const tmp = join(dir, `.${sha256}.tmp`);
-    writeFileSync(tmp, box);
-    renameSync(tmp, target);
+    if (existsSync(target)) {
+      try {
+        if (sha256Of(readFileSync(target)) === sha256) return { ref: name, duplicate: true };
+      } catch { /* fall through: quarantine corrupt target and rewrite */ }
+      quarantineEntry(dir, name);
+    }
+    // Unique temp name + fsync + atomic rename: other readers either see no
+    // file or the complete content-addressed box, never a partial write.
+    const tmp = join(dir, `.${sha256}.${process.pid}.${Date.now().toString(36)}.${randomBytes(4).toString('hex')}.tmp`);
+    try {
+      const fd = openSync(tmp, 'w');
+      try {
+        let off = 0;
+        while (off < box.length) off += writeSync(fd, box, off, box.length - off);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmp, target);
+      fsyncDirBestEffort(dir);
+    } finally {
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
+    }
     return { ref: name, duplicate: false };
   },
   async inbox({ channel }) {
@@ -247,12 +307,9 @@ registerTransport('folder', {
     if (!existsSync(dir)) return { messages: [] };
     const messages = [];
     for (const name of readdirSync(dir)) {
-      if (!BOX_NAME.test(name)) continue; // 不认的名字一律不碰（防目录里别的东西被当卡片）
-      const file = join(dir, name);
-      const size = statSync(file).size;
-      // 超限文件先看大小再读：不让别人用一个大文件把接收方内存吃掉（receiveBoxes 会把它列进 skipped）
-      if (size > MAX_BOX_BYTES) { messages.push({ ref: name, size, oversize: true }); continue; }
-      messages.push({ ref: name, box: readFileSync(file), sha256: name.slice(0, 64) });
+      if (!BOX_NAME.test(name)) continue; // ignore unrelated files and incomplete temp files
+      const msg = readFolderBox(dir, name);
+      if (msg) messages.push(msg);
     }
     messages.sort((a, b) => (a.ref < b.ref ? -1 : 1));
     return { messages };
@@ -286,13 +343,8 @@ registerTransport('folder', {
       const fresh = [];
       for (const name of names) {
         if (!BOX_NAME.test(name)) continue;
-        const file = join(dir, name);
-        let size;
-        try { size = statSync(file).size; } catch { continue; }
-        if (size > MAX_BOX_BYTES) { fresh.push({ ref: name, size, oversize: true }); continue; }
-        let box;
-        try { box = readFileSync(file); } catch { continue; }
-        fresh.push({ ref: name, box, sha256: name.slice(0, 64) });
+        const msg = readFolderBox(dir, name);
+        if (msg) fresh.push(msg);
       }
       if (fresh.length) onMessages(fresh);
     };

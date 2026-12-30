@@ -1,6 +1,6 @@
 ---
 name: logideal-deal
-description: Operate a LogiDeal deal end to end as client or hero — since v0.2.10 revocation only governs actions after revocation (post-delivery revocation never downgrades release; release freezes the key capsule so client wallet deletion cannot block retrieval; verdicts are auditable with pre-verdict input commit, signer identity, negativeRecord and offline recomputation), since v0.2.9 a deal party can revoke an agent authority on an active deal (signed locally), since v0.2.8 delivery releases immediately by default (reviewSec=0) or after an optional custom confirmation window, and v0.2.7+ sends the encrypted file-card automatically when a hero accepts; one combined task code auto-pairs the matching wallet and delivers the deal (pair-card invites still work); posted deals can reopen their task code/QR; post, accept, deliver, settle, confirm, verify recordHash and one-shot download. Use when the user asks to run, accept, revoke an agent authority on, audit the verdict of, or verify a LogiDeal deal, pastes or scans a LogiDeal task code or pair card, or works with this repo or a LogiDeal release.
+description: Operate a LogiDeal deal end to end as client or hero — since v0.2.11 only failed transactions auto-burn ciphertext+key K, successful downloads never auto-burn and may be retried, a failed deal returns a failurePrompt and only the client wallet can authorize one-click ciphertext reissue, and optional executor/deliverable plugins add race/client-select/fallback multi-executor and k-of-n threshold-shares/plaintext-chunks/full-copy-capsules split modes while old contracts migrate on load; since v0.2.10 revocation only governs actions after revocation (post-delivery revocation never downgrades release; release freezes the key capsule so client wallet deletion cannot block retrieval; verdicts are auditable with pre-verdict input commit, signer identity, negativeRecord and offline recomputation), since v0.2.9 a deal party can revoke an agent authority on an active deal (signed locally), since v0.2.8 delivery releases immediately by default (reviewSec=0) or after an optional custom confirmation window, and v0.2.7+ sends the encrypted file-card automatically when a hero accepts; one combined task code auto-pairs the matching wallet and delivers the deal (pair-card invites still work); posted deals can reopen their task code/QR; post, accept, deliver, settle, confirm, verify recordHash and download. Use when the user asks to run, accept, revoke an agent authority on, audit the verdict of, reissue a failed deal, apply plugins, or verify a LogiDeal deal, pastes or scans a LogiDeal task code or pair card, or works with this repo or a LogiDeal release.
 ---
 
 # LogiDeal Deal Operator
@@ -50,9 +50,14 @@ the user explicitly asks.
 7. **Success requires all of these:** `state=settled`, both sides report the
    **same `recordHash`**, both sides have `real=true`, and the hero downloaded
    the asset with a SHA-256 matching `asset.sha256`. Never claim success earlier.
-8. **Download is one-shot.** Only the hero after `settled` (or the client after
-   `failed`) may download. Before settle expect 403; a second download returning
-   403 is expected. Download only once.
+8. **Success never burns; only failure burns.** After `settled` only the
+   entitled party (the hero, or the split-deliverable recipient for its own
+   share) may download, and downloads are repeatable with byte-identical output.
+   Before settle expect 403. After a failed transaction, ciphertext and K were
+   auto-burned; download returns 403 plus a `failurePrompt`. Only the client
+   wallet can authorize reissue via REST `POST /deals/:id/reissue { wallet,
+   filePath? | contentBase64+filename }` or MCP `logideal_reissue_deal`, and the
+   reissued plaintext must match the signed `sha256`.
 9. **Large files need a real channel.** Nostr sealed boxes are capped at 40,000
    bytes, and a file card is roughly 1.8 times the file size plus overhead, so
    keep Nostr files under about 16 KB. For larger files, configure a shared
@@ -86,6 +91,33 @@ adjudication) when `agent` matches a deal-party wallet, block auto-confirm, and
 downgrade a hero-side release to refund. A revoked failed deal with a finalized
 refund can export a refund receipt/proof. Local copies are mirrored; for another
 machine, import a signed `revocation-card` via `POST /deals/import`.
+
+## Failure Reissue, Plugins, and Risk (v0.2.11)
+
+If a deal fails, only that failed transaction auto-burns ciphertext and key K;
+evidence, hashes, snapshots and the dual-signed failure record remain. The
+failed deal download returns a `failurePrompt`. Only the client wallet can
+authorize reissue with `POST /deals/:id/reissue` or MCP
+`logideal_reissue_deal`. A successful deal never auto-burns: repeated downloads
+are byte-identical.
+
+Optional plugins are opt-in and do not change the default one-client/one-hero
+flow. `GET /plugins` / `POST /plugins` or MCP `logideal_plugins` list, switch,
+disable, remove and load executor plugins (`race`, `client-select`, `fallback`)
+and deliverable plugins (`threshold-shares`, `plaintext-chunks`,
+`full-copy-capsules`). Executor deals support client-side selection/rejection
+via `select-executor` / `reject-executor`; race/fallback rules still let only
+the first valid delivery win. Split deals keep raw threshold shares locally
+(`splits/<keyCommit>.json`, mode 0600) and expose only commitments/capsules;
+each entitled recipient downloads only its own part. Old contracts auto-align
+capabilities/metadata on load without changing signatures, snapshots or
+`recordHash`.
+
+Report the file rail's limits honestly: one random 32-byte K per deal, no
+brute-force promise, low-entropy plaintext enumerable from its public `sha256`,
+preview-byte leakage, local wallet-reader risk, and no extra KDF/encryption
+rounds. One-to-many, many-to-one and many-to-many are future boundaries, not
+implemented topologies.
 
 ## Setup
 
@@ -216,7 +248,8 @@ delivery.
    `push.ok:true`.
 7. Run `H download <dealId> --out /abs/result.bin`. Require status 200 and
    `match:true` (SHA-256 equals `asset.sha256`), then report the byte count and
-   `firstLine`. Do not download again.
+   `firstLine`. Retrying a successful download is safe because success never
+   auto-burns.
 
 ## Recovery and Troubleshooting
 
@@ -233,9 +266,10 @@ delivery.
   its next startup. Live watch makes delivery near real time; the 30-second
   timer is only a fallback. Wait at least 60 seconds before any manual
   `H pull <dealId>`, which is for debugging only. Public relays are best-effort.
-- A 403 on download before settle is correct behavior. A 403 on a second
-  download is expected because download is one-shot. Wrong-wallet errors mean
-  the wrong role's wallet was used.
+- A 403 on download before settle is correct behavior. A success download may
+  be retried and stays byte-identical. A failed deal returns `failurePrompt`
+  and needs the client wallet to authorize reissue; wrong-wallet errors mean the
+  wrong role's wallet was used.
 - Box-too-large or channel-limit errors mean the file card cannot travel over the
   current channel. Configure `folder` or `relay` on both sides and re-pair with
   new pair cards before continuing. Never split cards or hand-copy them.
@@ -253,7 +287,7 @@ pastes or scans that one code on the Accept page; the app auto-selects the
 matching wallet, pairs once, and receives the deal. Hero accepts; the client's
 software sends the sealed file to the hero automatically (manual "Send the
 sealed file to the hero" remains as a fallback). Hero clicks "Confirm receipt"
-after the verdict, then downloads once. With a custom confirmation window the
+after the verdict, then downloads (success never auto-burns). With a custom confirmation window the
 hero sees that the client is confirming the delivery and the exact deadline. Settings → Connection still supports the older pair-token paste and also
 auto-returns your own card automatically. The UI refreshes quietly, so no card
 copying is needed after that.

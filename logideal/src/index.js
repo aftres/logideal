@@ -1,5 +1,20 @@
 // LogiDeal v0.1 — public exports（模块化：任何模块可独立 import，供 opencode/Agent 复用）
-export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationAllowed, checkAuthorityRevocationPolicy, checkAuthorityRevocationEntry, authorityRevocationGateScope, authorityRevocationPayload, verifyAuthorityRevocationSignature, REVOCATION_CLOCK_SKEW_MS, authorityEvaluationAnchorMs, isPostDeliveryRevocation, syncMirrors, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS } from './deal.js';
+export { DealStore, STATES, newId, dealSnapshot, postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, activeAuthorityRevocations, authorityRevocationAllowed, checkAuthorityRevocationPolicy, checkAuthorityRevocationEntry, authorityRevocationGateScope, authorityRevocationPayload, verifyAuthorityRevocationSignature, REVOCATION_CLOCK_SKEW_MS, authorityEvaluationAnchorMs, isPostDeliveryRevocation, syncMirrors, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, buildRecord, finalizeRecord, deliverQuest, selectExecutorQuest, rejectExecutorQuest, objectQuest, autoConfirmQuest, deadlineStatus, normalizeDeadlines, DEADLINE_LIMITS, reissueFailedQuest, failurePrompt, applyDealExecutorPlugin, applyDealDeliverablePlugin } from './deal.js';
+export {
+  LOCAL_CRACKING_RISK, localCrackingRisk,
+  FUTURE_TOPOLOGY_BOUNDARIES, futureTopologyBoundaries,
+} from './risk.js';
+export {
+  EXECUTOR_ALIASES, registerExecutorPlugin, getExecutorPlugin, hasExecutorPlugin,
+  listExecutorPlugins, removeExecutorPlugin, disableExecutorPlugin, enableExecutorPlugin,
+  setActiveExecutorPlugin, activeExecutorPluginName, installBuiltinExecutorPlugins, loadExecutorPlugin,
+} from './executors.js';
+export {
+  DELIVERABLE_ALIASES, registerDeliverablePlugin, getDeliverablePlugin, hasDeliverablePlugin,
+  listDeliverablePlugins, removeDeliverablePlugin, disableDeliverablePlugin, enableDeliverablePlugin,
+  setActiveDeliverablePlugin, activeDeliverablePluginName, splitKeyShares, combineKeyShares,
+  installBuiltinDeliverablePlugins, prepareDeliverable, loadDeliverablePlugin,
+} from './deliverables.js';
 export {
   escrow, loadOrCreateWalletKey,
   exportRawKey, importSealedKey, sealKeyToPublic, openKeyFromPrivate,

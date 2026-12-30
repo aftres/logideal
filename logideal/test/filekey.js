@@ -136,14 +136,15 @@ try {
     assert.deepEqual(plain, moneyBytes);
   });
 
-  await check('the hero can now claim the money from its own machine', () => {
-    // 下载逻辑在 API/MCP；这里直接验证本机密文 + K 已齐备，且取走后密文与钥匙都焚毁。
+  await check('the hero can now decrypt the money from its own machine; success never auto-burns', () => {
+    // 下载逻辑在 API/MCP；成功交易不自动焚毁密文/K：重复解密仍逐字节一致。
     const d = storeB.get(dealId);
-    const before = escrow.decryptToBuffer(bob.dir, d.asset);
-    assert.deepEqual(before, moneyBytes);
+    assert.deepEqual(escrow.decryptToBuffer(bob.dir, d.asset), moneyBytes);
+    assert.deepEqual(escrow.decryptToBuffer(bob.dir, d.asset), moneyBytes, 'repeat decrypt works: success never auto-burns');
+    // 显式调用 burn 原语仍可销毁密文+K（仅失败收尾/显式清理使用）。
     const burned = escrow.burn(bob.dir, d.asset);
     assert.equal(burned.burned, true);
-    assert.equal(existsSync(join(bob.dir, 'escrow', d.asset.peerRef)), false, 'ciphertext burned after claim');
+    assert.equal(existsSync(join(bob.dir, 'escrow', d.asset.peerRef)), false, 'explicit burn removes ciphertext');
   });
 
   await check('a capsule moved to another deal or payee fails to open', () => {

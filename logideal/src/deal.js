@@ -20,8 +20,14 @@ import { normalizeValue, releaseAmount } from './value.js';
 import { VERSION, PROTO_VERSION, compareVersions } from './version.js';
 import { identifyBuffer, normalizeClaim, inspectPreview } from './identify.js';
 import { sign as walletSign, verifyWithKey } from './wallet.js';
+import { listExecutorPlugins, getExecutorPlugin, activeExecutorPluginName } from './executors.js';
+import { listDeliverablePlugins, getDeliverablePlugin, activeDeliverablePluginName, prepareDeliverable } from './deliverables.js';
+import { localCrackingRisk, futureTopologyBoundaries } from './risk.js';
 import { createHash, createPublicKey, randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import {
+  readFileSync, writeFileSync, renameSync, mkdirSync, existsSync,
+  openSync, writeSync, fsyncSync, closeSync, unlinkSync,
+} from 'node:fs';
 import { join, basename } from 'node:path';
 
 export const STATES = ['posted', 'accepted', 'adjudicating', 'settled', 'failed'];
@@ -132,6 +138,13 @@ export class DealStore {
     this.file = join(root, 'store.json');
     mkdirSync(root, { recursive: true });
     this.deals = this.readDisk();
+    // Automatic old-contract alignment happens for every deal loaded, not only
+    // when get(id) is called, and the migration markers are durably persisted.
+    let migrated = false;
+    for (const d of Object.values(this.deals)) {
+      if (this.migrateDeal(d)) migrated = true;
+    }
+    if (migrated) this.persist();
   }
   // 磁盘读取：损坏/被占用 → 视为空（以内存为准），不让 server 因此拒启
   readDisk() {
@@ -141,30 +154,90 @@ export class DealStore {
       return {};
     }
   }
-  // persist（QA-P1-2）：先重读磁盘合并——磁盘有而内存没有的 deal 保留（他人进程已结算的单不被
-  // 全量覆写删除），同 id 以内存版本为准；再 tmp 文件 + rename 原子替换（防写一半损坏）
+  // persist（QA-P1-2 + F-04）：先重读磁盘合并——磁盘有而内存没有的 deal 保留（他人进程已结算的单不被
+  // 全量覆写删除），同 id 以内存版本为准；再 tmp 文件写满 → fsync → 原子 rename → fsync 目录。
+  // 崩溃在 rename 之前：旧 store.json 完整、tmp 被忽略；崩溃在 rename 之后：新文件完整可见。
   persist() {
     const disk = this.readDisk();
     for (const [id, d] of Object.entries(disk)) {
       if (!(id in this.deals)) this.deals[id] = d;
     }
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    fsRetry(() => writeFileSync(tmp, JSON.stringify(this.deals, null, 2)));
-    fsRetry(() => renameSync(tmp, this.file));
+    const payload = JSON.stringify(this.deals, null, 2);
+    const tmp = `${this.file}.${process.pid}.${Date.now().toString(36)}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      const buf = Buffer.from(payload);
+      fsRetry(() => {
+        let fd = null;
+        try {
+          fd = openSync(tmp, 'w');
+          let off = 0;
+          while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+          fsyncSync(fd);
+        } finally {
+          if (fd != null) {
+            try { closeSync(fd); } catch { /* ignore */ }
+          }
+        }
+        renameSync(tmp, this.file);
+        // fsync the directory so the rename itself is durable where the platform supports it.
+        try {
+          const dfd = openSync(this.root, 'r');
+          try { fsyncSync(dfd); } finally { closeSync(dfd); }
+        } catch { /* Windows/unsupported filesystems: best effort */ }
+      });
+    } finally {
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  }
+  // D-57 + latest-version alignment：新软件自动接手旧单。只记迁移日志/能力元数据；
+  // 签名快照、clientSig/heroSig、record/recordHash 里的原版本号和内容保持不动，
+  // 这样旧单的签名仍然有效，新旧两台机器算出的 recordHash 也一致。
+  migrateDeal(d) {
+    if (!d || typeof d !== 'object') return false;
+    let dirty = false;
+    // Missing appVersion is also a legacy contract (pre-version field): migrate it
+    // too, without inventing an appVersion or touching any signed content.
+    // Same-version deals persisted before the plugin-capabilities field existed
+    // are legacy too: they lack pluginCapabilities and get aligned below.
+    const versionCmp = d.appVersion ? compareVersions(d.appVersion, VERSION) : -1;
+    const isCompatible = versionCmp <= 0;
+    const isLegacy = !d.appVersion || versionCmp < 0 || !d.pluginCapabilities;
+    if (isCompatible && isLegacy && d.migratedTo !== VERSION) {
+      d.migratedTo = VERSION;
+      d.migratedAt = new Date().toISOString();
+      d.log = Array.isArray(d.log) ? d.log : [];
+      d.log.push({ at: d.migratedAt, event: 'version-migrated', from: d.appVersion ?? null, to: VERSION });
+      dirty = true;
+    }
+    if (isCompatible && !d.pluginCapabilities) {
+      // 旧合约在加载时补上当前可用插件/风险声明元数据（存放在签名快照与 record 之外）。
+      // 旧单因此也能选择新的执行器/拆分插件，但不会改写任何已签名内容或 recordHash。
+      d.pluginCapabilities = {
+        schema: 'logideal-plugin-capabilities@1',
+        executorPlugins: listExecutorPlugins().map((p) => p.name),
+        deliverablePlugins: listDeliverablePlugins().map((p) => p.name),
+        localCrackingRisk: localCrackingRisk().schema,
+        futureTopologyBoundaries: futureTopologyBoundaries().map((x) => x.id),
+        migratedAt: new Date().toISOString(),
+      };
+      d.log = Array.isArray(d.log) ? d.log : [];
+      d.log.push({
+        at: d.pluginCapabilities.migratedAt,
+        event: 'plugins-aligned',
+        executorPlugins: [...d.pluginCapabilities.executorPlugins],
+        deliverablePlugins: [...d.pluginCapabilities.deliverablePlugins],
+      });
+      dirty = true;
+    }
+    return dirty;
   }
   get(id) {
     // 内存 miss 时回查磁盘（QA-P1-2）：他人进程新写入的单立即可见
     const d = this.deals[id] ?? this.readDisk()[id];
     if (!d) throw new Error(`deal not found: ${id}`);
-    // D-57：新软件自动接手旧单。只记迁移日志；签名快照和记录里的原版本号保持不动，
-    // 这样旧单的 clientSig/heroSig 仍然有效，新旧两台机器算出的 recordHash 也一致。
-    if (d.appVersion && compareVersions(d.appVersion, VERSION) < 0 && d.migratedTo !== VERSION) {
-      d.migratedTo = VERSION;
-      d.migratedAt = new Date().toISOString();
-      d.log = Array.isArray(d.log) ? d.log : [];
-      d.log.push({ at: d.migratedAt, event: 'version-migrated', from: d.appVersion, to: VERSION });
-      // D-57：迁移标记立即落盘，不是只在内存里的一次性日志；下次启动/另一个进程也能看到
-      // “这张单已被新版本接手”。原 appVersion、签名快照和记录形状都不改。
+    // D-57：迁移标记立即落盘，不是只在内存里的一次性日志；下次启动/另一个进程也能看到
+    // “这张单已被新版本接手”。原 appVersion、签名快照和记录形状都不改。
+    if (this.migrateDeal(d)) {
       this.deals[id] = d;
       this.persist();
     }
@@ -576,6 +649,8 @@ export function syncMirrors(primaryStore, deal, mirrors = []) {
           else if (k === 'peerRef') delete copy.asset[k];
         }
       }
+      // 本机重发源路径只对委托方本机有意义，不要同步进对方钱包副本。
+      delete copy.reissueSource;
       m.deals[deal.id] = copy;
       m.persist();
     } catch {
@@ -585,24 +660,363 @@ export function syncMirrors(primaryStore, deal, mirrors = []) {
   }
 }
 
-// ===== 阅后即焚（failed 收尾）：证据内容清空，log 不留任何内容 =====
-// 密文删除时机：推迟到委托方经 download 端点取回退款之后（api.js 内执行）——
-// 若在 failed 即删密文，钱将无法解密退回委托方（D-20 ④ 优先）；取回即焚 = 托管随之终结
-function burnAndFail(store, d, by, mirrors = []) {
-  d.evidence = []; // 阅后即焚：证据内容清空
-  d.hearing = null; // D-32：追问记录同样是交易材料，失败时一并清空（不进 record）
+// ===== 交易失败收尾（仅失败自动焚毁；成功永不自动焚毁）=====
+// 失败时自动删除本单密文 + 本单 K 包封；证据、哈希与双签记录/收据保留。
+// 成功路径（settle release / download）绝不调用这里，也不删除密文或 K。
+function dealAssets(d) {
+  const out = [];
+  if (d?.asset) out.push(d.asset);
+  const split = d?.deliverable?.split;
+  if (split) {
+    if (Array.isArray(split.chunks)) for (const c of split.chunks) if (c?.asset) out.push(c.asset);
+    if (Array.isArray(split.copies)) for (const c of split.copies) if (c?.asset) out.push(c.asset);
+    if (split.primaryAsset) out.push(split.primaryAsset);
+    if (split.asset) out.push(split.asset);
+  }
+  const seen = new Set();
+  return out.filter((a) => {
+    if (!a || typeof a !== 'object') return false;
+    const key = `${a.ref ?? ''}|${a.keyRef ?? ''}|${a.peerRef ?? ''}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function burnDealSecrets(store, d) {
+  let burnedCiphertexts = 0;
+  let burnedKeys = 0;
+  for (const asset of dealAssets(d)) {
+    try {
+      const hadCipher = !!escrow.hasCiphertext(store.root, asset);
+      const hadKey = !!asset?.keyRef;
+      const r = escrow.burn(store.root, asset);
+      if (r?.burned || hadCipher) burnedCiphertexts += 1;
+      if (hadKey) burnedKeys += 1;
+    } catch { /* 已删/不存在不阻塞失败收尾 */ }
+  }
+  // threshold-shares stores raw K shares locally (never in public metadata); failure burns them too.
+  const localSharesRef = d?.deliverable?.split?.localSharesRef;
+  if (localSharesRef) {
+    try {
+      const p = join(store.root, localSharesRef);
+      if (existsSync(p)) {
+        unlinkSync(p);
+        burnedKeys += 1;
+      }
+    } catch { /* best-effort burn, never blocks failure settle */ }
+  }
+  return { burnedCiphertexts, burnedKeys };
+}
+
+export function failurePrompt(deal) {
+  if (!deal || deal.state !== 'failed') return null;
+  const notice = deal.failure && typeof deal.failure === 'object' ? deal.failure : {};
+  return {
+    schema: 'logideal-failure-prompt@1',
+    dealId: deal.id,
+    transactionSucceeded: false,
+    state: 'failed',
+    verdictOutcome: deal.verdict?.outcome ?? notice.verdictOutcome ?? null,
+    reason: deal.verdict?.reason ?? notice.reason ?? null,
+    ciphertextBurned: notice.ciphertextBurned !== false,
+    keyBurned: notice.keyBurned !== false,
+    evidencePreserved: true,
+    recordPreserved: !!deal.record,
+    recordHash: deal.recordHash ?? null,
+    reissueRequired: true,
+    prompt: '交易失败：本单密文和文件密钥 K 已自动焚毁；证据、哈希和双签记录/收据仍保留。只有委托方钱包可以一键重新提交/重发密文以重试该合约。',
+    action: {
+      id: 'reissue-ciphertext',
+      requiresClientAuthorization: true,
+      endpoint: `/deals/${deal.id}/reissue`,
+      method: 'POST',
+      description: 'Client re-submits the original plaintext to re-encrypt and re-issue the ciphertext, then the failed contract can be retried.',
+    },
+  };
+}
+
+function applyFailureRecordAndNotice(store, d, by, signers = {}) {
+  const at = new Date().toISOString();
   d.state = 'failed';
-  d.log.push({ at: new Date().toISOString(), event: 'evidence burned', by: 'wallet' });
-  d.log.push({ at: new Date().toISOString(), event: 'failed', by });
-  syncMirrors(store, d, mirrors); // 失败状态/焚毁同样同步双方副本
+  d.failedAt = d.failedAt || at;
+  // 证据/听审与哈希保留；只删除本机密文与 K 文件。
+  const burn = burnDealSecrets(store, d);
+  d.log.push({
+    at,
+    event: 'ciphertext burned (failed transaction)',
+    by: 'wallet',
+    burnedCiphertexts: burn.burnedCiphertexts,
+    burnedKeys: burn.burnedKeys,
+    evidencePreserved: true,
+  });
+  d.log.push({ at, event: 'failed', by });
+  if (!d.record) finalizeRecord(d, signers);
+  d.failure = {
+    schema: 'logideal-failure-notice@1',
+    transactionSucceeded: false,
+    outcome: 'failed',
+    at,
+    verdictOutcome: d.verdict?.outcome ?? 'refund',
+    reason: d.verdict?.reason ?? null,
+    ciphertextBurned: true,
+    keyBurned: true,
+    evidencePreserved: true,
+    recordPreserved: !!d.record,
+    recordHash: d.recordHash ?? null,
+    reissueRequired: true,
+    prompt: '交易失败：本单密文和文件密钥 K 已自动焚毁；证据、哈希和双签记录/收据仍保留。只有委托方钱包可以一键重新提交/重发密文以重试该合约。',
+  };
+}
+
+// 失败收尾：失败自动焚毁密文+K，保留证据/哈希，并产出双签失败记录（wire outcome 仍为 'refund'）。
+function burnAndFail(store, d, by, mirrors = [], signers = {}) {
+  applyFailureRecordAndNotice(store, d, by, signers);
+  // 先让发起方磁盘落定最终失败记录，再同步副本：任一时刻崩溃，重试都能从记录收敛。
   store.persist();
+  syncMirrors(store, d, mirrors); // 失败状态/记录同样同步双方副本
+  store.persist();
+}
+
+// 失败的合约：委托方钱包授权后一键重新提交原始明文 → 重新加密密文 + 新 K → 回到 posted 重试。
+// 原失败记录/哈希/证据存入 previousFailures 审计历史；须与原公开 sha256 一致。
+export async function reissueFailedQuest(store, id, opts = {}) {
+  const { caller = null, signer = null, mirrors = [], filePath = null, contentBuffer = null, filename = null } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (d.state !== 'failed') throw new Error(`deal ${id} is ${d.state}; only a failed transaction can be reissued`);
+  if (!caller || caller !== d.client) {
+    throw new Error('only the client wallet can authorize reissuing ciphertext for a failed transaction');
+  }
+  const original = d.asset || {};
+  let bytes;
+  let sourcePath = filePath;
+  if (contentBuffer == null && !sourcePath && d.reissueSource?.filePath) {
+    sourcePath = d.reissueSource.filePath;
+  }
+  if (contentBuffer != null) bytes = Buffer.from(contentBuffer);
+  else if (sourcePath) bytes = readFileSync(sourcePath);
+  else throw new Error('reissue needs filePath or contentBuffer with the original plaintext');
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  if (original.sha256 && sha !== original.sha256) {
+    throw new Error('reissued plaintext does not match the original signed asset sha256');
+  }
+  const name = filename || original.name || (filePath ? basename(filePath) : 'file');
+  const finfo = identifyBuffer(bytes);
+  let asset;
+  let deliverable = d.deliverable ?? null;
+  if (deliverable?.plugin && deliverable?.mode) {
+    const { plugin, split } = await prepareDeliverable({
+      root: store.root,
+      bytes,
+      filename: name,
+      plugin: deliverable.plugin,
+      recipients: deliverable.recipientSpecs ?? deliverable.recipients,
+      threshold: deliverable.k ?? deliverable.threshold,
+      options: deliverable.options ?? {},
+    });
+    const publicSplit = JSON.parse(JSON.stringify(split.asset));
+    if (Array.isArray(publicSplit.chunks)) {
+      publicSplit.chunks = publicSplit.chunks.map(({ ref, keyRef, ...rest }) => rest);
+    }
+    asset = {
+      ...publicSplit,
+      mime: finfo.mime,
+      mimeFrom: finfo.mimeFrom,
+      image: finfo.image,
+      ...(original.claim ? { claim: original.claim } : {}),
+      ...(original.preview ? { preview: original.preview } : {}),
+    };
+    deliverable = { ...deliverable, split, recipients: split.recipients };
+  } else {
+    asset = escrow.intakeBuffer(store.root, name, bytes);
+    asset = {
+      ...asset,
+      mime: finfo.mime,
+      mimeFrom: finfo.mimeFrom,
+      image: finfo.image,
+      ...(original.claim ? { claim: original.claim } : {}),
+      ...(original.preview ? { preview: original.preview } : {}),
+    };
+  }
+  const at = new Date().toISOString();
+  // 保留失败历史（记录、哈希、证据、提示），再清理当前回合状态进入重试。
+  const previous = Array.isArray(d.previousFailures) ? d.previousFailures : [];
+  previous.push({
+    at: d.failedAt ?? at,
+    verdict: d.verdict ? JSON.parse(JSON.stringify(d.verdict)) : null,
+    refund: d.refund ? JSON.parse(JSON.stringify(d.refund)) : null,
+    record: d.record ? JSON.parse(JSON.stringify(d.record)) : null,
+    recordHash: d.recordHash ?? null,
+    failure: d.failure ? JSON.parse(JSON.stringify(d.failure)) : null,
+    evidence: JSON.parse(JSON.stringify(d.evidence ?? [])),
+    hearing: d.hearing ? JSON.parse(JSON.stringify(d.hearing)) : null,
+  });
+  d.previousFailures = previous;
+  const prevRecordHash = d.recordHash ?? null;
+  d.asset = asset;
+  if (deliverable) d.deliverable = deliverable;
+  d.evidence = [];
+  d.hearing = null;
+  delete d.verdict;
+  delete d.refund;
+  delete d.record;
+  delete d.recordHash;
+  delete d.verdictAudit;
+  delete d.release;
+  delete d.keyRelease;
+  delete d.failure;
+  delete d.failedAt;
+  delete d.settleMarker;
+  delete d.delivery;
+  delete d.review;
+  delete d.heroSig;
+  delete d.heroFileKeyPub;
+  delete d.fileKeyPub;
+  delete d.executorWinner;
+  if (Array.isArray(d.executorCandidates)) {
+    d.executorCandidates = d.executorCandidates.map((c) => ({
+      hero: c.hero, status: 'invited', acceptedAt: null,
+    }));
+  }
+  if (Array.isArray(d.executorDeliveries)) d.executorDeliveries = [];
+  d.hero = null;
+  d.acceptedAt = null;
+  d.state = 'posted';
+  if (filePath) d.reissueSource = { filePath };
+  d.reissuedAt = at;
+  d.reissueCount = Number(d.reissueCount || 0) + 1;
+  d.failurePromptResolved = { at, previousRecordHash: prevRecordHash, reissueCount: d.reissueCount };
+  if (signer) d.clientSig = walletSign(signer, dealSnapshot(d));
+  else delete d.clientSig;
+  d.log = Array.isArray(d.log) ? d.log : [];
+  d.log.push({
+    at,
+    event: 'reissued after failure',
+    by: caller,
+    previousRecordHash: prevRecordHash,
+    reissueCount: d.reissueCount,
+    ...(d.clientSig ? { sig: d.clientSig } : {}),
+  });
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
+function ensurePluginCapabilitiesMeta(d) {
+  if (d.pluginCapabilities) return;
+  d.pluginCapabilities = {
+    schema: 'logideal-plugin-capabilities@1',
+    executorPlugins: listExecutorPlugins().map((p) => p.name),
+    deliverablePlugins: listDeliverablePlugins().map((p) => p.name),
+    localCrackingRisk: localCrackingRisk().schema,
+    futureTopologyBoundaries: futureTopologyBoundaries().map((x) => x.id),
+  };
+}
+
+// 旧单/已有单选择执行器插件：只写插件元数据（不进 dealSnapshot / record / recordHash），
+// 原有 clientSig/heroSig 与 recordHash 保持逐字不变。
+export function applyDealExecutorPlugin(store, id, pluginName, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (opts.caller != null && opts.caller !== d.client) {
+    throw new Error('only the client can select an executor plugin for this deal');
+  }
+  if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) {
+    throw new Error(`deal ${id} is ${d.state}; executor plugin can only be selected before delivery/settlement`);
+  }
+  if (d.delivery || d.executorWinner) {
+    throw new Error('executor plugin cannot be replaced after a delivery has been selected');
+  }
+  const p = getExecutorPlugin(pluginName);
+  const caps = p.capabilities();
+  const cands = Array.isArray(d.executorCandidates) ? d.executorCandidates.slice() : [];
+  for (const c of Array.isArray(opts.candidates) ? opts.candidates : []) {
+    const heroId = String(c && typeof c === 'object' ? (c.hero ?? c.walletId ?? c.id ?? '') : c ?? '').trim();
+    if (!heroId) continue;
+    if (heroId === d.client) throw new Error('executorCandidates cannot include the client wallet');
+    if (!cands.some((x) => x.hero === heroId)) cands.push({ hero: heroId, status: 'invited', acceptedAt: null });
+  }
+  if (d.hero && !cands.some((x) => x.hero === d.hero)) {
+    cands.push({
+      hero: d.hero,
+      status: 'accepted',
+      acceptedAt: d.acceptedAt ?? null,
+      ...(d.heroSig ? { heroSig: d.heroSig } : {}),
+      ...(d.fileKeyPub ? { fileKeyPub: d.fileKeyPub } : {}),
+    });
+  }
+  d.executorPlugin = p.name;
+  d.executorMode = caps.mode;
+  d.executorCandidates = cands;
+  d.executorDeliveries = Array.isArray(d.executorDeliveries) ? d.executorDeliveries : [];
+  // No explicit candidate list on an existing deal keeps acceptance open to
+  // other heroes (unless the deal is locked to a designatedHero).
+  if (!Array.isArray(opts.candidates) && !d.designatedHero) d.executorOpen = true;
+  ensurePluginCapabilitiesMeta(d);
+  d.log = Array.isArray(d.log) ? d.log : [];
+  d.log.push({ at: new Date().toISOString(), event: 'executor plugin selected', by: opts.caller ?? 'wallet', plugin: p.name });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return d;
+}
+
+// 旧单/已有单挂载拆分交付插件：原 asset/签名快照/record 不动，拆分产物只写入 d.deliverable。
+export async function applyDealDeliverablePlugin(store, id, pluginName, opts = {}) {
+  const d = store.get(id);
+  assertTradable(d);
+  if (opts.caller != null && opts.caller !== d.client) {
+    throw new Error('only the client can select a deliverable plugin for this deal');
+  }
+  if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) {
+    throw new Error(`deal ${id} is ${d.state}; deliverable plugin can only be selected before settlement`);
+  }
+  if (d.deliverable) throw new Error('deal already has a deliverable split; reissue the failed transaction to change it');
+  const plugin = getDeliverablePlugin(pluginName);
+  let bytes;
+  if (opts.contentBuffer != null) bytes = Buffer.from(opts.contentBuffer);
+  else if (opts.filePath) bytes = readFileSync(opts.filePath);
+  else bytes = escrow.decryptToBuffer(store.root, d.asset);
+  const recipients = opts.recipients ?? [];
+  if (!Array.isArray(recipients) || !recipients.length) {
+    throw new Error('split deliverable requires recipients');
+  }
+  const filename = opts.filename || d.asset?.name || 'file';
+  const prep = await prepareDeliverable({
+    root: store.root,
+    bytes,
+    filename,
+    plugin: plugin.name,
+    recipients,
+    threshold: opts.threshold ?? opts.k ?? null,
+    k: opts.k ?? opts.threshold ?? null,
+    options: opts.options ?? {},
+  });
+  const split = prep.split;
+  d.deliverable = {
+    schema: 'logideal-deliverable-split@1',
+    plugin: prep.plugin,
+    mode: split.mode,
+    recipients: split.recipients,
+    recipientSpecs: recipients,
+    ...(split.k != null ? { k: split.k } : {}),
+    ...(split.threshold != null ? { threshold: split.threshold } : {}),
+    options: opts.options ?? {},
+    split,
+  };
+  ensurePluginCapabilitiesMeta(d);
+  d.log = Array.isArray(d.log) ? d.log : [];
+  d.log.push({ at: new Date().toISOString(), event: 'deliverable plugin selected', by: opts.caller ?? 'wallet', plugin: prep.plugin });
+  syncMirrors(store, d, opts.mirrors ?? []);
+  store.persist();
+  return d;
 }
 
 // client（委托方/村民钱包）挂任务：存钱即加密 intake，只公开 sha256；可选经第三方 connector 发起（三道闸校验）
 // contentBuffer（base64 解码后的字节）与 filePath 二选一（互斥校验在 api.js 层），
 // 内存字节走 escrow.intakeBuffer，与路径 intake 复用同一条 escrow 逻辑。
 // D-23：client = 挂单钱包的 walletId；signer = 挂单钱包（有则 client 签发布，log 记 clientSig）；test = 测试任务标记
-export async function postQuest(store, { client, title, terms = '', faceValue, value = null, timeoutSec = 86400, deadlines = null, filePath, contentBuffer = null, filename = null, connector = null, connectors = null, test = false, signer = null, designatedHero = null, rail = 'file', previewPath = null, previewBuffer = null, claim = null }) {
+export async function postQuest(store, { client, title, terms = '', faceValue, value = null, timeoutSec = 86400, deadlines = null, filePath, contentBuffer = null, filename = null, connector = null, connectors = null, test = false, signer = null, designatedHero = null, rail = 'file', previewPath = null, previewBuffer = null, claim = null, executorPlugin = null, executorCandidates = null, deliverable = null }) {
   client = reqNonEmptyString(client, 'client');
   title = reqNonEmptyString(title, 'title');
   faceValue = reqNonEmptyString(faceValue, 'faceValue'); // 面值 = 委托方自定义声明字符串（v0.1 不验证）
@@ -628,6 +1042,7 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
   // D-52：币类轨道不需要上传文件（钱在链上）；其余轨道仍然必须托管一份钱文件。
   const assetless = railCaps.requiresAsset === false;
   let asset = null;
+  let deliverableRecord = null;
   if (assetless) {
     if (value.kind !== 'coin') throw new Error(`rail ${railName} needs value.kind="coin" (got ${value.kind})`);
     if (filePath != null || contentBuffer != null) {
@@ -636,6 +1051,7 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
     if (previewPath != null || previewBuffer != null || claim != null) {
       throw new Error(`rail ${railName} does not take file previews or claims`);
     }
+    if (deliverable != null) throw new Error(`rail ${railName} does not support split deliverables (no file asset)`);
   } else {
   try {
     // D-46：识别在加密之前，且只读一次文件（识别与 escrow 共用同一份字节）。
@@ -655,11 +1071,56 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
       throw new Error('preview cannot be the asset itself (the thumbnail must be a derived image, not the original)');
     }
     const name = contentBuffer != null ? (filename || 'file') : basename(filePath);
-    asset = escrow.intakeBuffer(store.root, name, bytes);
-    asset = { ...asset, mime: info.mime, mimeFrom: info.mimeFrom, image: info.image };
-    if (declared) asset.claim = declared; // ⚠️ 声明，不是核实过的事实
-    // 缩略图是公开摘要的一部分：随卡片走，所以内嵌 base64；原件仍然只在本机加密。
-    if (preview) asset.preview = { ...preview, dataB64: previewBytes.toString('base64') };
+    const delivCfg = deliverable && typeof deliverable === 'object' ? deliverable : null;
+    const delivName = delivCfg
+      ? (delivCfg.plugin ?? delivCfg.mode ?? activeDeliverablePluginName())
+      : (typeof deliverable === 'string' ? deliverable : null);
+    if (delivName) {
+      const recips = delivCfg?.recipients ?? [];
+      if (!Array.isArray(recips) || !recips.length) {
+        throw new Error('split deliverable requires recipients (array of wallet ids/labels or {id, publicKey})');
+      }
+      const prep = await prepareDeliverable({
+        root: store.root,
+        bytes,
+        filename: name,
+        plugin: delivName,
+        recipients: recips,
+        threshold: delivCfg?.threshold ?? delivCfg?.k ?? null,
+        k: delivCfg?.k ?? delivCfg?.threshold ?? null,
+        options: delivCfg?.options ?? {},
+      });
+      const split = prep.split;
+      // Public asset metadata must not leak each local chunk's ref/keyRef locators;
+      // the local-only copies remain inside deliverable.split.chunks.
+      const publicSplitAsset = Array.isArray(split.asset?.chunks)
+        ? {
+          ...split.asset,
+          chunks: split.asset.chunks.map(({ ref, keyRef, ...rest }) => rest),
+        }
+        : split.asset;
+      const publicAsset = { ...publicSplitAsset, mime: info.mime, mimeFrom: info.mimeFrom, image: info.image };
+      if (declared) publicAsset.claim = declared;
+      if (preview) publicAsset.preview = { ...preview, dataB64: previewBytes.toString('base64') };
+      asset = publicAsset;
+      deliverableRecord = {
+        schema: 'logideal-deliverable-split@1',
+        plugin: prep.plugin,
+        mode: split.mode,
+        recipients: split.recipients,
+        recipientSpecs: recips,
+        ...(split.k != null ? { k: split.k } : {}),
+        ...(split.threshold != null ? { threshold: split.threshold } : {}),
+        options: delivCfg?.options ?? {},
+        split,
+      };
+    } else {
+      asset = escrow.intakeBuffer(store.root, name, bytes);
+      asset = { ...asset, mime: info.mime, mimeFrom: info.mimeFrom, image: info.image };
+      if (declared) asset.claim = declared; // ⚠️ 声明，不是核实过的事实
+      // 缩略图是公开摘要的一部分：随卡片走，所以内嵌 base64；原件仍然只在本机加密。
+      if (preview) asset.preview = { ...preview, dataB64: previewBytes.toString('base64') };
+    }
   } catch (e) {
     throw friendlyFsError(e);
   }
@@ -679,7 +1140,7 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
     timeoutSec,
     deadlines: normalizedDeadlines, // D-56：接单/交付/确认期；null = 老流程
     acceptedAt: null,
-    delivery: null,    // { at, by, note, cardSig? }：受托方点“已交付”后写入
+    delivery: null,    // { at, by, note, marker?, cardSig? }：受托方点“已交付”后写入
     review: null,      // { startedAt, deadline, objection, autoReleasedAt }：确认期
     connector,         // 第三方对接方 id（NFT-SPEC §5 三道闸管控）
     rail: railName,    // D-40：资产轨道（file / manual / 插件）。放行时只认这一条轨道
@@ -691,6 +1152,43 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
     verdict: null,
     createdAt,
     log: [],
+  };
+  if (deliverableRecord) deal.deliverable = deliverableRecord;
+  // 本机重发源：仅用于失败后一键重新加密重发，不进入 dealSnapshot/签名/recordHash。
+  if (filePath) deal.reissueSource = { filePath };
+  const effectiveExecutorPlugin = (executorPlugin != null && String(executorPlugin).trim() !== '')
+    ? String(executorPlugin).trim()
+    : activeExecutorPluginName();
+  if (effectiveExecutorPlugin) {
+    const ep = getExecutorPlugin(effectiveExecutorPlugin);
+    const caps = ep.capabilities();
+    const rawCandidates = Array.isArray(executorCandidates)
+      ? executorCandidates
+      : (reserved ? [reserved] : []);
+    const candidates = [];
+    for (const c of rawCandidates) {
+      const heroId = String(c && typeof c === 'object' ? (c.hero ?? c.walletId ?? c.id ?? '') : c ?? '').trim();
+      if (!heroId) continue;
+      if (heroId === client) throw new Error('executorCandidates cannot include the client wallet (a wallet cannot hire itself)');
+      if (!candidates.some((x) => x.hero === heroId)) {
+        candidates.push({ hero: heroId, status: 'invited', acceptedAt: null });
+      }
+    }
+    deal.executorPlugin = ep.name;
+    deal.executorMode = caps.mode;
+    deal.executorCandidates = candidates;
+    deal.executorDeliveries = [];
+    // With no explicit candidate list (and no designated hero), the
+    // multi-executor quest is open: any non-client hero may accept until a
+    // delivery/winner is selected.
+    deal.executorOpen = candidates.length === 0 && !reserved;
+  }
+  deal.pluginCapabilities = {
+    schema: 'logideal-plugin-capabilities@1',
+    executorPlugins: listExecutorPlugins().map((p) => p.name),
+    deliverablePlugins: listDeliverablePlugins().map((p) => p.name),
+    localCrackingRisk: localCrackingRisk().schema,
+    futureTopologyBoundaries: futureTopologyBoundaries().map((x) => x.id),
   };
   if (signer) deal.clientSig = walletSign(signer, dealSnapshot(deal)); // client 签发布（对快照）
   // D-40：挂单即锁。轨道若拒绝，整单不落盘（不留下"挂了但锁不上"的半成品）。
@@ -708,8 +1206,10 @@ export function acceptQuest(store, id, hero, opts = {}) {
   const { signer = null, mirrors = [], fileKeyPub = null } = opts;
   const d = store.get(id);
   assertTradable(d);
-  if (d.state !== 'posted') throw new Error(`deal ${id} not posted`);
-  if (d.hero != null) throw new Error(`deal ${id} already accepted by ${d.hero} (hero cannot be replaced)`); // 偷单：第三方不得顶替
+  const multi = !!d.executorPlugin;
+  if (!multi && d.state !== 'posted') throw new Error(`deal ${id} not posted`);
+  if (multi && d.state !== 'posted' && d.state !== 'accepted') throw new Error(`deal ${id} not posted`);
+  if (!multi && d.hero != null) throw new Error(`deal ${id} already accepted by ${d.hero} (hero cannot be replaced)`); // 偷单：第三方不得顶替
   // D-56：接单截止/交付截止都是委托方签过的条款，过期不能再接。
   if (d.deadlines) {
     const now = Date.now();
@@ -726,33 +1226,76 @@ export function acceptQuest(store, id, hero, opts = {}) {
   if (reserved && h !== reserved) {
     throw new Error('此委托已指定受托方，只有被指定的钱包可以承接（designatedHero）');
   }
+  let candidate = null;
+  if (multi) {
+    const cands = Array.isArray(d.executorCandidates) ? d.executorCandidates : (d.executorCandidates = []);
+    candidate = cands.find((c) => c.hero === h) ?? null;
+    if (candidate?.status === 'rejected') {
+      throw new Error(`hero ${h} was rejected for deal ${id}`);
+    }
+    // invited / withdrawn candidates may (re)accept; an already accepted or
+    // winning candidate cannot accept twice.
+    if (candidate && !['invited', 'withdrawn'].includes(candidate.status)) {
+      throw new Error(`deal ${id} already accepted by ${h}`);
+    }
+    if (!candidate) {
+      if (cands.length > 0 && !d.executorOpen) {
+        throw new Error(`hero ${h} is not an invited executor candidate for deal ${id}`);
+      }
+      candidate = { hero: h, status: 'accepted', acceptedAt: null };
+      cands.push(candidate);
+    }
+  }
   const prevAcceptedAt = d.acceptedAt ?? null;
-  d.hero = h;
+  const wasFirst = d.hero == null;
+  if (!multi || wasFirst) d.hero = h;
   d.state = 'accepted';
   d.acceptedAt = new Date().toISOString();
+  if (candidate) {
+    // Acceptance is recorded even when no signer wallet object is supplied;
+    // signer is only needed for the optional heroSig.
+    candidate.status = 'accepted';
+    candidate.acceptedAt = d.acceptedAt;
+  }
   // T16.0c：本单一次性 X25519 公钥。私钥只存在受托方本机 filekeys/，绝不进 deal/卡片。
   if (fileKeyPub != null) {
     const pub = String(fileKeyPub).trim();
     if (!pub) throw new Error('fileKeyPub must be a non-empty X25519 public key');
-    d.fileKeyPub = pub;
-    // 同机镜像时委托方副本也要拿到这把公钥（跨机由 importAcceptCard 写入 heroFileKeyPub）。
-    // 这是公开半把钥匙，不进 dealSnapshot / 卡片 / 记录哈希。
-    d.heroFileKeyPub = pub;
+    if (candidate) candidate.fileKeyPub = pub;
+    if (d.hero === h) {
+      d.fileKeyPub = pub;
+      // 同机镜像时委托方副本也要拿到这把公钥（跨机由 importAcceptCard 写入 heroFileKeyPub）。
+      // 这是公开半把钥匙，不进 dealSnapshot / 卡片 / 记录哈希。
+      d.heroFileKeyPub = pub;
+    }
   }
   // D-52：给了接单钩子的轨道（例如币类 2-of-2）在这里生成受托方的每单密钥/地址。
   // 钩子失败 = 接单失败；把 hero/state 退回，绝不留下“接了单但没有地址”的半成品。
-  try {
-    railAfterAcceptSync(d.rail || 'file', { deal: d, store });
-  } catch (e) {
-    d.hero = null;
-    d.state = 'posted';
-    d.acceptedAt = prevAcceptedAt; // 接单失败不得留下脏 acceptedAt
-    delete d.fileKeyPub;
-    delete d.heroFileKeyPub;
-    throw e;
+  if (!multi || wasFirst) {
+    try {
+      railAfterAcceptSync(d.rail || 'file', { deal: d, store });
+    } catch (e) {
+      d.hero = null;
+      d.state = 'posted';
+      d.acceptedAt = prevAcceptedAt; // 接单失败不得留下脏 acceptedAt
+      delete d.fileKeyPub;
+      delete d.heroFileKeyPub;
+      throw e;
+    }
   }
-  if (signer) d.heroSig = walletSign(signer, dealSnapshot(d)); // hero 签接单（对含 hero 字段的快照）
-  d.log.push({ at: new Date().toISOString(), event: 'accepted', by: hero, ...(d.heroSig ? { sig: d.heroSig } : {}) });
+  let sig = null;
+  if (signer) {
+    if (multi) {
+      const snapshot = { ...dealSnapshot(d), hero: h, state: 'accepted' };
+      sig = walletSign(signer, snapshot);
+      if (candidate) candidate.heroSig = sig;
+      if (d.hero === h) d.heroSig = sig;
+    } else {
+      sig = walletSign(signer, dealSnapshot(d));
+      d.heroSig = sig; // hero 签接单（对含 hero 字段的快照）
+    }
+  }
+  d.log.push({ at: new Date().toISOString(), event: 'accepted', by: hero, ...(sig ? { sig } : {}) });
   syncMirrors(store, d, mirrors); // 镜像进受托方钱包（此后双方各持副本）
   store.persist();
   return d;
@@ -822,12 +1365,95 @@ export function relinquishQuest(store, id, hero, opts = {}) {
 
 // 受托方点“已交付”：确认期从这一刻开始。交付截止之后不能再点（委托方可以走取消退款）。
 export function deliverQuest(store, id, hero, opts = {}) {
-  const { mirrors = [], note = '' } = opts;
+  const { mirrors = [], note = '', marker = null } = opts;
+  const markerKey = marker == null ? null : String(marker);
   const d = store.get(id);
   assertTradable(d);
-  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; delivery needs an accepted deal`);
   if (typeof hero !== 'string' || hero.trim() === '') throw new Error('hero must be a non-empty string');
   const h = hero.trim();
+  const multi = !!d.executorPlugin;
+  if (multi) {
+    const cands = Array.isArray(d.executorCandidates) ? d.executorCandidates : (d.executorCandidates = []);
+    const deliveries = Array.isArray(d.executorDeliveries) ? d.executorDeliveries : (d.executorDeliveries = []);
+    // F-04：同 marker 重试交付是幂等 no-op（不新增 marker/证据，不改任何哈希）；仍同步副本以便收敛。
+    if (markerKey != null && deliveries.some((x) => x.hero === h && x.marker === markerKey)) {
+      syncMirrors(store, d, mirrors);
+      store.persist();
+      return d;
+    }
+    if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; delivery needs an accepted deal`);
+    const cand = cands.find((c) => c.hero === h);
+    if (!cand) throw new Error(`hero ${h} is not an accepted executor for deal ${id}`);
+    if (cand.status === 'withdrawn' || cand.status === 'rejected') {
+      throw new Error(`hero ${h} is no longer an active executor for deal ${id}`);
+    }
+    if (cand.status === 'invited') throw new Error(`hero ${h} has not accepted deal ${id}`);
+    assertAuthorityActive(d, h, 'hero', 'deliver');
+    if (deliveries.some((x) => x.hero === h)) throw new Error('this deal is already marked delivered');
+    const now = Date.now();
+    if (d.deadlines && now > Date.parse(d.deadlines.deliverBy)) {
+      throw new Error('交付截止已过：不能再标记交付；委托方可以取消并退款');
+    }
+    const plugin = getExecutorPlugin(d.executorPlugin);
+    const decision = plugin.onDeliver({ deal: d, hero: h, marker: markerKey, note }) || {};
+    if (decision.rejected) throw new Error(String(decision.rejected));
+    const at = new Date(now).toISOString();
+    const text = String(note ?? '').trim().slice(0, 2000);
+    const entry = { hero: h, at, note: text, marker: markerKey };
+    deliveries.push(entry);
+    if (decision.pending || !decision.winner) {
+      cand.status = 'delivered';
+      if (markerKey != null) cand.marker = markerKey;
+      d.evidence.push({ by: h, at, content: text || '已交付（待委托方选定）', kind: 'delivery-candidate' });
+      d.log.push({ at, event: 'executor delivered (pending selection)', by: h, ...(markerKey != null ? { marker: markerKey } : {}) });
+      store.persist();
+      syncMirrors(store, d, mirrors);
+      store.persist();
+      return d;
+    }
+    const winner = String(decision.winner || h);
+    const winDel = deliveries.find((x) => x.hero === winner) || entry;
+    const winCand = cands.find((c) => c.hero === winner) || cand;
+    const prevHero = d.hero;
+    d.hero = winner;
+    if (winCand.heroSig) d.heroSig = winCand.heroSig;
+    if (winCand.fileKeyPub) {
+      d.fileKeyPub = winCand.fileKeyPub;
+      d.heroFileKeyPub = winCand.fileKeyPub;
+    } else if (prevHero && prevHero !== winner) {
+      delete d.fileKeyPub;
+      delete d.heroFileKeyPub;
+    }
+    winCand.status = 'winner';
+    d.executorWinner = winner;
+    const winAt = winDel.at;
+    d.delivery = {
+      at: winAt, by: winner, note: winDel.note,
+      ...(winDel.marker != null ? { marker: winDel.marker } : {}),
+    };
+    d.review = d.deadlines ? {
+      startedAt: winAt,
+      deadline: new Date(Date.parse(winAt) + d.deadlines.reviewSec * 1000).toISOString(),
+      objection: null,
+      autoReleasedAt: null,
+    } : null;
+    d.evidence.push({
+      by: winner, at: winAt, content: winDel.note || '已交付（未附说明）', kind: 'delivery',
+    });
+    d.log.push({ at: winAt, event: 'delivered', by: winner, ...(winDel.marker != null ? { marker: winDel.marker } : {}) });
+    store.persist();
+    syncMirrors(store, d, mirrors);
+    store.persist();
+    return d;
+  }
+  // F-04：同 marker 重试交付是幂等 no-op（不新增标记/证据，不改 recordHash）；仍同步副本以便收敛。
+  if (d.delivery && markerKey != null && d.delivery.marker === markerKey) {
+    if (d.delivery.by !== h) throw new Error(`only the hero that delivered this deal can replay marker ${markerKey}`);
+    syncMirrors(store, d, mirrors);
+    store.persist();
+    return d;
+  }
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; delivery needs an accepted deal`);
   if (h !== d.hero) throw new Error(`only the current hero can mark this deal delivered (current hero: ${d.hero})`);
   assertAuthorityActive(d, h, 'hero', 'deliver');
   if (!d.deadlines) throw new Error('this deal has no deadlines; use the old evidence flow');
@@ -838,7 +1464,7 @@ export function deliverQuest(store, id, hero, opts = {}) {
   }
   const at = new Date(now).toISOString();
   const text = String(note ?? '').trim().slice(0, 2000);
-  d.delivery = { at, by: h, note: text };
+  d.delivery = { at, by: h, note: text, ...(markerKey != null ? { marker: markerKey } : {}) };
   d.review = {
     startedAt: at,
     deadline: new Date(now + d.deadlines.reviewSec * 1000).toISOString(),
@@ -848,7 +1474,140 @@ export function deliverQuest(store, id, hero, opts = {}) {
   d.evidence.push({
     by: h, at, content: text || '已交付（未附说明）', kind: 'delivery',
   });
-  d.log.push({ at, event: 'delivered', by: h });
+  d.log.push({ at, event: 'delivered', by: h, ...(markerKey != null ? { marker: markerKey } : {}) });
+  store.persist();
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
+// 多受托方插件：委托方在 client-select 模式选定已交付的受托方。
+export function selectExecutorQuest(store, id, client, hero, opts = {}) {
+  const { mirrors = [] } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (!d.executorPlugin) throw new Error(`deal ${id} is not a multi-executor deal`);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; executor selection needs an accepted deal`);
+  const c = String(client ?? '').trim();
+  if (c !== d.client) throw new Error('only the client can select an executor');
+  const h = String(hero ?? '').trim();
+  if (!h) throw new Error('hero must be a non-empty string');
+  const cands = Array.isArray(d.executorCandidates) ? d.executorCandidates : [];
+  const cand = cands.find((x) => x.hero === h);
+  if (!cand || cand.status === 'rejected' || cand.status === 'withdrawn') {
+    throw new Error(`hero ${h} is not an eligible executor for deal ${id}`);
+  }
+  const deliveries = Array.isArray(d.executorDeliveries) ? d.executorDeliveries : [];
+  const del = deliveries.find((x) => x.hero === h);
+  if (!del) throw new Error(`hero ${h} has not delivered yet`);
+  if (d.delivery) throw new Error('this deal already has a selected delivery');
+  const plugin = getExecutorPlugin(d.executorPlugin);
+  const selected = plugin.select ? String(plugin.select({ deal: d, hero: h, by: c }) || h) : h;
+  const winCand = cands.find((x) => x.hero === selected) || cand;
+  const prevHero = d.hero;
+  d.hero = selected;
+  if (winCand.heroSig) d.heroSig = winCand.heroSig;
+  if (winCand.fileKeyPub) {
+    d.fileKeyPub = winCand.fileKeyPub;
+    d.heroFileKeyPub = winCand.fileKeyPub;
+  } else if (prevHero && prevHero !== selected) {
+    delete d.fileKeyPub;
+    delete d.heroFileKeyPub;
+  }
+  winCand.status = 'winner';
+  d.executorWinner = selected;
+  d.delivery = {
+    at: del.at, by: h, note: del.note,
+    ...(del.marker != null ? { marker: del.marker } : {}),
+  };
+  d.review = d.deadlines ? {
+    startedAt: del.at,
+    deadline: new Date(Date.parse(del.at) + d.deadlines.reviewSec * 1000).toISOString(),
+    objection: null,
+    autoReleasedAt: null,
+  } : null;
+  d.evidence.push({
+    by: h, at: del.at, content: del.note || '已交付（未附说明）', kind: 'delivery',
+  });
+  d.log.push({ at: new Date().toISOString(), event: 'executor selected by client', by: c, hero: selected });
+  syncMirrors(store, d, mirrors);
+  store.persist();
+  return d;
+}
+
+// 多受托方插件：委托方拒绝某位受托方的交付；插件决定候补/下一位。
+export function rejectExecutorQuest(store, id, client, hero, opts = {}) {
+  const { mirrors = [], reason = '' } = opts;
+  const d = store.get(id);
+  assertTradable(d);
+  if (!d.executorPlugin) throw new Error(`deal ${id} is not a multi-executor deal`);
+  if (d.state !== 'accepted') throw new Error(`deal ${id} is ${d.state}; executor rejection needs an accepted deal`);
+  const c = String(client ?? '').trim();
+  if (c !== d.client) throw new Error('only the client can reject an executor delivery');
+  const h = String(hero ?? '').trim();
+  const cands = Array.isArray(d.executorCandidates) ? d.executorCandidates : [];
+  const cand = cands.find((x) => x.hero === h);
+  if (!cand) throw new Error(`hero ${h} is not an executor for deal ${id}`);
+  const plugin = getExecutorPlugin(d.executorPlugin);
+  cand.status = 'rejected';
+  cand.rejectedAt = new Date().toISOString();
+  cand.rejectedReason = String(reason ?? '').slice(0, 500);
+  let nextHero = plugin.onReject ? plugin.onReject({ deal: d, rejectedHero: h }) : null;
+  if (!nextHero) {
+    // Even without a plugin-specific substitute, any other already-accepted
+    // candidate stays eligible instead of stranding the deal in posted state.
+    const alt = cands.find((x) => x.hero !== h && ['accepted', 'delivered', 'winner'].includes(x.status));
+    if (alt) nextHero = alt.hero;
+  }
+  const at = new Date().toISOString();
+  if (d.hero === h || d.delivery?.by === h) {
+    d.delivery = null;
+    d.review = null;
+    d.executorWinner = null;
+  }
+  if (nextHero) {
+    const nextCand = cands.find((x) => x.hero === nextHero);
+    const prevHero = d.hero;
+    d.hero = nextHero;
+    if (nextCand?.heroSig) d.heroSig = nextCand.heroSig;
+    if (nextCand?.fileKeyPub) {
+      d.fileKeyPub = nextCand.fileKeyPub;
+      d.heroFileKeyPub = nextCand.fileKeyPub;
+    } else if (prevHero && prevHero !== nextHero) {
+      delete d.fileKeyPub;
+      delete d.heroFileKeyPub;
+    }
+    const deliveries = Array.isArray(d.executorDeliveries) ? d.executorDeliveries : [];
+    const nextDel = deliveries.find((x) => x.hero === nextHero);
+    if (nextDel && !d.delivery) {
+      d.executorWinner = nextHero;
+      if (nextCand) nextCand.status = 'winner';
+      d.delivery = {
+        at: nextDel.at, by: nextHero, note: nextDel.note,
+        ...(nextDel.marker != null ? { marker: nextDel.marker } : {}),
+      };
+      d.review = d.deadlines ? {
+        startedAt: nextDel.at,
+        deadline: new Date(Date.parse(nextDel.at) + d.deadlines.reviewSec * 1000).toISOString(),
+        objection: null,
+        autoReleasedAt: null,
+      } : null;
+      d.evidence.push({
+        by: nextHero, at: nextDel.at, content: nextDel.note || '已交付（未附说明）', kind: 'delivery',
+      });
+    }
+  } else if (d.hero === h) {
+    d.hero = null;
+    delete d.heroSig;
+    delete d.fileKeyPub;
+    delete d.heroFileKeyPub;
+    d.state = 'posted';
+  }
+  d.log.push({
+    at, event: 'executor delivery rejected', by: c, hero: h,
+    ...(nextHero ? { replacement: nextHero } : {}),
+    ...(reason ? { reason: String(reason).slice(0, 500) } : {}),
+  });
   syncMirrors(store, d, mirrors);
   store.persist();
   return d;
@@ -1158,6 +1917,15 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   const { signers = {}, mirrors = [] } = opts;
   const d = store.get(id);
   assertTradable(d);
+  // F-04：已经产出最终 record 的单（settled 或 failed）重放 settle 时幂等返回同一份 record/recordHash，
+  // 不重复执行轨道、不重签、不生成第二份记录。
+  if (d.state === 'settled' || d.state === 'failed') {
+    if (d.record) {
+      syncMirrors(store, d, mirrors);
+      store.persist();
+      return d;
+    }
+  }
   if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not settleable`);
   // QA-P1-1：裁决器校验（含注册存在性）前置——未注册/名字错时绝不写 'adjudicating'
   const adjudicator = getAdjudicator(adjudicatorName);
@@ -1358,6 +2126,8 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
         // 本机已无 K：不阻断已作出的裁决，由 makeVerdictCard 的既有路径照实报错
       }
     }
+    // 先持久化最终记录，再同步双方副本：任一窗口崩溃后重试 settle 都返回同一 record/recordHash。
+    store.persist();
     syncMirrors(store, d, mirrors); // 结算结果同步双方副本
     store.persist();
   } else {
@@ -1374,7 +2144,7 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
     d.verdict = finalVerdict;
     d.refund = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, at: finalVerdict.at };
     d.log.push({ at: finalVerdict.at, event: 'verdict refund', by: byLabel, rail: railName });
-    burnAndFail(store, d, byLabel, mirrors);
+    burnAndFail(store, d, byLabel, mirrors, signers);
   }
   return d;
 }
@@ -1385,6 +2155,12 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
 export async function refundQuest(store, id, opts = {}) {
   const d = store.get(id);
   assertTradable(d);
+  // F-04：已失败/已结算且已有最终记录的单，重试返还幂等返回同一份记录（旧失败单无 record 也绝不重复执行）。
+  if ((d.state === 'failed' && (d.record || d.verdict)) || (d.state === 'settled' && d.record)) {
+    syncMirrors(store, d, opts.mirrors ?? []);
+    store.persist();
+    return d;
+  }
   if (!['posted', 'accepted', 'adjudicating'].includes(d.state)) throw new Error(`deal ${id} not refundable`);
   const caller = opts.caller ?? null;
   const now = Date.now();
@@ -1443,6 +2219,6 @@ export async function refundQuest(store, id, opts = {}) {
   d.verdict = finalVerdict;
   d.refund = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, at };
   d.log.push({ at, event: isCancel ? 'cancelled by client' : 'verdict refund', by: isCancel ? d.client : 'fallback:timeout', rail: railName });
-  burnAndFail(store, d, isCancel ? d.client : 'fallback:timeout', opts.mirrors ?? []);
+  burnAndFail(store, d, isCancel ? d.client : 'fallback:timeout', opts.mirrors ?? [], opts.signers ?? {});
   return d;
 }

@@ -651,7 +651,9 @@ try {
       outcome: 'release', party: alice.walletId, reason: 'delivered',
     });
     assert.equal(failed.state, 'failed');
-    assert.equal(failed.record, undefined);
+    assert.ok(failed.record, 'failed transaction keeps a final record');
+    assert.equal(failed.record.outcome, 'refund');
+    assert.ok(failed.recordHash, 'failed recordHash locked');
     const refundProof = makeDealProof({ deal: failed, clientPublicKey: clientPub, heroPublicKey: heroPub });
     assert.equal(refundProof.outcome, 'refund');
     assert.equal(refundProof.receipt.outcome, 'refund');

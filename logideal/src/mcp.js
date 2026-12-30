@@ -12,10 +12,14 @@
 // + logideal_deal_proof / logideal_verify_proof（全链路成交证明包导出与离线校验，23 → 25）。
 // + logideal_revoke_agent（v0.2.9：外部授权撤销信号送进履约侧，25 → 26）。
 // + logideal_verdict_audit（裁决前输入承诺 + 独立裁决收据 + negativeRecord 离线复算，26 → 27）。
+// + logideal_reissue_deal / logideal_plugins（失败单客户端一键重发密文 + 可插拔执行器/拆分插件，27 → 29）。
 import { createInterface } from 'node:readline';
 import { statSync, accessSync, constants as fsConstants, mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve, join } from 'node:path';
-import { STATES, postQuest, acceptQuest, revokeAgentAuthority, authorityRevocationGateScope, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
+import { STATES, postQuest, acceptQuest, revokeAgentAuthority, authorityRevocationGateScope, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, deliverQuest, selectExecutorQuest, rejectExecutorQuest, objectQuest, autoConfirmQuest, deadlineStatus, reissueFailedQuest, failurePrompt, applyDealExecutorPlugin, applyDealDeliverablePlugin } from './deal.js';
+import { listExecutorPlugins, activeExecutorPluginName, setActiveExecutorPlugin, registerExecutorPlugin, removeExecutorPlugin, disableExecutorPlugin, enableExecutorPlugin, loadExecutorPlugin } from './executors.js';
+import { listDeliverablePlugins, activeDeliverablePluginName, setActiveDeliverablePlugin, registerDeliverablePlugin, removeDeliverablePlugin, disableDeliverablePlugin, enableDeliverablePlugin, loadDeliverablePlugin } from './deliverables.js';
+import { localCrackingRisk, futureTopologyBoundaries } from './risk.js';
 import { ensureAiAdjudicator, effectiveAiSettings, readLocalConfig } from './adjudicator.js';
 import { escrow } from './escrow.js';
 import { openWalletHost, walletIdShort, legacyStructureNotice } from './wallet.js';
@@ -106,6 +110,19 @@ const TOOLS = [
         timeoutSec: { type: 'number', description: 'Timeout in seconds after which anyone can force a refund (default 86400)' },
         connector: { type: 'string', description: 'Optional third-party connector id (gated by allowlist/denylist)' },
         rail: { type: 'string', description: 'D-40 asset rail: "file" (default, escrow a file) or "btc-coin" (BTC 2-of-2, no file; requires value.kind="coin", unit="sat")' },
+        executorPlugin: { type: 'string', description: 'Optional multi-executor plugin: race | client-select | fallback (or a loaded custom plugin). Default single-hero flow when omitted.' },
+        executorCandidates: { type: 'array', items: { type: 'string' }, description: 'Optional candidate hero wallet ids when executorPlugin is set. Candidates accept concurrently; winner is decided by the plugin.' },
+        deliverable: {
+          type: 'object',
+          description: 'Optional split-deliverable plugin: {plugin|mode:"threshold-shares"|"plaintext-chunks"|"full-copy-capsules", recipients:[walletId|{id,publicKey}], threshold|k?}. Default single-file flow when omitted.',
+          properties: {
+            plugin: { type: 'string' },
+            mode: { type: 'string' },
+            recipients: { type: 'array' },
+            threshold: { type: 'number' },
+            k: { type: 'number' },
+          },
+        },
         test: { type: 'boolean', description: 'Optional: mark as test quest — its record.real is always false and it is excluded from reputation stats' },
       },
       required: ['title', 'faceValue'],
@@ -129,6 +146,7 @@ const TOOLS = [
         id: { type: 'string', description: 'Quest id' },
         wallet: WALLET_PARAM,
         note: { type: 'string', description: 'Optional delivery note (becomes evidence, max 2000 chars)' },
+        marker: { type: 'string', description: 'Optional idempotency marker: retrying deliver with the same marker is a no-op (no second marker, recordHash unchanged).' },
       },
       required: ['id'],
     },
@@ -157,7 +175,7 @@ const TOOLS = [
   },
   {
     name: 'logideal_submit_evidence',
-    description: 'Step 3: one quest party wallet (client or hero) submits execution evidence text, e.g. "task done. fulfilled." Mock adjudication: hero evidence containing "fulfilled" releases the money to the hero. The submitting party is the wallet identity itself (D-23): pass "wallet". Evidence is written to BOTH wallet copies. WARNING: on refund/failure ALL evidence is burned (destroyed) — this is by design.',
+    description: 'Step 3: one quest party wallet (client or hero) submits execution evidence text, e.g. "task done. fulfilled." Mock adjudication: hero evidence containing "fulfilled" releases the money to the hero. The submitting party is the wallet identity itself (D-23): pass "wallet". Evidence is written to BOTH wallet copies. Transaction failure preserves evidence, hashes and the dual-signed failure record; only ciphertext + key K are auto-burned on failure.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -171,7 +189,7 @@ const TOOLS = [
   },
   {
     name: 'logideal_settle',
-    description: 'Step 4: trigger adjudication of a LogiDeal quest. adjudicator="mock" (default, deterministic: hero evidence containing "fulfilled" -> release) or "ai" (requires LOGIDEAL_AI_KEY env or config). adjudicator="manual": no AI involved — any deal party wallet self-adjudicates by passing outcome ("release"|"refund", REQUIRED) + reason + wallet (who decides); verdict is recorded as manual:<walletId>. External AI adjudication: an AI agent (e.g. opencode) reads the case via logideal_get_deal, decides, then settles with adjudicator:\'manual\' + party (the commissioning deal party) + outcome + reason. The verdict records manual:<party> with the agent\'s reason. Release -> state settled: a locked record is built containing clientSig (posting) + heroSig (accepting) + settleConfirmedSig (both wallets confirm at settlement) — when BOTH signatures are present and verify, record.real=true "已核实" (verified real transaction); if any signature is missing, real=false "待对方核实" (pending counterparty verification). recordHash covers the full record including all signatures. Refund -> state failed: evidence is burned and the escrow ciphertext is kept until the client claims the refund, then it is deleted. Only a deal party (client or hero) may trigger settlement. AI releases are re-checked by a deterministic proposition gate (subject, attribution, form, negation, time): reported speech, a different actor, wrong form, an inverted negation, or a content-safety flag (dignity/illegal/fraud/laundering/minor_harm) downgrades release to refund. Test quests always get real=false.',
+    description: 'Step 4: trigger adjudication of a LogiDeal quest. adjudicator="mock" (default, deterministic: hero evidence containing "fulfilled" -> release) or "ai" (requires LOGIDEAL_AI_KEY env or config). adjudicator="manual": no AI involved — any deal party wallet self-adjudicates by passing outcome ("release"|"refund", REQUIRED) + reason + wallet (who decides); verdict is recorded as manual:<walletId>. External AI adjudication: an AI agent (e.g. opencode) reads the case via logideal_get_deal, decides, then settles with adjudicator:\'manual\' + party (the commissioning deal party) + outcome + reason. The verdict records manual:<party> with the agent\'s reason. Release -> state settled: a locked record is built containing clientSig (posting) + heroSig (accepting) + settleConfirmedSig (both wallets confirm at settlement) — when BOTH signatures are present and verify, record.real=true "已核实" (verified real transaction); if any signature is missing, real=false "待对方核实" (pending counterparty verification). recordHash covers the full record including all signatures. Refund/failure -> state failed: ONLY on failed transactions ciphertext + key K are auto-burned, while evidence, hashes and the dual-signed failure record/receipt are preserved; the client wallet can reissue ciphertext via logideal_reissue_deal. Success never auto-burns. Only a deal party (client or hero) may trigger settlement. AI releases are re-checked by a deterministic proposition gate (subject, attribution, form, negation, time): reported speech, a different actor, wrong form, an inverted negation, or a content-safety flag (dignity/illegal/fraud/laundering/minor_harm) downgrades release to refund. Test quests always get real=false.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -187,7 +205,7 @@ const TOOLS = [
   },
   {
     name: 'logideal_refund',
-    description: 'Fallback: force a refund of a LogiDeal quest whose timeoutSec has passed without settlement. Anyone may call this (no party parameter) so money is never locked forever. Result: state failed — evidence burned; the escrow ciphertext is kept until the client claims the refund, then it is deleted; money retrievable (decrypted) by the client wallet. Result is synced to both wallet copies.',
+    description: 'Fallback: transaction-failure refund path for a LogiDeal quest whose timeoutSec has passed without settlement (or client cancel while posted). Anyone may call this (no party parameter) so money is never locked while old deals still have a fallback. Result: state failed — wire outcome remains "refund", but product semantics are transaction failure: ciphertext + key K are auto-burned, while evidence, hashes and the dual-signed failure record/receipt are preserved. Only the client wallet can one-click reissue ciphertext via logideal_reissue_deal. Result is synced to both wallet copies.',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'string', description: 'Quest id' }, wallet: WALLET_PARAM },
@@ -276,12 +294,12 @@ const TOOLS = [
   },
   {
     name: 'logideal_download',
-    description: 'Claim the money after settlement. Call after settle: if the quest settled (release), the HERO wallet claims; if it failed (refund), the CLIENT wallet claims. party accepts a wallet id or name. Returns {ok, filename, sha256, size, base64} for assets up to 2 MB; larger assets are written to data/exports/ and returned as {ok, path, ...}. The escrow ciphertext is burned after a successful claim, so call this once.',
+    description: 'Claim the money after a successful settlement. Call after settle: if the quest settled (release), the entitled HERO wallet (or split-deliverable recipient) claims; success NEVER auto-burns ciphertext/key so repeat downloads still work. A failed transaction has already auto-burned ciphertext + key K; calling download for a failed deal returns a failure prompt instead, and only the CLIENT wallet can reissue ciphertext via logideal_reissue_deal (requires client authorization). party accepts a wallet id or name. Returns {ok, filename, sha256, size, base64} for assets up to 2 MB; larger assets are written to data/exports/ and returned as {ok, path, ...}.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Quest id' },
-        party: { type: 'string', description: 'Claiming wallet (walletId or name): hero after settled, client after failed' },
+        party: { type: 'string', description: 'Claiming wallet (walletId or name): entitled hero/recipient after settled; failed deals require client reissue instead' },
       },
       required: ['id', 'party'],
     },
@@ -402,6 +420,47 @@ const TOOLS = [
       required: ['id', 'agent'],
     },
   },
+  {
+    name: 'logideal_reissue_deal',
+    description: 'Client-authorized one-click reissue after a FAILED transaction. Only the client wallet may call this. Re-submits the original plaintext (filePath or contentBase64+filename, or the remembered local source path), validates its sha256 against the originally signed asset, re-encrypts with a fresh per-deal key K (or re-prepares the split deliverable), archives the previous failure record/hash/evidence into previousFailures, moves the contract back to posted for retry, and records the client signature. Success transactions never need or allow reissue.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Failed quest id' },
+        wallet: WALLET_PARAM,
+        filePath: { type: 'string', description: 'Optional absolute path to the original plaintext (must sha256-match the signed asset)' },
+        contentBase64: { type: 'string', description: 'Optional base64 bytes of the original plaintext (mutually exclusive with filePath)' },
+        filename: { type: 'string', description: 'Optional filename when using contentBase64' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'logideal_plugins',
+    description: 'Inspect and manage optional plugins plus honest local-cracking risk declaration and future topology boundaries. action="list" returns executor plugins (race/client-select/fallback), deliverable plugins (threshold-shares/plaintext-chunks/full-copy-capsules), active selections, risk declaration (per-deal random 32-byte K, no brute-force promise, low-entropy plaintext sha256 enumeration, preview-byte leakage, local wallet-reader risk, extraRounds=0) and future one-to-many/many-to-one/many-to-many boundaries. kind="executor"|"deliverable" with action="activate"|"disable"|"enable"|"remove" switches/removes a plugin; action="load" loads a plugin module from an absolute path with optional replace=true. Multi-executor deals can be driven with action="select-executor"|"reject-executor" {id,wallet,hero,reason?}; existing deals can opt into plugins with action="apply-executor"|"apply-deliverable" {id,wallet,name,candidates?/recipients?,threshold?,filePath?}.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'list | activate | disable | enable | remove | load | select-executor | reject-executor | apply-executor | apply-deliverable' },
+        kind: { type: 'string', description: 'executor | deliverable' },
+        name: { type: 'string', description: 'Plugin name (activate/disable/enable/remove/apply-*)' },
+        plugin: { type: 'string', description: 'Absolute plugin module path (load)' },
+        replace: { type: 'boolean', description: 'Allow load to replace an existing plugin name' },
+        id: { type: 'string', description: 'Deal id (select-executor/reject-executor/apply-*)' },
+        wallet: WALLET_PARAM,
+        hero: { type: 'string', description: 'Executor wallet id (select-executor/reject-executor)' },
+        reason: { type: 'string', description: 'Rejection reason (reject-executor)' },
+        candidates: { type: 'array', items: { type: 'string' }, description: 'Executor candidate wallet ids (apply-executor)' },
+        recipients: { type: 'array', description: 'Split deliverable recipients (apply-deliverable)' },
+        threshold: { type: 'number', description: 'Threshold k for threshold-shares' },
+        filePath: { type: 'string', description: 'Optional absolute plaintext path (apply-deliverable)' },
+        contentBase64: { type: 'string', description: 'Optional base64 plaintext (apply-deliverable, requires filename)' },
+        filename: { type: 'string', description: 'Optional filename with contentBase64' },
+        options: { type: 'object', description: 'Optional plugin options' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 // ===== stdio server：readline 逐行收 JSON-RPC，stdout 逐行回 =====
@@ -507,11 +566,22 @@ function resolveParty(host, id) {
 }
 
 function annotate(c) {
-  return { ...c.deal, wallet: c.session.wallet.walletId, walletName: c.session.wallet.name };
+  return {
+    ...c.deal,
+    ...(c.deal.state === 'failed' ? { failurePrompt: failurePrompt(c.deal) } : {}),
+    wallet: c.session.wallet.walletId,
+    walletName: c.session.wallet.name,
+  };
 }
 
 function annotateDeal(deal, wallet) {
-  return { ...deal, wallet: wallet.walletId, walletName: wallet.name, deadline: deadlineStatus(deal) };
+  return {
+    ...deal,
+    ...(deal.state === 'failed' ? { failurePrompt: failurePrompt(deal) } : {}),
+    wallet: wallet.walletId,
+    walletName: wallet.name,
+    deadline: deadlineStatus(deal),
+  };
 }
 
 // ===== 工具执行：全部委托核心函数，统一 {ok, deal?/...} 包络 =====
@@ -533,6 +603,12 @@ async function callTool(name, args, { host }) {
               ? 'Only one wallet. A deal needs two identities: call logideal_wallet action=create {name:"hero"} first.'
               : 'No wallet yet. Call logideal_wallet action=create {name:"me"}.',
           next: ws.length >= 2 ? 'logideal_create_deal {title, filePath|contentBase64+filename, faceValue}' : 'logideal_wallet action=create {name:"hero"}',
+          localCrackingRisk: localCrackingRisk(),
+          futureTopologyBoundaries: futureTopologyBoundaries(),
+          executorPlugins: listExecutorPlugins(),
+          activeExecutorPlugin: activeExecutorPluginName(),
+          deliverablePlugins: listDeliverablePlugins(),
+          activeDeliverablePlugin: activeDeliverablePluginName(),
         };
       }
       case 'logideal_list_deals': {
@@ -540,7 +616,9 @@ async function callTool(name, args, { host }) {
         if (args.state != null && !STATES.includes(args.state)) {
           throw new Error(`invalid state filter: ${args.state} (valid: ${STATES.join('|')})`);
         }
-        const deals = host.aggregate().filter((d) => !args.state || d.state === args.state);
+        const deals = host.aggregate()
+          .filter((d) => !args.state || d.state === args.state)
+          .map((d) => ({ ...d, ...(d.state === 'failed' ? { failurePrompt: failurePrompt(d) } : {}) }));
         return { ok: true, count: deals.length, deals };
       }
       case 'logideal_get_deal':
@@ -583,8 +661,18 @@ async function callTool(name, args, { host }) {
           contentBuffer, filename,
           previewPath, previewBuffer,
           claim: args.claim ?? null, // D-46 语义声明：签名留痕，但永远只作声明
+          executorPlugin: args.executorPlugin ?? null,
+          executorCandidates: args.executorCandidates ?? null,
+          deliverable: args.deliverable ?? null,
         });
-        return { ok: true, deal: annotateDeal(deal, s.wallet), next: `logideal_accept_deal {id:"${deal.id}", wallet:"<another wallet>"}` };
+        return {
+          ok: true,
+          deal: annotateDeal(deal, s.wallet),
+          ...(deal.state === 'failed' ? { failurePrompt: failurePrompt(deal) } : {}),
+          next: deal.executorPlugin
+            ? `logideal_accept_deal {id:"${deal.id}", wallet:"<each candidate wallet>"} (multi-executor plugin: ${deal.executorPlugin})`
+            : `logideal_accept_deal {id:"${deal.id}", wallet:"<another wallet>"}`,
+        };
       }
       case 'logideal_accept_deal': {
         const hero = host.resolve(args.wallet);
@@ -601,7 +689,7 @@ async function callTool(name, args, { host }) {
         const hero = host.resolve(args.wallet);
         const loc = locateForCaller(host, requireId(args.id), hero.wallet.walletId);
         const deal = deliverQuest(loc.primary.session.store, args.id, hero.wallet.walletId, {
-          note: args.note ?? '', mirrors: loc.mirrors,
+          note: args.note ?? '', marker: args.marker ?? null, mirrors: loc.mirrors,
         });
         // v0.2.8：reviewSec=0 且委托方钱包也在本机时，交付即由委托方软件放行。
         if (deal.deadlines?.autoConfirm && Number(deal.deadlines.reviewSec) === 0) {
@@ -681,18 +769,38 @@ async function callTool(name, args, { host }) {
           mirrors: loc.mirrors,
         });
         const claimer = deal.state === 'settled' ? deal.hero : deal.client;
+        const next = deal.state === 'settled'
+          ? `logideal_download {id:"${deal.id}", party:"${claimer}"}`
+          : deal.state === 'failed'
+            ? `transaction failed: ciphertext + key K auto-burned; evidence/hash/record preserved; only client can reissue via logideal_reissue_deal {id:"${deal.id}", wallet:"${deal.client}"}`
+            : null;
         return {
           ok: true,
           deal: annotateDeal(deal, caller.wallet),
-          next: deal.state === 'settled' || deal.state === 'failed'
-            ? `logideal_download {id:"${deal.id}", party:"${claimer}"}`
-            : null,
+          ...(deal.state === 'failed' ? { failurePrompt: failurePrompt(deal) } : {}),
+          next,
         };
       }
       case 'logideal_refund': {
         const caller = host.resolve(args.wallet);
         const loc = locateForCaller(host, requireId(args.id), caller.wallet.walletId);
-        return { ok: true, deal: annotateDeal(await refundQuest(loc.primary.session.store, args.id, { mirrors: loc.mirrors }), caller.wallet) };
+        const parties = {
+          client: resolveParty(host, loc.deal.client),
+          hero: resolveParty(host, loc.deal.hero),
+        };
+        const refunded = await refundQuest(loc.primary.session.store, args.id, {
+          mirrors: loc.mirrors,
+          caller: caller.wallet.walletId,
+          signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
+        });
+        return {
+          ok: true,
+          deal: annotateDeal(refunded, caller.wallet),
+          ...(refunded.state === 'failed' ? { failurePrompt: failurePrompt(refunded) } : {}),
+          next: refunded.state === 'failed'
+            ? `transaction failed: ciphertext + key K auto-burned; evidence/hash/record preserved; only client can reissue via logideal_reissue_deal {id:"${refunded.id}", wallet:"${refunded.client}"}`
+            : null,
+        };
       }
       case 'logideal_coin': {
         const caller = host.resolve(args.wallet);
@@ -819,13 +927,44 @@ async function callTool(name, args, { host }) {
           if (!copies[0]) throw new Error(`deal not found: ${id}`);
           d = copies[0].deal;
         }
-        const claimable = (d.state === 'settled' && party === d.hero) || (d.state === 'failed' && party === d.client);
+        if (d.state === 'failed') {
+          return {
+            ok: false,
+            error: 'transaction failed; ciphertext and key K were auto-burned. Only the client wallet can reissue ciphertext via logideal_reissue_deal.',
+            failurePrompt: failurePrompt(d),
+          };
+        }
+        const deliverableSplit = d.deliverable?.split ?? null;
+        let claimable = false;
+        if (deliverableSplit) {
+          const recipients = Array.isArray(deliverableSplit.recipients) ? deliverableSplit.recipients : [];
+          claimable = d.state === 'settled' && recipients.includes(party);
+        } else {
+          claimable = d.state === 'settled' && party === d.hero;
+        }
         if (!claimable) {
           throw new Error(d.state === 'settled'
-            ? 'only the hero wallet may claim after settled'
-            : d.state === 'failed'
-              ? 'only the client wallet may claim the refund after failed'
-              : 'money is claimable only after settle (hero) or fail (client)');
+            ? 'only an entitled recipient wallet may claim after settled'
+            : 'money is claimable only after settle');
+        }
+        let assetToDecrypt = d.asset;
+        if (deliverableSplit) {
+          if (deliverableSplit.mode === 'threshold-shares') {
+            return {
+              ok: false,
+              error: 'threshold-shares split needs k trustee shares to reconstruct K; a single recipient cannot download the whole asset',
+              deliverable: { mode: deliverableSplit.mode, k: deliverableSplit.k, n: deliverableSplit.n, recipients: deliverableSplit.recipients },
+            };
+          }
+          if (deliverableSplit.mode === 'full-copy-capsules') {
+            const copy = (deliverableSplit.copies || []).find((c) => c.recipient === party);
+            if (!copy?.asset) return { ok: false, error: 'forbidden: this wallet has no full-copy capsule for this deal' };
+            assetToDecrypt = copy.asset;
+          } else if (deliverableSplit.mode === 'plaintext-chunks') {
+            const chunk = (deliverableSplit.chunks || []).find((c) => c.recipient === party);
+            if (!chunk?.asset) return { ok: false, error: 'forbidden: this wallet has no plaintext chunk for this deal' };
+            assetToDecrypt = chunk.asset;
+          }
         }
         // T16.0：优先用领取方自己的钱包目录（跨机时受托方本机存着密文和胶囊解出的 K）。
         // 同机旧流程没有受托方副本时，回退到挂单方（home）目录。
@@ -834,19 +973,19 @@ async function callTool(name, args, { host }) {
         let buf;
         try {
           if (!sourceDir) throw new Error('no party wallet');
-          buf = escrow.decryptToBuffer(sourceDir, d.asset);
+          buf = escrow.decryptToBuffer(sourceDir, assetToDecrypt);
         } catch {
           if (!home) throw new Error('this machine does not hold the file ciphertext/key, and the client wallet is not here');
           sourceDir = home.session.wallet.dir;
-          try { buf = escrow.decryptToBuffer(sourceDir, d.asset); }
-          catch { throw new Error('money already claimed (ciphertext was burned after claim), or this machine does not hold the file key'); }
+          try { buf = escrow.decryptToBuffer(sourceDir, assetToDecrypt); }
+          catch { throw new Error('this machine does not hold the file ciphertext/key (failure burns ciphertext+K; success never burns on its own)'); }
         }
-        try { escrow.burn(sourceDir, d.asset); } catch { /* claim is what matters */ }
-        const base = { ok: true, filename: d.asset.name, sha256: d.asset.sha256, size: buf.length };
+        // Success never auto-burns ciphertext/key: repeated claims keep working.
+        const base = { ok: true, filename: assetToDecrypt.name || d.asset.name, sha256: assetToDecrypt.sha256, size: buf.length };
         if (buf.length <= 2 * 1024 * 1024) return { ...base, base64: buf.toString('base64') };
         const dir = join(host.root, 'exports');
         mkdirSync(dir, { recursive: true });
-        const path = join(dir, `${id}_${String(d.asset.name).replace(/[^\w.\-]+/g, '_')}`);
+        const path = join(dir, `${id}_${String(assetToDecrypt.name || d.asset.name).replace(/[^\w.\-]+/g, '_')}`);
         writeFileSync(path, buf);
         return { ...base, path, note: 'Asset exceeds 2 MB; decrypted to a local file. Plaintext is now on disk.' };
       }
@@ -979,6 +1118,146 @@ async function callTool(name, args, { host }) {
           ok: true,
           verdictAudit: { inputCommit, verdictReceipt },
           verification: verifyVerdictChain({ inputCommit, verdictReceipt, deal: d }),
+        };
+      }
+      case 'logideal_reissue_deal': {
+        const id = requireId(args.id);
+        const caller = host.resolve(args.wallet);
+        const loc = locateForCaller(host, id, caller.wallet.walletId);
+        if (caller.wallet.walletId !== loc.deal.client) {
+          throw new Error('only the client wallet can authorize reissuing ciphertext for a failed transaction');
+        }
+        let filePath = null;
+        let contentBuffer = null;
+        let filename = null;
+        if (args.contentBase64 != null && args.filePath != null) {
+          throw new Error('filePath and contentBase64 are mutually exclusive');
+        }
+        if (args.contentBase64 != null) {
+          contentBuffer = Buffer.from(String(args.contentBase64), 'base64');
+          if (args.filename != null) filename = String(args.filename);
+        } else if (args.filePath != null) {
+          filePath = checkFilePath(args.filePath);
+        }
+        const beforePrompt = failurePrompt(loc.deal);
+        const reissued = await reissueFailedQuest(loc.primary.session.store, id, {
+          caller: caller.wallet.walletId,
+          signer: caller.wallet,
+          mirrors: loc.mirrors,
+          filePath,
+          contentBuffer,
+          filename,
+        });
+        return {
+          ok: true,
+          deal: annotateDeal(reissued, caller.wallet),
+          reissued: true,
+          previousFailure: beforePrompt,
+          next: `logideal_accept_deal {id:"${reissued.id}", wallet:"<another wallet>"}`,
+        };
+      }
+      case 'logideal_plugins': {
+        const action = String(args.action || 'list');
+        const kind = String(args.kind || '').trim();
+        if (action === 'list') {
+          return {
+            ok: true,
+            executorPlugins: listExecutorPlugins({ includeDisabled: true }),
+            activeExecutorPlugin: activeExecutorPluginName(),
+            deliverablePlugins: listDeliverablePlugins({ includeDisabled: true }),
+            activeDeliverablePlugin: activeDeliverablePluginName(),
+            localCrackingRisk: localCrackingRisk(),
+            futureTopologyBoundaries: futureTopologyBoundaries(),
+          };
+        }
+        if (action === 'load') {
+          if (!args.plugin) throw new Error('plugin path is required for load');
+          if (kind === 'executor') {
+            const loaded = await loadExecutorPlugin(args.plugin, { replace: !!args.replace });
+            return { ok: true, loadedExecutorPlugin: loaded, executorPlugins: listExecutorPlugins({ includeDisabled: true }) };
+          }
+          if (kind === 'deliverable') {
+            const loaded = await loadDeliverablePlugin(args.plugin, { replace: !!args.replace });
+            return { ok: true, loadedDeliverablePlugin: loaded, deliverablePlugins: listDeliverablePlugins({ includeDisabled: true }) };
+          }
+          throw new Error('kind must be "executor" or "deliverable" for load');
+        }
+        if (action === 'select-executor' || action === 'reject-executor') {
+          const id = requireId(args.id);
+          const caller = host.resolve(args.wallet);
+          const loc = locateForCaller(host, id, caller.wallet.walletId);
+          const hero = typeof args.hero === 'string' ? args.hero.trim() : '';
+          if (!hero) throw new Error('hero is required');
+          const deal = action === 'select-executor'
+            ? selectExecutorQuest(loc.primary.session.store, id, caller.wallet.walletId, hero, { mirrors: loc.mirrors })
+            : rejectExecutorQuest(loc.primary.session.store, id, caller.wallet.walletId, hero, {
+              reason: args.reason ?? '', mirrors: loc.mirrors,
+            });
+          return { ok: true, deal: annotateDeal(deal, caller.wallet) };
+        }
+        if (action === 'apply-executor' || action === 'apply-deliverable') {
+          const id = requireId(args.id);
+          const caller = host.resolve(args.wallet);
+          const loc = locateForCaller(host, id, caller.wallet.walletId);
+          const pluginName = (typeof args.name === 'string' && args.name.trim())
+            || (typeof args.plugin === 'string' && args.plugin.trim()) || '';
+          if (!pluginName) throw new Error('name is required');
+          let deal;
+          if (action === 'apply-executor') {
+            deal = applyDealExecutorPlugin(loc.primary.session.store, id, pluginName, {
+              candidates: args.candidates ?? null,
+              caller: caller.wallet.walletId,
+              mirrors: loc.mirrors,
+            });
+          } else {
+            let contentBuffer = null;
+            if (args.contentBase64 != null) {
+              if (!args.filename) throw new Error('contentBase64 requires filename');
+              contentBuffer = Buffer.from(String(args.contentBase64), 'base64');
+            }
+            if (args.filePath != null && !isAbsolute(String(args.filePath))) {
+              throw new Error('filePath must be absolute');
+            }
+            deal = await applyDealDeliverablePlugin(loc.primary.session.store, id, pluginName, {
+              recipients: args.recipients ?? [],
+              threshold: args.threshold ?? null,
+              k: args.threshold ?? null,
+              options: args.options ?? {},
+              filePath: args.filePath ?? null,
+              contentBuffer,
+              filename: args.filename ?? null,
+              caller: caller.wallet.walletId,
+              mirrors: loc.mirrors,
+            });
+          }
+          return { ok: true, deal: annotateDeal(deal, caller.wallet) };
+        }
+        if (kind !== 'executor' && kind !== 'deliverable') {
+          throw new Error('kind must be "executor" or "deliverable"');
+        }
+        const name = typeof args.name === 'string' ? args.name.trim() : '';
+        if (!name) throw new Error('name is required');
+        if (kind === 'executor') {
+          if (action === 'activate') setActiveExecutorPlugin(name);
+          else if (action === 'disable') disableExecutorPlugin(name);
+          else if (action === 'enable') enableExecutorPlugin(name);
+          else if (action === 'remove') removeExecutorPlugin(name);
+          else throw new Error(`unknown plugin action: ${action} (use list|load|activate|disable|enable|remove)`);
+          return {
+            ok: true,
+            activeExecutorPlugin: activeExecutorPluginName(),
+            executorPlugins: listExecutorPlugins({ includeDisabled: true }),
+          };
+        }
+        if (action === 'activate') setActiveDeliverablePlugin(name);
+        else if (action === 'disable') disableDeliverablePlugin(name);
+        else if (action === 'enable') enableDeliverablePlugin(name);
+        else if (action === 'remove') removeDeliverablePlugin(name);
+        else throw new Error(`unknown plugin action: ${action} (use list|load|activate|disable|enable|remove)`);
+        return {
+          ok: true,
+          activeDeliverablePlugin: activeDeliverablePluginName(),
+          deliverablePlugins: listDeliverablePlugins({ includeDisabled: true }),
         };
       }
       case 'logideal_revoke_agent': {

@@ -9,7 +9,7 @@ import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  DealStore, postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, dealSnapshot,
+  DealStore, postQuest, acceptQuest, relinquishQuest, submitEvidence, settleQuest, refundQuest, dealSnapshot, failurePrompt,
   createWallet, deleteWallet, renameWallet, listWallets, getWallet, verify, openWalletHost, escrow,
   DEFAULT_CRYPTO, registerCrypto, getCrypto, listCryptos, activeCryptoName,
   defaultWallet, ensureDefaultWallet,
@@ -181,21 +181,26 @@ assert.throws(() => registerCrypto('   ', defaultImpl), /名字不能为空/, 'T
 assert.throws(() => registerCrypto('broken-impl', {}), /必须实现/, 'T13.2: impl without encrypt/decrypt is rejected');
 assert.equal(activeCryptoName(), DEFAULT_CRYPTO, 'T13.2: active algorithm is the default unless swapped');
 
-// ===== 5. 失败路径：无 fulfilled 证据 → settle → failed（阅后即焚 + 退还，双方副本同步）=====
+// ===== 5. 失败路径：无 fulfilled 证据 → settle → failed（仅失败自动焚毁密文+K；证据/哈希/双签记录保留，双方副本同步）=====
 const d2 = await postQuest(sa.store, { client: wa.walletId, title: '护送包裹', filePath: moneyFile, faceValue: '50 图片币', signer: wa });
 acceptQuest(sa.store, d2.id, wb.walletId, { signer: wb, mirrors: [sb.store] });
 submitEvidence(sa.store, d2.id, wa.walletId, 'hurry up', { mirrors: [sb.store] });
 const failed = await settleQuest(sa.store, d2.id, 'mock', { signers: { client: wa, hero: wb }, mirrors: [sb.store] });
 assert.equal(failed.state, 'failed');
 assert.equal(failed.verdict.outcome, 'refund');
-assert.equal(failed.evidence.length, 0, 'evidence burned (read-once)');
-assert.equal(sb.store.get(d2.id).evidence.length, 0, 'burn synced to hero wallet copy');
-assert.ok((failed.log || []).some((l) => l.event === 'evidence burned'), 'log records the burn, not the content');
+assert.equal(failed.evidence.length, 1, 'evidence preserved on failed transaction');
+assert.equal(sb.store.get(d2.id).evidence.length, 1, 'evidence preserved in hero wallet copy');
+assert.ok((failed.log || []).some((l) => l.event === 'ciphertext burned (failed transaction)'), 'log records ciphertext/key burn on failure');
+assert.ok((failed.log || []).some((l) => l.event === 'failed'), 'log records failed');
 for (const l of failed.log) assert.ok(!String(l.content ?? '').includes('hurry up'), 'no evidence content left in log');
-assert.equal(escrow.verify(wa.dir, failed.asset).found, true, 'ciphertext kept until client retrieves the refund');
-const refundOut = join(root, 'client-refund');
-escrow.releaseTo(wa.dir, failed.asset, refundOut);
-assert.ok(Buffer.compare(readFileSync(join(refundOut, 'coins.png')), readFileSync(moneyFile)) === 0, 'client can retrieve the refund (decrypted money back)');
+assert.ok(failed.record, 'failed transaction keeps a final dual-signed record');
+assert.equal(failed.record.outcome, 'refund', 'failed record keeps wire outcome refund (transaction failure semantics)');
+assert.ok(failed.recordHash, 'failed recordHash preserved');
+assert.ok(failed.record.clientSig && failed.record.heroSig, 'failed record keeps publish/accept signatures');
+assert.equal(failed.failurePrompt, undefined, 'failure prompt is derived on demand from deal state');
+assert.equal(failurePrompt(failed)?.action?.requiresClientAuthorization, true, 'failure prompt requires client authorization to reissue');
+assert.equal(escrow.verify(wa.dir, failed.asset).found, false, 'failed transaction auto-burns ciphertext');
+assert.equal(escrow.verify(sb.store.root, sb.store.get(d2.id).asset).found, false, 'failed transaction burns mirrored ciphertext too');
 
 // ===== ③ 缺 hero 签（模拟：结算只给 client 签名者）→ real=false「待对方核实」=====
 const d3 = await postQuest(sa.store, { client: wa.walletId, title: '缺签任务', filePath: moneyFile, faceValue: '40 图片币', signer: wa });
@@ -227,7 +232,8 @@ await new Promise((r) => setTimeout(r, 5)); // timeoutSec>0 校验（QA-P2-3）�
 const timeoutRefund = await refundQuest(sa.store, d5.id, { mirrors: [sb.store] });
 assert.equal(timeoutRefund.state, 'failed');
 assert.equal(timeoutRefund.verdict.adjudicator, 'fallback');
-assert.equal(timeoutRefund.evidence.length, 0, 'timeout fallback also burns evidence');
+assert.ok(timeoutRefund.record && timeoutRefund.record.outcome === 'refund', 'timeout failure keeps a final record');
+assert.equal(escrow.verify(wa.dir, timeoutRefund.asset).found, false, 'timeout failure also auto-burns ciphertext+K');
 assert.equal(sb.store.get(d5.id).state, 'failed', 'timeout refund synced to hero wallet copy');
 
 // ===== 7. 存量字段清洁：新 deal JSON 无 price/currency/seller/buyer/MOCK 痕迹 =====
@@ -257,7 +263,7 @@ const manualExpectedHash = createHash('sha256')
   .digest('hex');
 assert.equal(manualSettled.recordHash, manualExpectedHash, 'manual record locked the same way');
 
-// 9b. hero 手动判 refund → failed（证据焚毁）+ 委托方可取回（releaseTo 逐字节一致）
+// 9b. hero 手动判 refund → failed（仅失败焚毁密文+K；证据/记录保留）
 const d8 = await postQuest(sa.store, { client: wa.walletId, title: '手动失败任务', filePath: moneyFile, faceValue: '6 图片币', signer: wa });
 acceptQuest(sa.store, d8.id, wb.walletId, { signer: wb, mirrors: [sb.store] });
 submitEvidence(sa.store, d8.id, wb.walletId, 'partly done', { mirrors: [sb.store] });
@@ -265,10 +271,9 @@ const manualFailed = await settleQuest(sa.store, d8.id, 'manual', { outcome: 're
 assert.equal(manualFailed.state, 'failed', 'manual refund → failed');
 assert.equal(manualFailed.verdict.adjudicator, `manual:${wb.walletId}`, 'verdict names the hero');
 assert.equal(manualFailed.verdict.reason, 'manual adjudication', 'empty reason defaults');
-assert.equal(manualFailed.evidence.length, 0, 'evidence burned on manual refund');
-const manualRefundOut = join(root, 'manual-refund');
-escrow.releaseTo(wa.dir, manualFailed.asset, manualRefundOut);
-assert.ok(Buffer.compare(readFileSync(join(manualRefundOut, 'coins.png')), readFileSync(moneyFile)) === 0, 'client retrieves manual-refund money byte-identical');
+assert.equal(manualFailed.evidence.length, 1, 'evidence preserved on manual failed transaction');
+assert.ok(manualFailed.record && manualFailed.record.outcome === 'refund', 'manual failure keeps final record');
+assert.equal(escrow.verify(wa.dir, manualFailed.asset).found, false, 'ciphertext auto-burned on manual failed transaction');
 
 // 9c. 非当事方 manual → 一句话拒绝且状态不变；outcome 缺失/非法同理
 const d9 = await postQuest(sa.store, { client: wa.walletId, title: '手动越权任务', filePath: moneyFile, faceValue: '2 图片币', signer: wa });
@@ -325,7 +330,7 @@ await assert.rejects(
   'original hero cannot steal back after carol accepted',
 );
 
-// 10c. posted 取消：caller=client → 立即退还（不等超时），log 记 cancelled by client；非 client 仍需超时
+// 10c. posted 取消：caller=client → 立即交易失败（不等超时），log 记 cancelled by client；非 client 仍需超时
 const dCancel = await postQuest(sa.store, { client: wa.walletId, title: '取消任务', filePath: moneyFile, faceValue: '13 图片币', signer: wa });
 await assert.rejects(
   async () => refundQuest(sa.store, dCancel.id, { caller: carol.walletId }),
@@ -336,9 +341,9 @@ const cancelled = await refundQuest(sa.store, dCancel.id, { caller: wa.walletId 
 assert.equal(cancelled.state, 'failed', 'client cancel → failed');
 assert.equal(cancelled.verdict.reason, 'cancelled by client — nobody took the quest', 'cancel verdict reason');
 assert.ok((cancelled.log || []).some((l) => l.event === 'cancelled by client'), 'log records "cancelled by client"');
-const cancelOut = join(root, 'cancel-refund');
-escrow.releaseTo(wa.dir, cancelled.asset, cancelOut);
-assert.ok(Buffer.compare(readFileSync(join(cancelOut, 'coins.png')), readFileSync(moneyFile)) === 0, 'client retrieves money after cancel (byte-identical)');
+assert.ok(cancelled.record && cancelled.record.outcome === 'refund', 'cancel failure keeps final record');
+assert.equal(failurePrompt(cancelled)?.action?.requiresClientAuthorization, true, 'cancel failure requires client-authorized reissue');
+assert.equal(escrow.verify(wa.dir, cancelled.asset).found, false, 'ciphertext auto-burned on cancel failure');
 
 // ===== T9.1 改名：profile.name 可改，walletId 与全部历史签名不受影响（认钱包不认人）=====
 // 用一张保持 posted 状态的单验签（clientSig 签的是发布时快照；已结算单快照会随 state 变化）
@@ -526,7 +531,7 @@ assert.ok(uiSrc.includes('data-act="verdict"'), 'T9.7: manual verdict buttons re
   assert.ok(uiSrc.includes('id="obSecond"'), 'D-35: onboarding offers a second wallet (a deal needs two sides)');
 }
 
-console.log('✅ smoke tests passed (wallets=create/list/delete-confirm/self-accept-blocked/dual-copy-mirror/dual-sign-verified-real/missing-sig-pending/test-excluded/sync-pending/manual/relinquish+reaccept/client-cancel/refund/timeout/rename/mock-ui-exit/enc-at-rest/release-burn/refund/timeout/crypto-legacy+mixed+registry/i18n-3lang+jargon-scan/t11.6-single-entry/wallet-card/ai-gate/scoped-board/hearing/review-followup/edition-manual/proposition-gate)');
+console.log('✅ smoke tests passed (wallets=create/list/delete-confirm/self-accept-blocked/dual-copy-mirror/dual-sign-verified-real/missing-sig-pending/test-excluded/sync-pending/manual/relinquish+reaccept/client-cancel/refund/timeout/rename/mock-ui-exit/enc-at-rest/failure-only-burn+failure-record/crypto-legacy+mixed+registry/i18n-3lang/jargon-scan/t11.6-single-entry/wallet-card/ai-gate/scoped-board/hearing/review-followup/edition-manual/proposition-gate)');
 // ===== T14（v0.1.1）：命题同一性闸门 + 内容安全（真实误判的固定坏例）=====
 // 提示词规则被写死：改动必须同步本组断言，提醒重新评估误判风险
 assert.match(JUDGE_SYSTEM_PROMPT, /转述不算自述/, 'T14.1: judge prompt rejects reported speech');
@@ -564,7 +569,8 @@ assert.equal(gated.state, 'failed', 'T14.5: reported speech forces refund');
 assert.equal(gated.verdict.outcome, 'refund', 'verdict downgraded to refund');
 assert.equal(gated.verdict.gate.original, 'release', 'original AI outcome kept for audit');
 assert.match(gated.verdict.reason, /proposition gate/, 'reason explains the gate');
-assert.equal(gated.evidence.length, 0, 'evidence burned on gated refund');
+assert.equal(gated.failure?.evidencePreserved, true, 'gated failure preserves evidence');
+assert.ok(gated.record && gated.record.outcome === 'refund', 'gated failure keeps final record');
 
 // 内容安全标记：checks 全 match 也不放行
 registerAdjudicator('prop-dignity', {

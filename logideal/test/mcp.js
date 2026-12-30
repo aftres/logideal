@@ -78,16 +78,16 @@ const init = await send('initialize', { protocolVersion: '2025-06-18', capabilit
 assert.equal(init.result.protocolVersion, '2025-06-18');
 notify('notifications/initialized');
 
-// 2. ping + tools/list（26 个工具：交易/查询 + 期限交付/异议/自动确认 + 钱包管理 + 取钱 + 只读链上核验 + 地址归属证明 + 币类轨道 + 配对/传输 + 成交收据/证明 + 授权撤销）
+// 2. ping + tools/list（29 个工具：交易/查询 + 期限交付/异议/自动确认 + 钱包管理 + 取钱 + 只读链上核验 + 地址归属证明 + 币类轨道 + 配对/传输 + 成交收据/证明 + 授权撤销 + 失败重发/插件与风险声明）
 const ping = await send('ping');
 assert.deepEqual(ping.result, {});
 const list = await send('tools/list');
 const names = list.result.tools.map((t) => t.name);
 assert.deepEqual(
   [...names].sort(),
-  ['logideal_accept_deal', 'logideal_add_peer', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deal_proof', 'logideal_deal_receipt', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_peer_card', 'logideal_pull_cards', 'logideal_refund', 'logideal_revoke_agent', 'logideal_settle', 'logideal_submit_evidence', 'logideal_transport_status', 'logideal_verdict_audit', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_verify_proof', 'logideal_verify_receipt', 'logideal_wallet'],
+  ['logideal_accept_deal', 'logideal_add_peer', 'logideal_auto_confirm', 'logideal_coin', 'logideal_connectors', 'logideal_create_deal', 'logideal_deal_proof', 'logideal_deal_receipt', 'logideal_deliver_deal', 'logideal_download', 'logideal_get_deal', 'logideal_health', 'logideal_list_deals', 'logideal_object_deal', 'logideal_peer_card', 'logideal_plugins', 'logideal_pull_cards', 'logideal_refund', 'logideal_reissue_deal', 'logideal_revoke_agent', 'logideal_settle', 'logideal_submit_evidence', 'logideal_transport_status', 'logideal_verdict_audit', 'logideal_verify_address', 'logideal_verify_payment', 'logideal_verify_proof', 'logideal_verify_receipt', 'logideal_wallet'],
 );
-assert.equal(list.result.tools.length, 27);
+assert.equal(list.result.tools.length, 29);
 // 描述已按 D-20/D-23 改写：wallet 可选（缺省默认钱包）、同一钱包不能接自己的任务
 const createTool = list.result.tools.find((t) => t.name === 'logideal_create_deal');
 assert.ok(createTool.description.includes('wallet'), 'create_deal description mentions wallet param');
@@ -292,14 +292,28 @@ assert.equal(fail2.ok, false);
 assert.ok(fail2.error.includes('adjudicator not found'), 'unregistered adjudicator named in error');
 assert.equal((await call('logideal_get_deal', { id: dU.deal.id })).deal.state, 'accepted', 'adjudicator check happens before any state write');
 
-// 8a-2. 失败裁决路径：无 fulfilled 证据 → failed（阅后即焚）
+// 8a-2. 失败裁决路径：无 fulfilled 证据 → failed（仅失败自动焚毁密文+K；证据/哈希/失败记录保留 + 客户端授权重发）
 const dF = await call('logideal_create_deal', { wallet: 'alice', title: 'fail-path', filePath: join(root, 'coins.png'), faceValue: '3 图片币' });
 await call('logideal_accept_deal', { id: dF.deal.id, wallet: 'bob' });
 await call('logideal_submit_evidence', { id: dF.deal.id, wallet: 'alice', content: 'no luck' });
 const failPath = await call('logideal_settle', { id: dF.deal.id, wallet: 'alice' });
 assert.equal(failPath.deal.state, 'failed', 'refund verdict → failed');
-assert.equal(failPath.deal.evidence.length, 0, 'evidence burned (read-once)');
-assert.ok((failPath.deal.log || []).some((l) => l.event === 'evidence burned'), 'log records burn without content');
+assert.equal(failPath.deal.evidence.length, 1, 'evidence preserved on failed transaction');
+assert.ok(failPath.deal.record && failPath.deal.record.outcome === 'refund', 'failed deal keeps final dual-signed record');
+assert.ok(typeof failPath.deal.recordHash === 'string' && failPath.deal.recordHash.length === 64, 'failed recordHash preserved');
+assert.ok((failPath.deal.log || []).some((l) => l.event === 'ciphertext burned (failed transaction)'), 'log records ciphertext/key burn on failure');
+assert.equal(failPath.failurePrompt?.action?.requiresClientAuthorization, true, 'failed settle returns failurePrompt');
+const failedDl = await call('logideal_download', { id: dF.deal.id, party: 'alice' });
+assert.equal(failedDl.ok, false, 'failed deal download refuses burned ciphertext');
+assert.equal(failedDl.failurePrompt?.recordHash, failPath.deal.recordHash, 'failed download points to preserved recordHash');
+const wrongReissue = await call('logideal_reissue_deal', { id: dF.deal.id, wallet: 'bob' });
+assert.equal(wrongReissue.ok, false, 'non-client cannot authorize reissue');
+assert.ok(String(wrongReissue.error).includes('only the client'), 'non-client reissue error names authorization');
+const reissued = await call('logideal_reissue_deal', { id: dF.deal.id, wallet: 'alice' });
+assert.equal(reissued.ok, true, 'client can one-click reissue failed deal ciphertext');
+assert.equal(reissued.deal.state, 'posted', 'reissue returns failed deal to posted');
+assert.equal(reissued.deal.reissueCount, 1, 'reissue count recorded');
+assert.equal(reissued.previousFailure?.recordHash, failPath.deal.recordHash, 'previous failure prompt archived');
 
 // 8b. P1-2：第二进程对同一钱包数据目录写盘 → 已结算单不消失；get() 内存 miss 回查磁盘
 const srcUrl = pathToFileURL(join(process.cwd(), 'src', 'index.js')).href;
@@ -422,7 +436,8 @@ assert.equal(claim.ok, true, 'logideal_download claims after settle (party by na
 assert.equal(claim.filename, 'coins.png');
 assert.ok(Buffer.from(claim.base64, 'base64').equals(readFileSync(join(root, 'coins.png'))), 'download bytes match the deposited money');
 const claimAgain = await call('logideal_download', { id, party: 'bob' });
-assert.equal(claimAgain.ok, false, 'second claim rejected (ciphertext burned)');
+assert.equal(claimAgain.ok, true, 'success never auto-burns ciphertext/key: repeated claim works');
+assert.ok(Buffer.from(claimAgain.base64, 'base64').equals(readFileSync(join(root, 'coins.png'))), 'repeat download bytes match');
 const claimWrong = await call('logideal_download', { id, party: 'alice' });
 assert.equal(claimWrong.ok, false, 'client cannot claim a settled reward');
 

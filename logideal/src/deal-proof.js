@@ -189,26 +189,29 @@ function snapshotConsistencyErrors(posted, accepted) {
 }
 
 // 构造证明包：先重建并验签发布/接单快照，只有验签通过的候选才写进 proof。
-// release 分支保持既有形状与字节不变；failed + 有效撤销 + 已裁决/退款走撤销/退款证明包。
+// release 分支保持既有形状与字节不变；交易失败（record.outcome='refund' 或旧版无 record 的失败单）
+// 走 refund 证明包，不需要 release 回执。
 export function makeDealProof({ deal, clientPublicKey, heroPublicKey, issuedAt }) {
   if (!deal || typeof deal !== 'object' || !deal.id) throw new Error('deal object is required');
   if (!deal.client || !deal.hero) throw new Error('deal must have both a client and a hero');
   if (deal.record) {
     if (typeof deal.record !== 'object' || Array.isArray(deal.record)) {
-      throw new Error('deal has no settled record yet (only release settlements produce a full proof)');
+      throw new Error('deal has no settled record yet (only release or failed transaction settlements produce a full proof)');
     }
     if (!deal.recordHash) {
-      throw new Error('deal has no settled recordHash yet (only release settlements produce a full proof)');
+      throw new Error('deal has no settled recordHash yet (only release or failed transaction settlements produce a full proof)');
     }
     if (!deal.record.clientSig || !deal.record.heroSig) {
       throw new Error('deal record must carry both clientSig and heroSig for a full proof');
     }
-    if (!deal.release || typeof deal.release !== 'object' || Array.isArray(deal.release)
-      || !deal.release.receipt || typeof deal.release.receipt !== 'object' || Array.isArray(deal.release.receipt)) {
-      throw new Error('deal has no settled release receipt to include in the full proof');
-    }
-    if (typeof deal.release.rail !== 'string' || !deal.release.rail.trim()) {
-      throw new Error('deal release has no rail name to include in the full proof');
+    if (deal.record.outcome !== 'refund') {
+      if (!deal.release || typeof deal.release !== 'object' || Array.isArray(deal.release)
+        || !deal.release.receipt || typeof deal.release.receipt !== 'object' || Array.isArray(deal.release.receipt)) {
+        throw new Error('deal has no settled release receipt to include in the full proof');
+      }
+      if (typeof deal.release.rail !== 'string' || !deal.release.rail.trim()) {
+        throw new Error('deal release has no rail name to include in the full proof');
+      }
     }
   }
   const receipt = makeDealReceipt({ deal, clientPublicKey, heroPublicKey, issuedAt });
@@ -291,7 +294,7 @@ export function exportDealProof({ host, callerWallet, dealId, peerHint = 'POST /
     throw err;
   }
   if (!deal.record && !isRefundEligible(deal)) {
-    throw new Error('deal has no settled record yet (only release settlements or revoked refunds produce a full proof)');
+    throw new Error('deal has no settled record yet (only release settlements or failed transactions produce a full proof)');
   }
   const pubOf = (id) => {
     if (id === callerId) return publicKeyB64(callerWallet);

@@ -112,23 +112,39 @@ assert.equal(dl.status, 200);
 const heroBytes = Buffer.from(await dl.arrayBuffer());
 assert.ok(Buffer.compare(heroBytes, await readFile(join(root, 'coins.png'))) === 0, 'hero download byte-identical to deposited money');
 const dlAgain = await fetch(`${base}/deals/${deal.id}/download?party=${bob.walletId}`);
-assert.equal(dlAgain.status, 403, 'ciphertext burned after hero retrieved');
+assert.equal(dlAgain.status, 200, 'success never auto-burns ciphertext/key: repeat download still works');
+const dlAgainBytes = Buffer.from(await dlAgain.arrayBuffer());
+assert.ok(dlAgainBytes.equals(heroBytes), 'repeat download is byte-identical');
 const dlWrong = await fetch(`${base}/deals/${deal.id}/download?party=${alice.walletId}`);
 assert.equal(dlWrong.status, 403, 'client wallet cannot take money on settled quest');
 
-// ===== 失败路径：无 fulfilled 证据 → failed → 委托方钱包取回退款；勇者 403 =====
+// ===== 失败路径：无 fulfilled 证据 → failed → 仅失败自动焚毁密文+K；证据/哈希/失败记录保留；失败单需委托方授权一键重发 =====
 const deal2 = await post('/deals', { wallet: 'alice', title: 'API失败任务', filePath: join(root, 'coins.png'), faceValue: '10 图片币' });
 await post(`/deals/${deal2.id}/accept`, { wallet: 'bob' });
 await post(`/deals/${deal2.id}/evidence`, { wallet: 'alice', content: 'still waiting' });
 const failed = await post(`/deals/${deal2.id}/settle`, { wallet: 'alice', adjudicator: 'mock' });
 assert.equal(failed.state, 'failed');
-assert.equal(failed.evidence.length, 0, 'evidence burned via API settle');
+assert.equal(failed.evidence.length, 1, 'evidence preserved via API failure');
+assert.ok(failed.record && failed.record.outcome === 'refund', 'failed deal keeps final dual-signed record');
+assert.ok(failed.recordHash, 'failed deal keeps recordHash');
+assert.equal(failed.failurePrompt?.action?.requiresClientAuthorization, true, 'failurePrompt requires client authorization');
 const refundDl = await fetch(`${base}/deals/${deal2.id}/download?party=${alice.walletId}`);
-assert.equal(refundDl.status, 200, 'client wallet retrieves refund after failed');
-const refundBytes = Buffer.from(await refundDl.arrayBuffer());
-assert.ok(Buffer.compare(refundBytes, await readFile(join(root, 'coins.png'))) === 0, 'refund byte-identical');
+assert.equal(refundDl.status, 403, 'failed transaction burned ciphertext+K: client cannot retrieve ciphertext, must reissue');
+const refundErr = await refundDl.json();
+assert.equal(refundErr.failurePrompt?.action?.requiresClientAuthorization, true, '403 response carries failurePrompt');
+assert.equal(refundErr.failurePrompt?.recordHash, failed.recordHash, 'failurePrompt names preserved recordHash');
 const heroTry = await fetch(`${base}/deals/${deal2.id}/download?party=${bob.walletId}`);
 assert.equal(heroTry.status, 403, 'hero wallet cannot take money on failed quest');
+// 只有委托方钱包能授权一键重发；失败记录/哈希归档保留；回到 posted 可重新接单
+const wrongReissue = await post(`/deals/${deal2.id}/reissue`, { wallet: 'bob' });
+assert.ok(String(wrongReissue.error).includes('only the client'), 'non-client reissue rejected');
+const reissued = await post(`/deals/${deal2.id}/reissue`, { wallet: 'alice' });
+assert.equal(reissued.reissued, true, 'client one-click reissue accepted');
+assert.equal(reissued.state, 'posted', 'reissued deal returns to posted for retry');
+assert.equal(reissued.reissueCount, 1, 'reissue count incremented');
+assert.ok(reissued.previousFailure?.recordHash === failed.recordHash, 'previous failure prompt/hash archived');
+assert.ok(reissued.previousFailures?.[0]?.record?.outcome === 'refund', 'previous failed record archived');
+assert.equal((await get(`/deals/${deal2.id}/verify`)).found, true, 'reissue produced fresh ciphertext');
 
 // 超时兜底 → failed（双方副本同步）
 const deal3 = await post('/deals', { wallet: 'alice', title: 'API超时任务', filePath: join(root, 'coins.png'), faceValue: '5 图片币', timeoutSec: 0.001 });
@@ -138,7 +154,7 @@ const to = await post(`/deals/${deal3.id}/refund`, {});
 assert.equal(to.state, 'failed');
 assert.equal(to.verdict.adjudicator, 'fallback');
 const heroTry2 = await fetch(`${base}/deals/${deal3.id}/download?party=${bob.walletId}`);
-assert.equal(heroTry2.status, 403, 'hero forbidden on failed (ciphertext intact until client retrieves)');
+assert.equal(heroTry2.status, 403, 'hero forbidden on failed (ciphertext+K auto-burned on failure)');
 
 // 下载缺 party 参数 → 403 一句话
 const noParty = await fetch(`${base}/deals/${deal3.id}/download`);
@@ -181,17 +197,20 @@ assert.equal(dealS1.asset.sha256, dealF2.asset.sha256, 'same money file content 
 assert.notEqual(dealS1.asset.ref, dealF2.asset.ref, 'each intake gets its own ciphertext ref');
 const dupFail = await post(`/deals/${dealF2.id}/settle`, { wallet: 'alice', adjudicator: 'manual', outcome: 'refund', reason: 'dup-sha regression' });
 assert.equal(dupFail.state, 'failed');
-// client 取回第 2 笔退款（burn 只删第 2 笔的 ref）
+// 第 2 笔失败自动焚毁只删自己的 ref（同 sha256 的第 1 笔封印不受影响）
+assert.equal((await get(`/deals/${dealF2.id}/verify`)).found, false, '2nd deal failed ciphertext burned by ref (same sha256 as 1st)');
 const dupRefund = await fetch(`${base}/deals/${dealF2.id}/download?party=${alice.walletId}`);
-assert.equal(dupRefund.status, 200, 'client retrieves 2nd deal refund (same sha256 as 1st)');
+assert.equal(dupRefund.status, 403, 'failed deal download returns failurePrompt instead of burned ciphertext');
+assert.equal((await dupRefund.json()).failurePrompt?.action?.requiresClientAuthorization, true, 'failed deal prompt points to client reissue');
 // 第 1 笔（settled）封印未被误删：verify 通过 + 勇者可取（200，逐字节一致）
-assert.equal((await get(`/deals/${dealS1.id}/verify`)).found, true, '1st deal ciphertext intact after 2nd refund burn (T9.9)');
+assert.equal((await get(`/deals/${dealS1.id}/verify`)).found, true, '1st deal ciphertext intact after 2nd failure burn (T9.9)');
 const dupHero = await fetch(`${base}/deals/${dealS1.id}/download?party=${bob.walletId}`);
 assert.equal(dupHero.status, 200, 'hero can still take money of 1st deal (no false "already retrieved")');
 assert.ok(Buffer.compare(Buffer.from(await dupHero.arrayBuffer()), await readFile(join(root, 'coins.png'))) === 0, '1st deal money byte-identical after sibling burn');
-// 两笔各自密文都已焚：各自二次下载 403（ref 权威定位：已焚 = 已取走，不回退扫描捞别人的封印）
-assert.equal((await fetch(`${base}/deals/${dealF2.id}/download?party=${alice.walletId}`)).status, 403, '2nd deal refund burned after client retrieval');
-assert.equal((await fetch(`${base}/deals/${dealS1.id}/download?party=${bob.walletId}`)).status, 403, '1st deal money burned after hero retrieval');
+// 成功路径不自动焚毁：第 1 笔再次下载仍 200 且逐字节一致
+const dupHeroAgain = await fetch(`${base}/deals/${dealS1.id}/download?party=${bob.walletId}`);
+assert.equal(dupHeroAgain.status, 200, '1st deal success download never auto-burns');
+assert.equal((await fetch(`${base}/deals/${dealF2.id}/download?party=${alice.walletId}`)).status, 403, '2nd deal failure download stays 403 until client reissues');
 
 // ===== T4.1 断言（D-23 更新）=====
 // 静态托管：GET / 返回单文件 ui/index.html，/ui/ 下可达，穿越被拦
@@ -315,17 +334,20 @@ assert.ok(accC.client !== bob.walletId && accC.hero !== bob.walletId, 'original 
 const relWrong = await post(`/deals/${dealR.id}/relinquish`, { wallet: 'alice' });
 assert.ok(String(relWrong.error).includes('only the current hero'), 'non-hero relinquish rejected (one line)');
 
-// ===== T10.3 取消任务：client 对 posted 单触发 refund → failed + client 可 download =====
+// ===== T10.3 取消任务：client 对 posted 单触发退款失败路径 → failed + 密文+K 自动焚毁 + failurePrompt =====
 const dealC = await post('/deals', { wallet: 'alice', title: 'API取消任务', filePath: join(root, 'coins.png'), faceValue: '16 图片币' });
 const cancelR = await post(`/deals/${dealC.id}/refund`, { wallet: 'alice' });
 assert.equal(cancelR.state, 'failed', 'client cancel on posted → failed immediately (no timeout wait)');
 assert.ok(String(cancelR.verdict.reason).includes('cancelled by client'), 'cancel verdict reason');
 assert.ok((cancelR.log || []).some((l) => l.event === 'cancelled by client'), 'log records "cancelled by client"');
+assert.equal(cancelR.failurePrompt?.reissueRequired, true, 'cancel failure returns failurePrompt');
 const cancelDl = await fetch(`${base}/deals/${dealC.id}/download?party=${alice.walletId}`);
-assert.equal(cancelDl.status, 200, 'client can download the refund after cancel');
-assert.ok(Buffer.compare(Buffer.from(await cancelDl.arrayBuffer()), await readFile(join(root, 'coins.png'))) === 0, 'cancel refund byte-identical');
+assert.equal(cancelDl.status, 403, 'failed cancel download is 403: ciphertext+K auto-burned');
+const cancelErr = await cancelDl.json();
+assert.equal(cancelErr.failurePrompt?.action?.requiresClientAuthorization, true, 'cancel failure prompt requires client authorization to reissue');
 const cancelAgain = await fetch(`${base}/deals/${dealC.id}/download?party=${alice.walletId}`);
-assert.equal(cancelAgain.status, 403, 'cancel refund burned after retrieval');
+assert.equal(cancelAgain.status, 403, 'failed deal stays blocked until client reissues');
+assert.equal((await get(`/deals/${dealC.id}/verify`)).found, false, 'cancel failure ciphertext burned');
 
 // ===== T10.2 setup-opencode：临时 HOME 下幂等 merge，注释与已有 server 保留 =====
 // T11.8：注入版本探测（1.18.11 = V1 配置格式），自动化测试从不真调 opencode CLI
@@ -780,7 +802,9 @@ assert.equal(gatedAi.state, 'failed', 'T14.1: AI release is downgraded when attr
 assert.match(String(gatedAi.verdict.reason), /proposition gate/, 'T14.1: verdict reason explains the gate');
 assert.equal(gatedAi.verdict.gate.original, 'release', 'T14.1: original AI outcome kept for audit');
 assert.equal(gatedAi.verdict.adjudicator, 'ai', 'T14.1: adjudicator still recorded as ai');
-assert.equal(gatedAi.evidence.length, 0, 'T14.1: evidence burned on gated refund');
+assert.equal(gatedAi.evidence.length, 1, 'T14.1: evidence preserved on gated failure');
+assert.ok(gatedAi.record && gatedAi.record.outcome === 'refund', 'T14.1: gated failure keeps final record');
+assert.equal(gatedAi.failurePrompt?.evidencePreserved, true, 'T14.1: failure prompt declares evidence preserved');
 
 // ===== R-v1（v0.2 期一）：名片互认 + 卡片导出/导入走 HTTP =====
 const myCard = await get(`/peers/card?wallet=${alice.walletId}`);
@@ -1148,7 +1172,8 @@ try {
   const dlBuf = Buffer.from(await dl1.arrayBuffer());
   assert.deepEqual(dlBuf, secretMoney, 'T16.0: B downloads the exact plaintext bytes on its own machine');
   const dl2 = await apiB.raw(`/deals/${dPeer.id}/download?party=${walletB.walletId}`);
-  assert.equal(dl2.status, 403, 'ciphertext on B is burned after claim');
+  assert.equal(dl2.status, 200, 'success never auto-burns: second download on B still works');
+  assert.deepEqual(Buffer.from(await dl2.arrayBuffer()), secretMoney, 'repeated download byte-identical');
 } finally {
   srvA.close();
   srvB.close();

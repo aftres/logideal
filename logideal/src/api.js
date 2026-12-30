@@ -4,7 +4,18 @@
 // 请求可选参数 wallet（walletId 或名字）选择"以哪个钱包操作"，缺省 = config.json 里显式记住的默认钱包。
 // 任务版 = 本机全部钱包任务聚合；真实交易双方钱包各持副本并双签（deal.js 落地）。
 import { createServer } from 'node:http';
-import { postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, authorityRevocationGateScope, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, askHearing, answerHearing, expireHearing, hearingOpenRound, hearingRoundsUsed, HEARING_MAX_ROUNDS, HEARING_MAX_QUESTIONS, HEARING_ANSWER_MS, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus } from './deal.js';
+import { postQuest, acceptQuest, relinquishQuest, revokeAgentAuthority, authorityRevocationGateScope, submitEvidence, settleQuest, refundQuest, fundQuest, verifyRailExecution, askHearing, answerHearing, expireHearing, hearingOpenRound, hearingRoundsUsed, HEARING_MAX_ROUNDS, HEARING_MAX_QUESTIONS, HEARING_ANSWER_MS, deliverQuest, objectQuest, autoConfirmQuest, deadlineStatus, reissueFailedQuest, failurePrompt, selectExecutorQuest, rejectExecutorQuest, applyDealExecutorPlugin, applyDealDeliverablePlugin } from './deal.js';
+import {
+  listExecutorPlugins, activeExecutorPluginName, setActiveExecutorPlugin,
+  registerExecutorPlugin, getExecutorPlugin, removeExecutorPlugin,
+  disableExecutorPlugin, enableExecutorPlugin, loadExecutorPlugin,
+} from './executors.js';
+import {
+  listDeliverablePlugins, activeDeliverablePluginName, setActiveDeliverablePlugin,
+  removeDeliverablePlugin, disableDeliverablePlugin, enableDeliverablePlugin,
+  loadDeliverablePlugin, getDeliverablePlugin,
+} from './deliverables.js';
+import { localCrackingRisk, futureTopologyBoundaries } from './risk.js';
 import {
   ensureAiAdjudicator, effectiveAiSettings, callOpenAICompatible, readLocalConfig,
   DRAFT_SYSTEM_PROMPT, parseDraftRefusal,
@@ -582,7 +593,11 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
         const scopedRaw = String(url.searchParams.get('wallet') || '').trim();
         let scoped = scopedRaw;
         if (scopedRaw) { try { scoped = host.resolve(scopedRaw).wallet.walletId; } catch { /* keep raw → empty result */ } }
-        const all = host.aggregate().map((d) => ({ ...d, deadline: deadlineStatus(d) }));
+        const all = host.aggregate().map((d) => ({
+          ...d,
+          deadline: deadlineStatus(d),
+          ...(d.state === 'failed' ? { failurePrompt: failurePrompt(d) } : {}),
+        }));
         // 指定受托方在接单前也要能看到这单（否则卡片收到了、看板上却空白）。
         return ok(res, scoped
           ? all.filter((d) => d.client === scoped || d.hero === scoped
@@ -668,8 +683,9 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
         });
       }
       if (req.method === 'GET' && parts[0] === 'deals' && parts[1] && parts[2] === 'download') {
-        // D-20 取钱端点（D-23：party = 钱包 walletId）：settled 且下载者为 hero 钱包 → 解密的钱文件；
-        // failed 且为 client 钱包 → 解密退还；其他情况 403 一句话。解密到内存，明文不落盘；取走即焚。
+        // D-20 取钱端点（D-23：party = 钱包 walletId）：settled 且下载者为 hero 钱包 → 解密的钱文件。
+        // 成功交易永不自动焚毁密文/K；失败交易已在失败时自动焚毁密文/K（只保留证据/哈希/双签记录），
+        // 失败单必须由委托方重新提交/重发密文后才能重试。
         let party = String(url.searchParams.get('party') ?? '').trim();
         if (!party) {
           res.statusCode = 403;
@@ -690,34 +706,71 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           if (!first) throw new Error(`deal not found: ${parts[1]}`);
           d = first.deal;
         }
-        const claimable = (d.state === 'settled' && party === d.hero) || (d.state === 'failed' && party === d.client);
+        if (d.state === 'failed') {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({
+            error: 'forbidden: transaction failed; ciphertext and key K were auto-burned. Only the client wallet can reissue the ciphertext via POST /deals/:id/reissue.',
+            failurePrompt: failurePrompt(d),
+          }));
+        }
+        const deliverableSplit = d.deliverable?.split ?? null;
+        let claimable = false;
+        if (deliverableSplit) {
+          const recipients = Array.isArray(deliverableSplit.recipients) ? deliverableSplit.recipients : [];
+          claimable = d.state === 'settled' && recipients.includes(party);
+        } else {
+          claimable = d.state === 'settled' && party === d.hero;
+        }
         if (!claimable) {
           res.statusCode = 403;
           return res.end(JSON.stringify({
             error: d.state === 'settled'
-              ? 'forbidden: only the hero wallet may download the money after settled'
-              : d.state === 'failed'
-                ? 'forbidden: only the client wallet may retrieve the refund after failed'
-                : 'forbidden: money is downloadable only after settle (hero) or fail (client)',
+              ? 'forbidden: only the entitled recipient wallet may download the money after settled'
+              : 'forbidden: money is downloadable only after settle',
           }));
+        }
+        let assetToDecrypt = d.asset;
+        if (deliverableSplit) {
+          if (deliverableSplit.mode === 'threshold-shares') {
+            res.statusCode = 403;
+            return res.end(JSON.stringify({
+              error: 'forbidden: threshold-shares split needs k trustee shares to reconstruct K; a single recipient cannot download the whole asset',
+              deliverable: { mode: deliverableSplit.mode, k: deliverableSplit.k, n: deliverableSplit.n, recipients: deliverableSplit.recipients },
+            }));
+          }
+          if (deliverableSplit.mode === 'full-copy-capsules') {
+            const copy = (deliverableSplit.copies || []).find((c) => c.recipient === party);
+            if (!copy?.asset) {
+              res.statusCode = 403;
+              return res.end(JSON.stringify({ error: 'forbidden: this wallet has no full-copy capsule for this deal' }));
+            }
+            assetToDecrypt = copy.asset;
+          } else if (deliverableSplit.mode === 'plaintext-chunks') {
+            const chunk = (deliverableSplit.chunks || []).find((c) => c.recipient === party);
+            if (!chunk?.asset) {
+              res.statusCode = 403;
+              return res.end(JSON.stringify({ error: 'forbidden: this wallet has no plaintext chunk for this deal' }));
+            }
+            assetToDecrypt = chunk.asset;
+          }
         }
         let buf;
         let sourceDir = partySession?.wallet.dir ?? null;
         try {
           if (!sourceDir) throw new Error('no party wallet');
-          buf = escrow.decryptToBuffer(sourceDir, d.asset);
+          buf = escrow.decryptToBuffer(sourceDir, assetToDecrypt);
         } catch {
           try {
             sourceDir = homeWalletDir(host, parts[1]);
-            buf = escrow.decryptToBuffer(sourceDir, d.asset);
+            buf = escrow.decryptToBuffer(sourceDir, assetToDecrypt);
           } catch {
             res.statusCode = 403;
-            return res.end(JSON.stringify({ error: 'forbidden: money already retrieved (ciphertext burned after claim), or this machine does not hold the file ciphertext/key' }));
+            return res.end(JSON.stringify({ error: 'forbidden: this machine does not hold the file ciphertext/key (a failed transaction burns ciphertext+K; success never burns on its own)' }));
           }
         }
-        try { escrow.burn(sourceDir, d.asset); } catch { /* 取走为主，删除失败不阻塞交付 */ }
+        // 成功交易永不自动焚毁：不再在下载后删除密文/K。
         res.setHeader('Content-Type', 'application/octet-stream');
-        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(d.asset.name)}"`);
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(assetToDecrypt.name || d.asset.name)}"`);
         res.statusCode = 200;
         return res.end(buf);
       }
@@ -1034,6 +1087,9 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             previewPath: body.previewFilePath ?? null, // D-46 缩略图（派生预览，不是原件）
             previewBuffer: body.previewBuffer ?? null,
             claim: body.claim ?? null,                 // D-46 委托方声明（不是事实）
+            executorPlugin: body.executorPlugin ?? body.executor ?? null,
+            executorCandidates: body.executorCandidates ?? body.heroes ?? null,
+            deliverable: body.deliverable ?? null,
           });
           // T16.5：新单默认把委托卡推给指定受托方（或 body.pushTo 指定的已互认钱包）。
           // 推给某一方时必须加密到那一方，否则同机别的钱包会先拆开、又无法转交。
@@ -1153,6 +1209,7 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           const loc = locateForCaller(id, caller.wallet.walletId);
           const delivered = deliverQuest(loc.primary.session.store, id, caller.wallet.walletId, {
             note: body.note ?? '',
+            marker: body.marker ?? body.idempotencyKey ?? null,
             mirrors: loc.mirrors,
           });
           const push = body.push === false ? null
@@ -1172,6 +1229,85 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             } catch { /* keep the delivered copy */ }
           }
           return ok(res, { ...annotate({ deal: outDeal, wallet: caller.wallet }), push });
+        }
+        if (parts[2] === 'select-executor') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          const selected = selectExecutorQuest(loc.primary.session.store, id, caller.wallet.walletId, body.hero ?? body.worker ?? body.candidate, { mirrors: loc.mirrors });
+          return ok(res, annotate({ deal: selected, wallet: caller.wallet }));
+        }
+        if (parts[2] === 'reject-executor') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          const rejected = rejectExecutorQuest(loc.primary.session.store, id, caller.wallet.walletId, body.hero ?? body.worker ?? body.candidate, {
+            reason: body.reason ?? '', mirrors: loc.mirrors,
+          });
+          return ok(res, annotate({ deal: rejected, wallet: caller.wallet }));
+        }
+        if (parts[2] === 'executor-plugin') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          const updated = applyDealExecutorPlugin(loc.primary.session.store, id, body.plugin ?? body.name, {
+            candidates: body.candidates ?? body.executorCandidates ?? null,
+            caller: caller.wallet.walletId,
+            mirrors: loc.mirrors,
+          });
+          return ok(res, annotate({ deal: updated, wallet: caller.wallet }));
+        }
+        if (parts[2] === 'deliverable-plugin') {
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          let contentBuffer = null;
+          if (body.contentBase64 != null) {
+            if (!body.filename) throw new Error('contentBase64 mode requires filename');
+            contentBuffer = Buffer.from(String(body.contentBase64), 'base64');
+          }
+          if (body.filePath != null && !isAbsolute(String(body.filePath))) {
+            throw new Error(`filePath must be an absolute path (got "${body.filePath}")`);
+          }
+          const updated = await applyDealDeliverablePlugin(loc.primary.session.store, id, body.plugin ?? body.mode ?? body.name, {
+            recipients: body.recipients ?? [],
+            threshold: body.threshold ?? body.k ?? null,
+            k: body.k ?? body.threshold ?? null,
+            options: body.options ?? {},
+            filePath: body.filePath ?? null,
+            contentBuffer,
+            filename: body.filename ?? null,
+            caller: caller.wallet.walletId,
+            mirrors: loc.mirrors,
+          });
+          return ok(res, annotate({ deal: updated, wallet: caller.wallet }));
+        }
+        if (parts[2] === 'reissue') {
+          // 只有委托方钱包可授权一键重新提交/重发失败单密文；原失败记录/哈希/证据归档保留。
+          const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
+          const loc = locateForCaller(id, caller.wallet.walletId);
+          let contentBuffer = null;
+          if (body.contentBase64 != null) {
+            if (body.filePath != null) throw new Error('filePath and contentBase64 are mutually exclusive');
+            if (body.filename != null && typeof body.filename !== 'string') throw new Error('filename must be a string');
+            contentBuffer = Buffer.from(String(body.contentBase64), 'base64');
+          }
+          if (body.filePath != null && !isAbsolute(String(body.filePath))) {
+            throw new Error(`filePath must be an absolute path (got "${body.filePath}")`);
+          }
+          const beforePrompt = failurePrompt(loc.deal);
+          const reissued = await reissueFailedQuest(loc.primary.session.store, id, {
+            caller: caller.wallet.walletId,
+            signer: caller.wallet,
+            mirrors: loc.mirrors,
+            filePath: body.filePath ?? null,
+            contentBuffer,
+            filename: body.filename ?? null,
+          });
+          const push = body.push === false ? null
+            : await tryPushCard(caller.wallet, reissued, 'deal', makeDealCard(caller.wallet, reissued, pushCardOpts(caller.wallet, reissued, 'deal', caller.wallet.walletId)));
+          return ok(res, {
+            ...annotate({ deal: reissued, wallet: caller.wallet }),
+            reissued: true,
+            previousFailure: beforePrompt,
+            push,
+          });
         }
         if (parts[2] === 'object') {
           // D-56：委托方在确认期内提出异议 → 复核
@@ -1247,16 +1383,25 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             ?? (caller.wallet.walletId === settled.client ? caller.wallet : null);
           const push = body.push === false || !settled.verdict || settled.record?.real === true || !verdictWallet ? null
             : await tryPushCard(verdictWallet, settled, 'verdict', makeVerdictCard(verdictWallet, settled, pushCardOpts(verdictWallet, settled, 'verdict', verdictWallet.walletId)));
-          return ok(res, { ...annotate({ deal: settled, wallet: caller.wallet }), push });
+          return ok(res, {
+            ...annotate({ deal: settled, wallet: caller.wallet }),
+            ...(settled.state === 'failed' ? { failurePrompt: failurePrompt(settled) } : {}),
+            push,
+          });
         }
         if (parts[2] === 'refund') {
           const caller = host.resolve(body.wallet ?? url.searchParams.get('wallet'));
           const loc = locateForCaller(id, caller.wallet.walletId);
+          const parties = partySessions(loc.deal);
           // T10.3：caller=client 且 posted → 取消任务（立即退还，不等超时）；其余仍按超时兜底
-          const refunded = await refundQuest(loc.primary.session.store, id, { mirrors: loc.mirrors, caller: caller.wallet.walletId });
+          const refunded = await refundQuest(loc.primary.session.store, id, {
+            mirrors: loc.mirrors,
+            caller: caller.wallet.walletId,
+            signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
+          });
           const push = body.push === false || !refunded.verdict || refunded.record?.real === true ? null
             : await tryPushCard(caller.wallet, refunded, 'verdict', makeVerdictCard(caller.wallet, refunded, pushCardOpts(caller.wallet, refunded, 'verdict', caller.wallet.walletId)));
-          return ok(res, { ...annotate({ deal: refunded, wallet: caller.wallet }), push });
+          return ok(res, { ...annotate({ deal: refunded, wallet: caller.wallet }), failurePrompt: failurePrompt(refunded), push });
         }
         // D-52：币类轨道存入确认。只有委托方能触发（每单临时私钥在委托方本机）。
         if (parts[2] === 'fund') {
@@ -1554,12 +1699,52 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           activeKeyCustodian: activeKeyCustodianName(),
           authorityProviders: listAuthorityProviders(),
           activeAuthorityProvider: activeAuthorityProviderName(),
+          executorPlugins: listExecutorPlugins(),
+          activeExecutorPlugin: activeExecutorPluginName(),
+          deliverablePlugins: listDeliverablePlugins(),
+          activeDeliverablePlugin: activeDeliverablePluginName(),
+          localCrackingRisk: localCrackingRisk(),
+          futureTopologyBoundaries: futureTopologyBoundaries(),
         });
       }
       if (req.method === 'POST' && url.pathname === '/plugins') {
-        // 全可插拔：显式加载/切换托管或外部授权插件；不传插件文件时仅切换已注册实现。
+        // 全可插拔：显式加载/切换托管、授权、执行器或拆分交付插件；不传插件文件时仅切换/移除已注册实现。
         const body = await readBody(req);
         if (body.plugin) await loadAuthorityPlugin(body.plugin);
+        if (body.executorPlugin) {
+          const loaded = await loadExecutorPlugin(body.executorPlugin, { replace: !!body.replace });
+          return ok(res, { ok: true, loadedExecutorPlugin: loaded, executorPlugins: listExecutorPlugins() });
+        }
+        if (body.deliverablePlugin) {
+          const loaded = await loadDeliverablePlugin(body.deliverablePlugin, { replace: !!body.replace });
+          return ok(res, { ok: true, loadedDeliverablePlugin: loaded, deliverablePlugins: listDeliverablePlugins() });
+        }
+        if (body.executorAction || body.activeExecutor != null) {
+          const action = String(body.executorAction || 'activate');
+          const name = body.name ?? body.executorName ?? body.activeExecutor;
+          if (action === 'remove') removeExecutorPlugin(name);
+          else if (action === 'disable') disableExecutorPlugin(name);
+          else if (action === 'enable') enableExecutorPlugin(name);
+          else setActiveExecutorPlugin(name);
+          return ok(res, {
+            ok: true,
+            activeExecutorPlugin: activeExecutorPluginName(),
+            executorPlugins: listExecutorPlugins({ includeDisabled: true }),
+          });
+        }
+        if (body.deliverableAction || body.activeDeliverable != null) {
+          const action = String(body.deliverableAction || 'activate');
+          const name = body.name ?? body.deliverableName ?? body.activeDeliverable;
+          if (action === 'remove') removeDeliverablePlugin(name);
+          else if (action === 'disable') disableDeliverablePlugin(name);
+          else if (action === 'enable') enableDeliverablePlugin(name);
+          else setActiveDeliverablePlugin(name);
+          return ok(res, {
+            ok: true,
+            activeDeliverablePlugin: activeDeliverablePluginName(),
+            deliverablePlugins: listDeliverablePlugins({ includeDisabled: true }),
+          });
+        }
         if (body.name) {
           setActiveAuthorityProvider(body.name);
           return ok(res, { ok: true, activeAuthorityProvider: activeAuthorityProviderName() });
@@ -1568,7 +1753,17 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           setActiveKeyCustodian(body.keyCustodian);
           return ok(res, { ok: true, activeKeyCustodian: activeKeyCustodianName() });
         }
-        return ok(res, { ok: true, keyCustodians: listKeyCustodians(), authorityProviders: listAuthorityProviders() });
+        return ok(res, {
+          ok: true,
+          keyCustodians: listKeyCustodians(),
+          authorityProviders: listAuthorityProviders(),
+          executorPlugins: listExecutorPlugins(),
+          activeExecutorPlugin: activeExecutorPluginName(),
+          deliverablePlugins: listDeliverablePlugins(),
+          activeDeliverablePlugin: activeDeliverablePluginName(),
+          localCrackingRisk: localCrackingRisk(),
+          futureTopologyBoundaries: futureTopologyBoundaries(),
+        });
       }
       if (req.method === 'GET' && url.pathname === '/openapi.json') {
         return ok(res, openapiSpec());
@@ -1599,6 +1794,12 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           activeKeyCustodian: activeKeyCustodianName(),
           authorityProviders: listAuthorityProviders(),
           activeAuthorityProvider: activeAuthorityProviderName(),
+          executorPlugins: listExecutorPlugins(),
+          activeExecutorPlugin: activeExecutorPluginName(),
+          deliverablePlugins: listDeliverablePlugins(),
+          activeDeliverablePlugin: activeDeliverablePluginName(),
+          localCrackingRisk: localCrackingRisk(),
+          futureTopologyBoundaries: futureTopologyBoundaries(),
           cryptos: listCryptos(), // T13 Step 3：设置页“加密方式”下拉只列已注册算法
           activeCrypto: activeCryptoName(),
           ocHooked: opencodeConfigHasLogideal(ocHome), // T11.7：全局 opencode 配置已含 logideal 条目（只读探测）
@@ -1640,6 +1841,10 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
               ? 'Only one wallet. A deal needs two identities: create a second wallet (POST /wallets {name}) before accept.'
               : 'No wallet yet. Create one (POST /wallets {name}, or POST /onboarding {name}).',
           next: ws.length >= 2 ? 'POST /deals' : 'POST /wallets {name}',
+          localCrackingRisk: localCrackingRisk(),
+          futureTopologyBoundaries: futureTopologyBoundaries(),
+          executorPlugins: listExecutorPlugins(),
+          deliverablePlugins: listDeliverablePlugins(),
         });
       }
       res.statusCode = 404;
@@ -1706,12 +1911,14 @@ function apiIndex() {
       'POST /deals/:id/object {wallet,reason} (D-56: client objects in a custom review window)',
       'POST /deals/:id/auto-confirm {wallet} (D-56/v0.2.8: client-side release after review window; immediate when reviewSec=0)',
       'POST /deals/:id/settle {wallet,adjudicator?}',
-      'GET /deals/:id/download?party=<wallet> (settled hero / failed client)',
+      'GET /deals/:id/download?party=<wallet> (settled entitled recipient; success never auto-burns)',
+      'Failure only: ciphertext+K auto-burn, evidence/hash/dual-signed record kept; client wallet reissues via POST /deals/:id/reissue {wallet}',
+      'Optional plugins: POST /deals {executorPlugin, executorCandidates, deliverable}; POST /deals/:id/select-executor|reject-executor|executor-plugin|deliverable-plugin',
     ],
     endpoints: [
       'GET /health', 'GET /meta', 'GET /openapi.json', 'GET /rails', 'GET /plugins', 'POST /plugins',
       'GET /wallets', 'POST /wallets', 'PATCH /wallets/:id', 'POST /wallets/:id/delete', 'POST /wallets/:id/default', 'POST /onboarding',
-      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/deliver', 'POST /deals/:id/object', 'POST /deals/:id/auto-confirm', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/revoke-agent', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/receipt', 'GET /deals/:id/proof', 'GET /deals/:id/verdict-audit', 'GET /deals/:id/download',
+      'GET /deals', 'GET /deals/:id', 'POST /deals', 'POST /deals/:id/accept', 'POST /deals/:id/evidence', 'POST /deals/:id/deliver', 'POST /deals/:id/object', 'POST /deals/:id/auto-confirm', 'POST /deals/:id/settle', 'POST /deals/:id/refund', 'POST /deals/:id/reissue', 'POST /deals/:id/select-executor', 'POST /deals/:id/reject-executor', 'POST /deals/:id/executor-plugin', 'POST /deals/:id/deliverable-plugin', 'POST /deals/:id/revoke-agent', 'POST /deals/:id/fund', 'POST /deals/:id/verify-execution', 'GET /deals/:id/verify', 'GET /deals/:id/receipt', 'GET /deals/:id/proof', 'GET /deals/:id/verdict-audit', 'GET /deals/:id/download',
       'POST /deals/:id/export {wallet,kind}', 'POST /deals/import {wallet,card} (supports revocation-card for cross-machine authority revocation)',
       'POST /deals/:id/task-code {wallet} (v0.2.6: arm deal + return one combined task code)',
       'POST /tasks/import {code,wallet?,waitSec?} (v0.2.6: pair + auto-align wallet + wait for deal)',
@@ -1754,8 +1961,13 @@ function openapiSpec() {
       '/deals/{id}/auto-confirm': { post: { summary: 'D-56/v0.2.8: client-side release after the review window expires with no objection; immediate-release deals have reviewSec=0', responses: { 200: res } } },
       '/deals/{id}/task-code': { post: { summary: 'v0.2.6: arm a posted deal and return one combined task code (logideal-task:v1:..., carries the signed pair card + deal id) so the hero pairs and receives the deal in one paste/scan', responses: { 200: res, 400: res } } },
       '/tasks/import': { post: { summary: 'v0.2.6: paste a combined task code; auto-selects the matching local wallet, pairs the peer, auto-returns your pair card, and waits briefly for the deal card (body: {code, wallet?, waitSec?})', responses: { 200: res, 400: res } } },
-      '/deals/{id}/settle': { post: { summary: 'Adjudicate and settle (adjudicator=mock|ai|manual)', responses: { 200: res } } },
-      '/deals/{id}/refund': { post: { summary: 'Refund after timeout (or client cancel while posted)', responses: { 200: res } } },
+      '/deals/{id}/settle': { post: { summary: 'Adjudicate and settle (adjudicator=mock|ai|manual); idempotent once a final record exists', responses: { 200: res } } },
+      '/deals/{id}/refund': { post: { summary: 'Transaction failure fallback: timeout or client cancel; burns ciphertext+K, preserves evidence/hash/dual-signed failure record', responses: { 200: res } } },
+      '/deals/{id}/reissue': { post: { summary: 'Client-authorized one-click reissue of ciphertext after a failed transaction (validates original plaintext sha256; archives previous failure record/hash)', responses: { 200: res, 400: res, 403: res } } },
+      '/deals/{id}/select-executor': { post: { summary: 'Multi-executor client-select plugin: client selects one delivered executor', responses: { 200: res, 400: res, 403: res } } },
+      '/deals/{id}/reject-executor': { post: { summary: 'Multi-executor plugin: client rejects an executor delivery; plugin may promote a fallback/substitute', responses: { 200: res, 400: res, 403: res } } },
+      '/deals/{id}/executor-plugin': { post: { summary: 'Select/switch executor plugin metadata on an existing or old-migrated deal without changing signed snapshots/recordHash', responses: { 200: res, 400: res, 403: res } } },
+      '/deals/{id}/deliverable-plugin': { post: { summary: 'Select split-deliverable plugin metadata on an existing or old-migrated deal without changing signed snapshots/recordHash', responses: { 200: res, 400: res, 403: res } } },
       '/deals/{id}/revoke-agent': {
         post: {
           summary: 'Revoke an agent authority for an active deal (by/signer resolved from the current wallet; principal is not bound to by and is decided by the core permission matrix; pub/sig in the body are ignored and produced by that wallet; response carries gateScope)',
@@ -1803,7 +2015,11 @@ function openapiSpec() {
       },
       '/deals/{id}/fund': { post: { summary: 'D-52: confirm a coin deposit, freeze UTXOs, pre-sign release PSBT (no broadcast)', responses: { 200: res, 400: res } } },
       '/deals/{id}/verify-execution': { post: { summary: 'D-52: after YOU broadcast, verify the real txid with the read-only observer (optional phase:"release"|"refund"; only txid receipts are executable)', responses: { 200: res, 400: res } } },
-      '/deals/{id}/download': { get: { summary: 'Claim money (party = wallet id or name)', responses: { 200: { description: 'Decrypted asset bytes' }, 403: res } } },
+      '/deals/{id}/download': { get: { summary: 'Claim money (party = wallet id or name); success never auto-burns ciphertext/key; failed transactions return failurePrompt and require client reissue', responses: { 200: { description: 'Decrypted asset bytes' }, 403: res } } },
+      '/plugins': {
+        get: { summary: 'List key custody/authority/executor/deliverable plugins plus honest local-cracking risk declaration and future topology boundaries', responses: { 200: res } },
+        post: { summary: 'Load/select/enable/disable/remove optional plugins (authority, executor, deliverable)', responses: { 200: res, 400: res } },
+      },
       '/deals/{id}/receipt': { get: { summary: 'Export an independently verifiable settlement receipt (record + party public keys + recordHash; no keys or file contents); verify offline with logideal-verify', responses: { 200: res, 403: res } } },
       '/deals/{id}/proof': { get: { summary: 'Export the full-chain Deal Proof v1 (schema logideal-deal-proof@1): signed posting/accepting snapshots + receipt + rail release receipt; client wallet only; verify offline with logideal-verify', responses: { 200: res, 403: res } } },
       '/observers': { get: { summary: 'List read-only chain observers (readOnly=true, movesFunds=false)', responses: { 200: res } } },
@@ -1824,6 +2040,7 @@ function annotate({ deal, wallet }) {
     ...deal,
     ...(Array.isArray(deal.evidence) ? { evidenceCount: deal.evidence.length } : {}),
     deadline: deadlineStatus(deal),
+    ...(deal.state === 'failed' ? { failurePrompt: failurePrompt(deal) } : {}),
     wallet: wallet.walletId,
     walletName: wallet.name,
   };
@@ -1831,7 +2048,12 @@ function annotate({ deal, wallet }) {
 
 // 挂单方副本标注（聚合之外的详情视角：home 优先）
 function annotateCopy(c) {
-  return { ...c.deal, wallet: c.session.wallet.walletId, walletName: c.session.wallet.name };
+  return {
+    ...c.deal,
+    ...(c.deal.state === 'failed' ? { failurePrompt: failurePrompt(c.deal) } : {}),
+    wallet: c.session.wallet.walletId,
+    walletName: c.session.wallet.name,
+  };
 }
 
 // escrow 所在目录 = 挂单方（client）钱包目录（钱加密在 client 的 wallet.key 下）

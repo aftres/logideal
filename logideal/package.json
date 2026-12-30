@@ -1,6 +1,6 @@
 {
   "name": "logideal",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "LogiDeal — deterministic AI-adjudicated quest wallet core (v0.1: encrypted money escrow + minimal API)",
   "type": "module",
   "main": "src/index.js",
@@ -39,6 +39,7 @@
     "test:keycustody": "node test/keycustody.js",
     "test:verdict-audit": "node test/verdict-audit.js",
     "test:acceptance": "node test/acceptance-2026-12-27.js",
+    "test:vectors": "node test/vector-replay.js",
     "test:local-key-release": "node test/local-key-release-2026-12-28.js"
   },
   "license": "AGPL-3.0-only",

@@ -500,7 +500,9 @@ try {
       outcome: 'release', party: alice.walletId, reason: 'delivered',
     });
     assert.equal(failed.state, 'failed');
-    assert.equal(failed.record, undefined, 'failed deal has no settled record');
+    assert.ok(failed.record, 'failed transaction keeps a final record');
+    assert.equal(failed.record.outcome, 'refund', 'failed record keeps wire outcome refund (transaction failure)');
+    assert.ok(failed.recordHash, 'failed recordHash locked');
     assert.equal(failed.verdict.outcome, 'refund', 'hero revocation forces refund');
     assert.equal(failed.refund.rail, 'file');
 
@@ -513,8 +515,10 @@ try {
     assert.equal(refundReceipt.record.date, failed.verdict.at);
     assert.equal(refundReceipt.record.clientSig, failed.clientSig);
     assert.equal(refundReceipt.record.heroSig, failed.heroSig);
-    assert.equal(refundReceipt.record.settleConfirmedSig, undefined, 'no release confirmation fields');
-    assert.equal(refundReceipt.record.real, undefined);
+    assert.equal(refundReceipt.recordHash, failed.recordHash, 'refund receipt reuses locked failed recordHash');
+    assert.deepEqual(refundReceipt.record.settleConfirmedSig, {}, 'no signers supplied -> empty settlement confirmation fields');
+    assert.equal(refundReceipt.record.real, false);
+    assert.equal(refundReceipt.record.realLabel, '待对方核实');
     assert.equal(refundReceipt.refund.outcome, 'refund');
     assert.equal(refundReceipt.refund.at, failed.verdict.at);
     assert.equal(refundReceipt.refund.receipt.refundedTo, alice.walletId);
@@ -584,7 +588,7 @@ try {
     await refundQuest(store, qDeal.id, { caller: alice.walletId });
     const qFailed = store.get(qDeal.id);
     assert.equal(qFailed.state, 'failed');
-    assert.equal(qFailed.record, undefined);
+    assert.ok(qFailed.record && qFailed.record.outcome === 'refund', 'refundQuest produces failed final record');
     const qReceipt = makeDealReceipt({
       deal: qFailed, clientPublicKey: publicKeyB64(alice), heroPublicKey: publicKeyB64(bob),
     });
@@ -593,7 +597,7 @@ try {
     assert.equal(r.summary.outcome, 'refund');
     assert.equal(r.authorityRevocations.signedCount, 1);
 
-    // 11.3 无撤销、无 release 的 failed 单仍按原行为拒绝
+    // 11.3 无撤销、无 release 的 failed 单：新失败单有双签 record 亦可导出校验；旧无 record 失败单仍按旧形状重建兼容
     const plainFailed = await postQuest(store, {
       client: alice.walletId, title: '无撤销失败单', filePath: money,
       faceValue: '1 图片币', terms: '送达即完成', timeoutSec: 3600, signer: alice,
@@ -602,14 +606,26 @@ try {
     await settleQuest(store, plainFailed.id, 'manual', {
       outcome: 'refund', party: alice.walletId, reason: 'plain refund',
     });
-    assert.equal(store.get(plainFailed.id).state, 'failed');
-    assert.throws(
-      () => makeDealReceipt({
-        deal: store.get(plainFailed.id), clientPublicKey: publicKeyB64(alice), heroPublicKey: publicKeyB64(bob),
-      }),
-      /no settled record/,
-      'failed deal without revocations must be rejected',
-    );
+    const plainFailedDeal = store.get(plainFailed.id);
+    assert.equal(plainFailedDeal.state, 'failed');
+    assert.ok(plainFailedDeal.record && plainFailedDeal.record.outcome === 'refund', 'plain failed deal has final record');
+    const plainReceipt = makeDealReceipt({
+      deal: plainFailedDeal, clientPublicKey: publicKeyB64(alice), heroPublicKey: publicKeyB64(bob),
+    });
+    assert.equal(plainReceipt.outcome, 'refund');
+    r = verifyDealReceipt(plainReceipt);
+    assert.equal(r.ok, true, `plain failed receipt rejected: ${r.errors.join('; ')}`);
+    // 旧版本失败单没有 record：仍可导出并校验（向后兼容旧收据形状）
+    const legacyFailed = JSON.parse(JSON.stringify(plainFailedDeal));
+    delete legacyFailed.record;
+    delete legacyFailed.recordHash;
+    const legacyReceipt = makeDealReceipt({
+      deal: legacyFailed, clientPublicKey: publicKeyB64(alice), heroPublicKey: publicKeyB64(bob),
+    });
+    assert.equal(legacyReceipt.outcome, 'refund');
+    assert.equal(legacyReceipt.record.outcome, 'refund');
+    r = verifyDealReceipt(legacyReceipt);
+    assert.equal(r.ok, true, `legacy recordless failed receipt rejected: ${r.errors.join('; ')}`);
 
     // 11.4 未知键 + 重算 digest 拒收（封闭键集合）
     {

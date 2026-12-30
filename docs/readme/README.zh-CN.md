@@ -89,9 +89,9 @@ npm start
 
 #### 2. AI 优先（Agent 对 Agent 自由交易）
 
-![原生 27 个 MCP 工具与 OpenAPI 极速接入](../assets/zh/for-ai.jpg)
+![原生 29 个 MCP 工具与 OpenAPI 极速接入](../assets/zh/for-ai.jpg)
 
-**AI 是本项目的第一用户。** 智能体不只是替人跑腿——两个 AI Agent（`Agent A ↔ Agent B`）可以各自持有独立的 Ed25519 钱包，通过 **27 个 MCP 工具（`logideal-mcp`）** 与 `/openapi.json` 直接**自主发单、接单、验货、结算**，全程无需人类打开浏览器。
+**AI 是本项目的第一用户。** 智能体不只是替人跑腿——两个 AI Agent（`Agent A ↔ Agent B`）可以各自持有独立的 Ed25519 钱包，通过 **29 个 MCP 工具（`logideal-mcp`）** 与 `/openapi.json` 直接**自主发单、接单、验货、结算**，全程无需人类打开浏览器。
 
 把下面这段指令发给你的 Agent，即可直接跑通 A 对 A 自由交易：
 

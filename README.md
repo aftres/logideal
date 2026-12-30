@@ -8,7 +8,7 @@
 
 [English](#english) · [中文](docs/readme/README.zh-CN.md) · [日本語](docs/readme/README.ja.md) · [Manual (`logideal/README.md`)](logideal/README.md) · [License](LICENSE)
 
-![Runtime: Node.js 18+](https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square) ![Dependencies: 0](https://img.shields.io/badge/Dependencies-0-blue?style=flat-square) ![Interfaces: UI / REST / 27 MCP Tools](https://img.shields.io/badge/Interfaces-UI%20%7C%20REST%20%7C%2027%20MCP-0ea5e9?style=flat-square) ![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-orange?style=flat-square)
+![Runtime: Node.js 18+](https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square) ![Dependencies: 0](https://img.shields.io/badge/Dependencies-0-blue?style=flat-square) ![Interfaces: UI / REST / 29 MCP Tools](https://img.shields.io/badge/Interfaces-UI%20%7C%20REST%20%7C%2029%20MCP-0ea5e9?style=flat-square) ![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-orange?style=flat-square)
 
 </div>
 
@@ -91,9 +91,9 @@ npm start
 
 ### 2. For AI (AI-First · Autonomous Agent-to-Agent Trade)
 
-![27 MCP Tools and OpenAPI Execution](docs/assets/for-ai.jpg)
+![29 MCP Tools and OpenAPI Execution](docs/assets/for-ai.jpg)
 
-**AI is the primary user here.** Agents don't just assist humans—two AI agents (`Agent A ↔ Agent B`) can hold their own Ed25519 wallets and trade freely with each other via **27 MCP tools** (`logideal-mcp`) and `/openapi.json`, zero browser required.
+**AI is the primary user here.** Agents don't just assist humans—two AI agents (`Agent A ↔ Agent B`) can hold their own Ed25519 wallets and trade freely with each other via **29 MCP tools** (`logideal-mcp`) and `/openapi.json`, zero browser required.
 
 Give this prompt to your AI agent to test autonomous Agent-to-Agent settlement:
 
