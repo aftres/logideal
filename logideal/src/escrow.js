@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { getCrypto, activeCryptoName, DEFAULT_CRYPTO } from './crypto.js';
+import { tofuGuard, tofuShatter, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient } from './tofu.js';
 import {
   generateX25519Pair, x25519PrivateFromJwk, x25519PublicB64, x25519PublicFromB64,
   createCapsule, openCapsule, capsuleCommit, keyCommit as computeKeyCommit,
@@ -127,6 +128,7 @@ export const escrow = {
 
   // 验证托管密文解密后与公示哈希一致（解密到内存，不落盘；任何一方可调用）
   verify(root, asset) {
+    tofuGuard(root, asset, 'escrow.verify');
     const enc = resolveRef(root, asset);
     if (!enc) return { found: false };
     const plain = decryptWithAsset(root, asset, readFileSync(enc));
@@ -139,6 +141,7 @@ export const escrow = {
 
   // 解密到内存（download 端点用：明文只进响应体，永不落盘）
   decryptToBuffer(root, asset, explicitKey = null) {
+    tofuGuard(root, asset, 'escrow.decryptToBuffer');
     const enc = resolveRef(root, asset);
     if (!enc) throw new Error(`escrow ciphertext not found for sha256 ${asset.sha256}`);
     return decryptWithAsset(root, asset, readFileSync(enc), explicitKey);
@@ -164,6 +167,7 @@ export const escrow = {
     if (asset?.keyRef) {
       try { unlinkSync(join(keysDir(root), basename(String(asset.keyRef)))); } catch { /* 已删/不存在不阻塞 */ }
     }
+    if (asset?.tofu) tofuShatter(root, asset, 'failure-verdict');
     return { burned, file: enc ? basename(enc) : null };
   },
 
@@ -211,6 +215,7 @@ export const escrow = {
 
   // 取出本单 K（只在本机；裁决卡用它做胶囊）
   exportKey(root, asset) {
+    tofuGuard(root, asset, 'escrow.exportKey');
     if (!asset?.keyRef) return null;
     return unwrapKey(root, asset.keyRef);
   },
@@ -232,6 +237,15 @@ export const escrow = {
   hasKey(asset) {
     return !!asset?.keyRef;
   },
+  // 本机是否真的有这把 K 的包封文件（镜像同步可能带来对端的 keyRef 文件名，本机并不存在该文件）。
+  hasLocalKey(root, asset) {
+    return !!asset?.keyRef && existsSync(join(keysDir(root), basename(String(asset.keyRef))));
+  },
+  // TOFU experiment (opt-in via asset.tofu)
+  intakeTofu: (root, dealId, bytes, opts) => tofuSeal(root, dealId, bytes, opts).asset,
+  tofuRelease,
+  tofuRefund,
+  tofuCheckJudge,
 };
 
 // ===== 可插拔钥匙托管辅助（只新增导出，上方 v0.2.9 全部函数行为逐字节不变）=====
@@ -261,6 +275,7 @@ const domainAad = (dealId, keyCommitHex, ciphertextSha256, publicB64) =>
 
 /** 取出本单原始 K（fail-closed：没有 keyRef 或承诺不符直接抛，不再返回 null）。 */
 export function exportRawKey(root, asset) {
+  tofuGuard(root, asset, 'escrow.exportRawKey');
   if (!asset?.keyRef) throw new Error('this machine has no local key for this deal');
   return asKeyBuffer(unwrapKey(root, asset.keyRef), asset);
 }
@@ -382,4 +397,7 @@ export function dropLocalKey(root, asset) {
   unlinkSync(p);
   return { dropped: true, keyRef: basename(String(ref)) };
 }
+
+// ===== TOFU experiment exports (isolated tree only; opt-in via asset.tofu) =====
+export { tofuSeal as intakeTofu, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient, tofuShatter, tofuGuard };
 

@@ -102,6 +102,15 @@ export {
 } from './filekey.js';
 export { createDealFileKey, readDealFileKey, hasDealFileKey } from './deal-filekey.js';
 export {
+  TOFU_SCHEMA, DEFAULT_MAX_ATTEMPTS, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuInsert, tofuGuard,
+  tofuShatter, tofuOpenRecipient, tofuState, flushTofuAnchorQueue, findTofuRecord,
+} from './tofu.js';
+export {
+  createAnchor, loadAnchor, anchorSeal, anchorInsert, anchorDestroy, anchorState, anchorPublicInfo,
+  writeAnchorPin, readAnchorPin, verifyReleaseReceipt,
+} from './tofu3-anchor.js';
+export { createJudge, loadJudge, judgeSignVerdict, verifyVerdictToken } from './tofu3-judge.js';
+export {
   MAX_BOX_BYTES, createTransportIdentity, transportPublicFromB64, mailboxIdOf,
   issueToken, verifyToken, sealBox, openBox,
 } from './transport.js';

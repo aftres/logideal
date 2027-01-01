@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import {
   buildRecord, normalizeDeadlines, activeAuthorityRevocations, checkAuthorityRevocationEntry,
   authorityRevocationPayload, authorityRevocationGateScope, syncMirrors,
+  cardAsset, recordBody, recordBodyHash,
 } from './deal.js';
 import { sign as walletSign } from './wallet.js';
 import { normalizeValue, sameValue } from './value.js';
@@ -296,29 +297,10 @@ export function addPeerFromCard(wallet, card) {
 }
 
 // ===== 2. 任务卡片（deal-card） =====
-const cardAsset = (asset) => {
-  if (!asset) return null;
-  const out = { kind: asset.kind, name: asset.name, sha256: asset.sha256, size: asset.size };
-  // D-46：客观识别摘要随卡走（公开、可复算；不含任何明文字节）
-  for (const key of ['mime', 'mimeFrom', 'image', 'preview', 'claim']) {
-    if (asset[key] != null) out[key] = JSON.parse(JSON.stringify(asset[key]));
-  }
-  // T16.0：新单才带公开承诺；旧单没有这些字段，卡片/记录形状保持 0.2.x 原样。
-  if (asset.keyCommit) {
-    out.crypto = asset.crypto;
-    out.keyCommit = asset.keyCommit;
-    if (asset.ciphertextSha256) out.ciphertextSha256 = asset.ciphertextSha256;
-  }
-  return out;
-};
-
 // 记录正文里只保留公开资产字段：受托方本机没有密文，若把 A 的 ref/crypto 带进记录，两边
 // buildRecord() 就会不一致 → recordHash 永远对不上。记录只证明「托管的是什么」，取钱另走 download。
-const bodyRecord = (deal) => {
-  const rec = buildRecord(deal);
-  rec.asset = rec.asset ? cardAsset(rec.asset) : null;
-  return rec;
-};
+// cardAsset / recordBody / recordBodyHash 的唯一实现在 deal.js（结算层也要用同一个正文哈希）。
+const bodyRecord = recordBody;
 
 export function makeDealCard(wallet, deal, opts = {}) {
   const payload = {
@@ -861,7 +843,13 @@ export function makeVerdictCard(wallet, deal, opts = {}) {
   // T16.0b：文件钥匙 K 装进胶囊，只在放行裁决卡里交给受托方。
   // AAD 绑定本单 dealId / 委托方确认后的中间 recordHash（双方此时可独立复算一致）/ 收款方，胶囊搬去别的单就解不开。
   let fileKey = null;
-  if (deal.asset?.keyCommit && deal.heroFileKeyPub && deal.hero) {
+  if (deal.asset?.keyCommit && deal.heroFileKeyPub && deal.hero && deal.asset?.tofu?.schema === 'logideal-tofu-key@3') {
+    // Tofu v3: the anchor minted the one capsule when the verdict token was inserted; this machine
+    // never holds K. If settlement did not produce the capsule, fail closed WITHOUT touching
+    // escrow.exportKey (which would trip the guard and shatter the deal).
+    if (!deal.keyRelease?.capsule) throw new Error('tofu v3: this deal has no anchor capsule yet (settlement did not insert a valid verdict)');
+    fileKey = deal.keyRelease;
+  } else if (deal.asset?.keyCommit && deal.heroFileKeyPub && deal.hero) {
     const rawKey = escrow.exportKey(wallet.dir, deal.asset);
     if (!rawKey) throw new Error('this machine no longer has the file key for this deal');
     if (keyCommit(rawKey) !== deal.asset.keyCommit) {
@@ -965,7 +953,12 @@ export function importVerdictCard(store, wallet, card) {
     if (fk.ciphertextSha256 && d.asset.ciphertextSha256 && fk.ciphertextSha256 !== d.asset.ciphertextSha256) {
       throw new Error('file-key capsule ciphertext commitment does not match the signed deal');
     }
-    if (fk.recordHash !== probe.recordHash) throw new Error('file-key capsule is bound to a different record hash');
+    // Tofu v3：锚在结算时一次性产出的胶囊绑定的是「记录正文哈希」bodySha256（= expected，
+    // 确认签名进来前后稳定不变）；recordHash 会随 settleConfirmedSig 组装而变，不能拿来绑。
+    // legacy / 其他胶囊仍绑定 probe.recordHash。
+    if (d.asset?.tofu?.schema === 'logideal-tofu-key@3') {
+      if (fk.recordHash !== expected) throw new Error('file-key capsule is bound to a different record body hash');
+    } else if (fk.recordHash !== probe.recordHash) throw new Error('file-key capsule is bound to a different record hash');
     if (capsuleCommit(fk.capsule) !== fk.capsuleCommit) throw new Error('file-key capsule hash does not match its commitment');
     const local = readDealFileKey(wallet, d.id);
     if (!local) throw new Error('this machine does not have the one-time file key for this deal; accept the deal again with the current build');
@@ -995,7 +988,9 @@ export function importVerdictCard(store, wallet, card) {
   if (!existingHeroConf) d.log.push({ at: env.at, event: 'verdict release (peer)', by: env.from });
   // 重复导入同一张裁决卡时保留已有的受托方确认签名，不能把已经双签 real=true 的记录打回未确认。
   composeRecord(d, existingHeroConf ? { client: p.clientConf, hero: existingHeroConf } : { client: p.clientConf });
-  if (importedFileKey && !d.asset?.keyRef) {
+  // 本机已有可用的 K 包封就不再重复导入；镜像同步可能带来对端的 keyRef 文件名（本机没有该文件），
+  // 那种情况下必须把胶囊解出的 K 真正落到本机 keys/，否则受托方永远打不开密文。
+  if (importedFileKey && !escrow.hasLocalKey(wallet.dir, d.asset)) {
     const saved = escrow.importKey(wallet.dir, d.asset, importedFileKey);
     // keyRef 是本机私有定位；cardAsset() 不把它放进记录，所以 recordHash 不受影响。
     d.asset = { ...d.asset, keyRef: saved.keyRef };

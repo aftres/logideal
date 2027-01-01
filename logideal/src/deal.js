@@ -17,6 +17,7 @@ import { ConnectorRegistry } from './connector.js';
 import { getRail, railLock, railRelease, railRefund, railAfterAcceptSync, railFund, railVerifyExecution } from './rail.js';
 import { checkAuthority, isAuthorityBlocked, describeAuthorityResult } from './authority.js';
 import { normalizeValue, releaseAmount } from './value.js';
+import { canonicalize } from './canonical.js';
 import { VERSION, PROTO_VERSION, compareVersions } from './version.js';
 import { identifyBuffer, normalizeClaim, inspectPreview } from './identify.js';
 import { sign as walletSign, verifyWithKey } from './wallet.js';
@@ -1016,7 +1017,7 @@ export async function applyDealDeliverablePlugin(store, id, pluginName, opts = {
 // contentBuffer（base64 解码后的字节）与 filePath 二选一（互斥校验在 api.js 层），
 // 内存字节走 escrow.intakeBuffer，与路径 intake 复用同一条 escrow 逻辑。
 // D-23：client = 挂单钱包的 walletId；signer = 挂单钱包（有则 client 签发布，log 记 clientSig）；test = 测试任务标记
-export async function postQuest(store, { client, title, terms = '', faceValue, value = null, timeoutSec = 86400, deadlines = null, filePath, contentBuffer = null, filename = null, connector = null, connectors = null, test = false, signer = null, designatedHero = null, rail = 'file', previewPath = null, previewBuffer = null, claim = null, executorPlugin = null, executorCandidates = null, deliverable = null }) {
+export async function postQuest(store, { client, title, terms = '', faceValue, value = null, timeoutSec = 86400, deadlines = null, filePath, contentBuffer = null, filename = null, connector = null, connectors = null, test = false, signer = null, designatedHero = null, rail = 'file', previewPath = null, previewBuffer = null, claim = null, executorPlugin = null, executorCandidates = null, deliverable = null, tofu = false, tofuOpts = null }) {
   client = reqNonEmptyString(client, 'client');
   title = reqNonEmptyString(title, 'title');
   faceValue = reqNonEmptyString(faceValue, 'faceValue'); // 面值 = 委托方自定义声明字符串（v0.1 不验证）
@@ -1042,6 +1043,7 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
   // D-52：币类轨道不需要上传文件（钱在链上）；其余轨道仍然必须托管一份钱文件。
   const assetless = railCaps.requiresAsset === false;
   let asset = null;
+  const id = newId(); // TOFU experiment: id needed before sealing the verdict-anchor domain
   let deliverableRecord = null;
   if (assetless) {
     if (value.kind !== 'coin') throw new Error(`rail ${railName} needs value.kind="coin" (got ${value.kind})`);
@@ -1056,6 +1058,9 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
   try {
     // D-46：识别在加密之前，且只读一次文件（识别与 escrow 共用同一份字节）。
     const bytes = contentBuffer != null ? Buffer.from(contentBuffer) : readFileSync(filePath);
+    if (tofu && (previewPath != null || previewBuffer != null)) {
+      throw new Error('tofu mode does not take previews (they leak plaintext bytes)');
+    }
     const info = identifyBuffer(bytes);
     const sourceSha = createHash('sha256').update(bytes).digest('hex');
     // 语义声明与预览也在这里校验：任何一条不合法 → 直接拒，绝不留半张单/孤儿密文。
@@ -1115,7 +1120,9 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
         split,
       };
     } else {
-      asset = escrow.intakeBuffer(store.root, name, bytes);
+      asset = tofu
+        ? escrow.intakeTofu(store.root, id, bytes, { filename: name, ...(tofuOpts || {}) })
+        : escrow.intakeBuffer(store.root, name, bytes);
       asset = { ...asset, mime: info.mime, mimeFrom: info.mimeFrom, image: info.image };
       if (declared) asset.claim = declared; // ⚠️ 声明，不是核实过的事实
       // 缩略图是公开摘要的一部分：随卡片走，所以内嵌 base64；原件仍然只在本机加密。
@@ -1125,7 +1132,6 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
     throw friendlyFsError(e);
   }
   }
-  const id = newId();
   const deal = {
     id,
     title,
@@ -1830,6 +1836,38 @@ function recordAsset(asset) {
   return out;
 }
 
+// 公开资产投影（卡片与记录正文共用同一筛选规则；唯一实现在此，peer.js 直接引用）。
+export function cardAsset(asset) {
+  if (!asset) return null;
+  const out = { kind: asset.kind, name: asset.name, sha256: asset.sha256, size: asset.size };
+  // D-46：客观识别摘要随卡走（公开、可复算；不含任何明文字节）
+  for (const key of ['mime', 'mimeFrom', 'image', 'preview', 'claim']) {
+    if (asset[key] != null) out[key] = JSON.parse(JSON.stringify(asset[key]));
+  }
+  // T16.0：新单才带公开承诺；旧单没有这些字段，卡片/记录形状保持 0.2.x 原样。
+  if (asset.keyCommit) {
+    out.crypto = asset.crypto;
+    out.keyCommit = asset.keyCommit;
+    if (asset.ciphertextSha256) out.ciphertextSha256 = asset.ciphertextSha256;
+  }
+  // TOFU experiment: propagate the tofu marker in cards (legacy deals have no such field).
+  if (asset.tofu) out.tofu = JSON.parse(JSON.stringify(asset.tofu));
+  return out;
+}
+
+// 记录正文（两机可独立复算同一份）：委托方本地 asset 的 ref/keyRef 不进正文。
+export function recordBody(deal) {
+  const rec = buildRecord(deal);
+  rec.asset = rec.asset ? cardAsset(rec.asset) : null;
+  return rec;
+}
+
+// 记录正文哈希（= peer.bodyHash）。确认签名（settleConfirmedSig）进来前后都稳定不变：
+// 裁决放行的锚胶囊与轨道回执都绑定这个值，而不是会随确认签名变化的 recordHash。
+export function recordBodyHash(deal) {
+  return createHash('sha256').update(canonicalize(recordBody(deal))).digest('hex');
+}
+
 export function buildRecord(deal) {
   return {
     dealId: deal.id,
@@ -1917,6 +1955,11 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   const { signers = {}, mirrors = [] } = opts;
   const d = store.get(id);
   assertTradable(d);
+  // Tofu v3: a release settlement MUST be given the adjudicator signer up front. Without it the
+  // anchor would never release and the deal would settle with no capsule for the hero.
+  if (d.asset?.tofu?.schema === 'logideal-tofu-key@3' && opts.outcome === 'release' && !opts.tofuJudge) {
+    throw new Error('tofu v3 release settlement requires opts.tofuJudge (the adjudicator signer)');
+  }
   // F-04：已经产出最终 record 的单（settled 或 failed）重放 settle 时幂等返回同一份 record/recordHash，
   // 不重复执行轨道、不重签、不生成第二份记录。
   if (d.state === 'settled' || d.state === 'failed') {
@@ -2058,6 +2101,27 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
     }
   }
   const finalVerdict = { ...verdict, adjudicator: byLabel, at: new Date().toISOString() };
+  // Tofu v3 fail-closed pre-flight: a RELEASE must come with the pinned adjudicator signer and the
+  // anchor must know the handle; otherwise roll back to the previous state BEFORE any rail side
+  // effect instead of committing a settled deal that can never produce the capsule.
+  if (finalVerdict.outcome === 'release' && d.asset?.tofu?.schema === 'logideal-tofu-key@3') {
+    try {
+      escrow.tofuCheckJudge(store.root, d.asset, opts.tofuJudge);
+      // A tofu v3 release must be able to hand the capsule to somebody: the hero binding and its
+      // X25519 file key must exist BEFORE any state change, otherwise the deal would settle with
+      // no capsule and the anchor slot would stay sealed forever (fail-closed, no retry).
+      if (!d.hero || !d.heroFileKeyPub) {
+        throw new Error('tofu v3 release requires a bound hero file key (hero must accept with fileKeyPub)');
+      }
+      try { x25519PublicFromB64(d.heroFileKeyPub); } catch { throw new Error('tofu v3 release: heroFileKeyPub is not a valid X25519 key'); }
+    } catch (e) {
+      d.state = prev;
+      d.log.push({ at: new Date().toISOString(), event: 'settle-rejected', by: `tofu:${String(e?.message || e).slice(0, 120)}` });
+      syncMirrors(store, d, mirrors);
+      store.persist();
+      throw e;
+    }
+  }
   // D-56：自动放行要写进 record（两边从同一份裁决得到同一个 true/false）。
   if (opts.autoConfirmed) finalVerdict.autoConfirmed = true;
   // 规格3：裁决输出独立收据，链到输入 commit、标明 verdict signer、附未核查项。
@@ -2097,6 +2161,10 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
       store.persist();
       throw e;
     }
+    // Tofu v3 红线：裁决插入是唯一合法切口且只切一次；插入被拒（盒被篡改→锚碎槽、id.key 轮换、
+    // 未知句柄）时结算绝不能留在 settled（否则记录声称"已放行"而钥匙已毁）。这里先留快照，
+    // 失败就把整单恢复到结算前并抛错，绝不吞错。
+    const preSettleSnapshot = d.asset?.tofu?.schema === 'logideal-tofu-key@3' ? JSON.stringify(d) : null;
     d.verdict = finalVerdict;
     d.release = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, public: out?.public ?? null, at: finalVerdict.at };
     d.state = 'settled'; // file 轨道：钱仍加密托管，勇者经 download 端点解密取走
@@ -2105,6 +2173,35 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
     // 规格2（local 托管补救）：裁决放行落地即把 K 胶囊固化进本单并随镜像同步给受托方。
     // 委托方此后删钱包/关机/拒发裁决卡都拦不住已裁决放行取件；不进 verdict/record/recordHash。
     if (!d.keyRelease && d.asset?.keyCommit && d.heroFileKeyPub && d.hero) {
+      if (d.asset?.tofu?.schema === 'logideal-tofu-key@3') {
+        // 锚胶囊绑定「记录正文哈希」(bodySha256)：它在委托方/受托方确认签名前后都不变，
+        // 所以结算时锚一次性产出的胶囊，在裁决卡/确认卡流程之后仍能通过验真（recordHash 会变）。
+        const recordBodySha256 = recordBodyHash(d);
+        let out;
+        try {
+          out = escrow.tofuRelease(store.root, d.asset, {
+            dealId: d.id, recordHash: recordBodySha256, payee: d.hero, recipientPub: d.heroFileKeyPub,
+            verdict: finalVerdict, judge: opts.tofuJudge,
+          });
+        } catch (e) {
+          const snap = JSON.parse(preSettleSnapshot);
+          for (const k of Object.keys(d)) if (!Object.prototype.hasOwnProperty.call(snap, k)) delete d[k];
+          for (const k of Object.keys(snap)) d[k] = snap[k];
+          d.state = prev;
+          d.log.push({ at: new Date().toISOString(), event: 'settle-rejected', by: `tofu:${String(e?.message || e).slice(0, 120)}` });
+          syncMirrors(store, d, mirrors);
+          store.persist();
+          throw e;
+        }
+        d.keyRelease = {
+          capsule: out.capsule,
+          capsuleCommit: out.capsuleCommit,
+          keyCommit: out.keyCommit,
+          ciphertextSha256: out.ciphertextSha256,
+          recordHash: out.recordHash,
+          payee: out.payee,
+        };
+      } else {
       try {
         const rawKey = escrow.exportKey(store.root, d.asset);
         if (rawKey && keyCommit(rawKey) === d.asset.keyCommit) {
@@ -2125,6 +2222,7 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
       } catch {
         // 本机已无 K：不阻断已作出的裁决，由 makeVerdictCard 的既有路径照实报错
       }
+      }
     }
     // 先持久化最终记录，再同步双方副本：任一窗口崩溃后重试 settle 都返回同一 record/recordHash。
     store.persist();
@@ -2144,6 +2242,9 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
     d.verdict = finalVerdict;
     d.refund = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, at: finalVerdict.at };
     d.log.push({ at: finalVerdict.at, event: 'verdict refund', by: byLabel, rail: railName });
+    if (d.asset?.tofu && opts.tofuJudge) {
+      try { escrow.tofuRefund(store.root, d.asset, { dealId: d.id, verdict: finalVerdict, judge: opts.tofuJudge }); } catch { /* burnAndFail shatters the slot anyway */ }
+    }
     burnAndFail(store, d, byLabel, mirrors, signers);
   }
   return d;
