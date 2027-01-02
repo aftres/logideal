@@ -12,6 +12,7 @@ export const TOFU3_TOKEN_TYPE = 'tofu3-verdict-token';
 export const TOFU3_RECEIPT_TYPE = 'tofu3-release-receipt';
 export const TOFU3_INSERT_TYPE = 'tofu3-insert-request';
 export const TOFU3_DESTROY_TYPE = 'tofu3-destroy-request';
+export const TOFU3_PIN_TYPE = 'tofu3-anchor-pin';
 export const TOFU3_DEFAULT_MAX_ATTEMPTS = 3;
 export const TOFU3_MAX_ATTEMPTS_LIMIT = 10;
 export const TOFU3_SALT_LEN = 32;
@@ -74,6 +75,15 @@ export function tofu3DestroyPayload({ anchorId, handleId, dealId, keyCommit, rea
     v: 3, type: TOFU3_DESTROY_TYPE, anchorId, handleId, dealId, keyCommit,
     reason: String(reason ?? 'shatter').slice(0, 200), at,
   };
+}
+
+/**
+ * Payload of the anchor-signed pin (wallet/tofu-anchor.json). The anchor signs its own identity
+ * + directory once; a pin whose signature does not verify under edPublicB64 is rejected (tampered
+ * or forged), so simply editing the wallet pin cannot redirect a settlement to a fake anchor.
+ */
+export function tofu3PinPayload({ anchorDir, anchorId, edPublicB64, at }) {
+  return { v: 3, type: TOFU3_PIN_TYPE, anchorDir, anchorId, edPublicB64, at };
 }
 
 export function isHex64(v) {

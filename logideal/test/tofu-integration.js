@@ -13,11 +13,14 @@ import {
 import {
   makePairCard, addPeerFromCard, makeDealCard, importDealCard,
   makeAcceptCard, importAcceptCard, makeFileCard, importFileCard, makeVerdictCard,
-  importVerdictCard, makeConfirmCard, importConfirmCard,
+  importVerdictCard, makeConfirmCard, importConfirmCard, makeEnvelope,
+  bodyHash, signCanonical as signWallet,
 } from '../src/peer.js';
 import { createDealFileKey, readDealFileKey } from '../src/deal-filekey.js';
 import { fileKeyAad, sha256Hex } from '../src/filekey.js';
 import { startApi } from '../src/api.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const root = mkdtempSync(join(tmpdir(), 'logideal-tofu3-integration-'));
@@ -398,6 +401,193 @@ const aState = (handleId) => anchorState(loadAnchor(anchorDir), handleId);
     await new Promise((res) => { try { server2.closeAllConnections?.(); } catch { /* ignore */ } server2.close(res); setTimeout(res, 1500); });
   }
   rmSync(apiRoot2, { recursive: true, force: true });
+}
+
+// K) REST settle is reachable with the deployment judge (LOGIDEAL_TOFU3_JUDGE_DIR) and the REST
+//    verify endpoint is read-only: checking a sealed tofu deal does not shatter it.
+{
+  const apiRoot3 = mkdtempSync(join(root, 'api-settle'));
+  const server3 = startApi({ port: 0, root: apiRoot3, opencodeProbe: async () => '1' });
+  await new Promise((r) => setTimeout(r, 400));
+  const base3 = `http://127.0.0.1:${server3.address().port}`;
+  const postJson3 = async (p, b) => {
+    const r = await fetch(base3 + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b ?? {}) });
+    return { status: r.status, body: await r.json() };
+  };
+  const prevJudgeEnv = process.env.LOGIDEAL_TOFU3_JUDGE_DIR;
+  try {
+    const wa = (await postJson3('/wallets', { name: 's-alice' })).body;
+    const wb = (await postJson3('/wallets', { name: 's-bob' })).body;
+    const money = join(apiRoot3, 'money.bin');
+    writeFileSync(money, plain);
+    const tOpts = { anchorDir, judgeId: judge.judgeId, judgePub: judge.judgePub };
+    const created = await postJson3('/deals', { wallet: wa.walletId, title: 'rest settle', filePath: money, faceValue: '1', tofu: { ...tOpts } });
+    assert.equal(created.status, 200);
+    const id = created.body.id;
+    // verify is read-only: the sealed tofu deal survives GET /verify untouched
+    const vr = await fetch(`${base3}/deals/${id}/verify?wallet=${wa.walletId}`).then(async (r) => ({ status: r.status, body: await r.json() }));
+    assert.equal(vr.status, 200); assert.equal(vr.body.found, true); assert.equal(vr.body.tofu?.mode, 'ciphertext-commitment-only');
+    const cdir = join(apiRoot3, 'wallets', wa.walletId);
+    const blk = JSON.parse(readFileSync(join(cdir, 'tofu', `${id}.json`), 'utf8'));
+    assert.equal(existsSync(join(cdir, 'tofu', `${id}.json`)), true, 'verify did not shatter the block');
+    assert.equal(anchorState(loadAnchor(anchorDir), blk.anchor.handleId).state, 'sealed', 'verify did not shatter the anchor slot');
+    const acc = await postJson3(`/deals/${id}/accept`, { wallet: wb.walletId, push: false });
+    assert.equal(acc.status, 200);
+    // without the judge env the release fails closed
+    delete process.env.LOGIDEAL_TOFU3_JUDGE_DIR;
+    const noJudge = await postJson3(`/deals/${id}/settle`, { wallet: wa.walletId, adjudicator: 'manual', outcome: 'release', party: wa.walletId, reason: 'ok', push: false });
+    assert.equal(noJudge.status >= 400, true); assert.match(String(noJudge.body.error || ''), /tofuJudge|adjudicator signer/);
+    // with the judge configured the REST settle inserts the verdict and returns the anchor capsule
+    process.env.LOGIDEAL_TOFU3_JUDGE_DIR = judge.dir;
+    const settled = await postJson3(`/deals/${id}/settle`, { wallet: wa.walletId, adjudicator: 'manual', outcome: 'release', party: wa.walletId, reason: 'ok', push: false });
+    assert.equal(settled.status, 200, JSON.stringify(settled.body).slice(0, 300));
+    assert.equal(settled.body.state, 'settled');
+    assert.equal(!!settled.body.keyRelease?.capsule, true, 'REST settle inserted the verdict through the anchor judge');
+    assert.equal(anchorState(loadAnchor(anchorDir), blk.anchor.handleId).state, 'released');
+    // the persisted record matches the response (no recordHash divergence)
+    const disk = new DealStore(cdir).get(id);
+    assert.equal(disk.recordHash, settled.body.recordHash, 'recordHash on disk equals the settled response');
+    console.log('K) REST settle works with LOGIDEAL_TOFU3_JUDGE_DIR (fails closed without it); GET /verify is read-only (sealed deal untouched)');
+  } finally {
+    if (prevJudgeEnv === undefined) delete process.env.LOGIDEAL_TOFU3_JUDGE_DIR; else process.env.LOGIDEAL_TOFU3_JUDGE_DIR = prevJudgeEnv;
+    await new Promise((res) => { try { server3.closeAllConnections?.(); } catch { /* ignore */ } server3.close(res); setTimeout(res, 1500); });
+  }
+  rmSync(apiRoot3, { recursive: true, force: true });
+}
+
+// M) makeVerdictCard persists its recomposed recordHash; importConfirmCard checks before mutating.
+{
+  const w = pair('hashpersist');
+  const deal = await fixture(w, true);
+  deliverQuest(w.storeHero, deal.id, w.hero.walletId, { mirrors: [w.storeClient] });
+  await settleQuest(w.storeClient, deal.id, 'manual', {
+    outcome: 'release', party: w.client.walletId, reason: 'ok', tofuJudge: judge,
+    signers: { client: w.client, hero: w.hero }, mirrors: [w.storeHero],
+  });
+  const d = w.storeClient.get(deal.id);
+  const diskBefore = JSON.parse(readFileSync(join(w.client.dir, 'store.json'), 'utf8'))[deal.id].recordHash;
+  const card = makeVerdictCard(w.client, d);
+  const diskAfter = JSON.parse(readFileSync(join(w.client.dir, 'store.json'), 'utf8'))[deal.id].recordHash;
+  assert.notEqual(diskBefore, diskAfter, 'the verdict card recomposes the record (new confirmation signature)');
+  assert.equal(card.payload.recordHash, diskAfter, 'makeVerdictCard persisted its recomposed recordHash');
+  // a validly signed confirm card whose recordHash disagrees must throw WITHOUT mutating the local deal
+  const before = w.storeClient.get(deal.id).recordHash;
+  const hash = bodyHash(w.storeClient.get(deal.id));
+  const heroConf = signWallet(w.hero, { dealId: deal.id, bodySha256: hash });
+  const badCard = makeEnvelope(w.hero, 'confirm-card', { dealId: deal.id, bodySha256: hash, heroConf, recordHash: 'f'.repeat(64) }, null, {});
+  assert.throws(() => importConfirmCard(w.storeClient, w.client, badCard), /record hash mismatch/);
+  assert.equal(w.storeClient.get(deal.id).recordHash, before, 'failed importConfirmCard leaves recordHash untouched');
+  console.log('M) makeVerdictCard persists the recomposed recordHash; mismatch in importConfirmCard leaves the local deal untouched');
+}
+
+// Helper: spawn the real stdio MCP server and drive JSON-RPC over pipes.
+async function mcpSession(dataRoot, env = {}) {
+  const mcpBin = fileURLToPath(new URL('../bin/logideal-mcp.js', import.meta.url));
+  const cwd = fileURLToPath(new URL('..', import.meta.url));
+  const childEnv = { ...process.env, LOGIDEAL_NO_BTC: '1', ...env };
+  for (const k of ['LOGIDEAL_TOFU3_ANCHOR_DIR', 'LOGIDEAL_TOFU3_JUDGE_ID', 'LOGIDEAL_TOFU3_JUDGE_PUB']) {
+    if (!(k in env)) delete childEnv[k];
+  }
+  const ch = spawn(process.execPath, [mcpBin, '--data', dataRoot], { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf = ''; const pending = new Map(); let nid = 1;
+  ch.stdout.on('data', (c) => {
+    buf += c; let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (!line.trim()) continue;
+      let msg; try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id !== undefined && pending.has(String(msg.id))) { const r = pending.get(String(msg.id)); pending.delete(String(msg.id)); r(msg); }
+    }
+  });
+  const send = (method, params = {}) => new Promise((res, rej) => {
+    const id = nid++; pending.set(String(id), res);
+    const timer = setTimeout(() => rej(new Error(`MCP timeout on ${method}`)), 15000);
+    const orig = res; pending.set(String(id), (m) => { clearTimeout(timer); orig(m); });
+    ch.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  const call = async (name, args = {}) => {
+    const r = await send('tools/call', { name, arguments: args });
+    return JSON.parse(r.result.content[0].text);
+  };
+  await send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'tofu-int' } });
+  return { call, close: () => { try { ch.kill(); } catch { /* ignore */ } } };
+}
+
+// L) MCP wiring: create_deal honors `tofu` (never silently legacy), settle passes the configured
+//    judge, and logideal_download strips the 32-byte envelope salt.
+{
+  // ---- L1: create + accept + settle through the real MCP stdio server ----
+  const mcpRoot = mkdtempSync(join(root, 'mcp-wire'));
+  const s = await mcpSession(mcpRoot, { LOGIDEAL_TOFU3_JUDGE_DIR: judge.dir });
+  try {
+    const wa = await s.call('logideal_wallet', { action: 'create', name: 'm-alice' });
+    const wb = await s.call('logideal_wallet', { action: 'create', name: 'm-bob' });
+    const money = join(mcpRoot, 'money.bin');
+    writeFileSync(money, plain);
+    // tofu requested without anchor/judge identity -> explicit error, NO legacy deal created
+    const bad = await s.call('logideal_create_deal', { wallet: wa.wallet.walletId, title: 't', filePath: money, faceValue: '1', tofu: true });
+    assert.equal(bad.ok, false, 'MCP create_deal with tofu must not silently create a legacy deal');
+    assert.match(bad.error, /tofu mode requires/);
+    const board = await s.call('logideal_list_deals', {});
+    assert.equal(board.count, 0, 'no silently downgraded deal exists');
+    // proper tofu deal -> tofu marker and pinned judge
+    const created = await s.call('logideal_create_deal', {
+      wallet: wa.wallet.walletId, title: 'mcp tofu', filePath: money, faceValue: '1',
+      tofu: { anchorDir, judgeId: judge.judgeId, judgePub: judge.judgePub, maxAttempts: 2 },
+    });
+    assert.equal(created.ok, true, created.error);
+    assert.equal(created.deal.asset.tofu?.schema, 'logideal-tofu-key@3');
+    assert.equal(created.deal.asset.tofu.judgeId, judge.judgeId);
+    assert.equal(created.deal.asset.tofu.maxAttempts, 2);
+    const id = created.deal.id;
+    const blk = JSON.parse(readFileSync(join(mcpRoot, 'wallets', wa.wallet.walletId, 'tofu', `${id}.json`), 'utf8'));
+    const acc = await s.call('logideal_accept_deal', { id, wallet: wb.wallet.walletId });
+    assert.equal(acc.ok, true, acc.error);
+    const settled = await s.call('logideal_settle', { id, wallet: wa.wallet.walletId, adjudicator: 'manual', outcome: 'release', party: wa.wallet.walletId, reason: 'ok' });
+    assert.equal(settled.ok, true, settled.error);
+    assert.equal(settled.deal.state, 'settled');
+    assert.equal(!!settled.deal.keyRelease?.capsule, true, 'MCP settle passed the judge and got the anchor capsule');
+    assert.equal(anchorState(loadAnchor(anchorDir), blk.anchor.handleId).state, 'released');
+    console.log('L1) MCP create_deal wires tofu (explicit error without anchor/judge, no legacy downgrade) and settle passes the judge');
+  } finally { s.close(); }
+
+  // ---- L2: MCP download returns the exact original bytes for a released tofu deal (no salt) ----
+  const dlRoot = mkdtempSync(join(root, 'mcp-download'));
+  const ca = createWallet(dlRoot, 'dl-alice');
+  const hb = createWallet(dlRoot, 'dl-bob');
+  addPeerFromCard(ca, makePairCard(hb));
+  addPeerFromCard(hb, makePairCard(ca));
+  const sc = new DealStore(ca.dir);
+  const sh = new DealStore(hb.dir);
+  const now = Date.now(); const iso = (ms) => new Date(ms).toISOString();
+  const deal = await postQuest(sc, {
+    client: ca.walletId, title: 'mcp dl tofu', contentBuffer: plain, filename: 'deal.txt',
+    faceValue: '1 图片币', terms: '按约定交付', signer: ca, tofu: true, tofuOpts: { anchorDir, judge },
+    deadlines: normalizeDeadlines({
+      acceptBy: iso(now + 24 * 3600e3), deliverBy: iso(now + 72 * 3600e3),
+      reviewSec: 0, objectionSec: 24 * 3600, deliveryGraceSec: 24 * 3600, autoConfirm: true,
+    }, new Date(now)),
+  });
+  importDealCard(sh, hb, makeDealCard(ca, deal));
+  const fkPub = createDealFileKey(hb, deal.id);
+  acceptQuest(sh, deal.id, hb.walletId, { signer: hb, fileKeyPub: fkPub });
+  importAcceptCard(sc, ca, makeAcceptCard(hb, sh.get(deal.id), { encrypt: true }));
+  importFileCard(sh, hb, makeFileCard(ca, sc.get(deal.id), { encrypt: true }));
+  deliverQuest(sh, deal.id, hb.walletId, { mirrors: [sc] });
+  await settleQuest(sc, deal.id, 'manual', {
+    outcome: 'release', party: ca.walletId, reason: 'ok', tofuJudge: judge,
+    signers: { client: ca, hero: hb }, mirrors: [sh],
+  });
+  importVerdictCard(sh, hb, makeVerdictCard(ca, sc.get(deal.id)));
+  const s2 = await mcpSession(dlRoot, {});
+  try {
+    const dl = await s2.call('logideal_download', { id: deal.id, party: hb.walletId });
+    assert.equal(dl.ok, true, dl.error);
+    const out = Buffer.from(dl.base64 || '', 'base64');
+    assert.equal(out.length, plain.length, 'MCP download length equals original plaintext (32-byte salt stripped)');
+    assert.equal(out.equals(plain), true, 'MCP download returns the exact original bytes');
+    console.log('L2) MCP download strips the 32-byte envelope salt (exact original bytes)');
+  } finally { s2.close(); }
 }
 
 rmSync(root, { recursive: true, force: true });

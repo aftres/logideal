@@ -29,15 +29,15 @@ import {
   createCipheriv, createDecipheriv, createHash, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes,
 } from 'node:crypto';
 import {
-  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createCapsule, capsuleCommit, x25519PublicFromB64, sha256Hex, fileKeyAad } from './filekey.js';
 import { canonicalize } from './canonical.js';
 import {
-  TOFU3_ANCHOR_SCHEMA, TOFU3_TOKEN_TYPE, TOFU3_INSERT_TYPE, TOFU3_DESTROY_TYPE, TOFU3_MAX_ATTEMPTS_LIMIT,
+  TOFU3_ANCHOR_SCHEMA, TOFU3_TOKEN_TYPE, TOFU3_INSERT_TYPE, TOFU3_DESTROY_TYPE, TOFU3_PIN_TYPE, TOFU3_MAX_ATTEMPTS_LIMIT,
   TOFU3_DEFAULT_MAX_ATTEMPTS, TOFU3_RECEIPT_TYPE, publicKeyB64Of, signingKeyOfPem,
-  signCanonical, verifyCanonical, tofu3TokenHash, tofu3ReleaseReceiptPayload, isHex64, isIso,
+  signCanonical, verifyCanonical, tofu3TokenHash, tofu3ReleaseReceiptPayload, tofu3PinPayload, isHex64, isIso,
 } from './tofu3-protocol.js';
 
 const IV_LEN = 12;
@@ -88,6 +88,74 @@ function saveAnchor(anchor) {
   return p;
 }
 
+// ===== cross-process serialization (O_EXCL lock + reload-under-lock) =====
+// anchor.json is a read-modify-write file. Without a cross-process lock two processes that both
+// loaded the same `sealed` snapshot can each open the box and mint two different capsules for
+// the same verdict token (and overwrite each other's attempt counter / seq). Every mutating
+// anchor transition therefore takes an exclusive lock file, RE-READS the persisted state while
+// holding it, and writes back from that fresh state. A lock left behind by a crashed process is
+// broken only if its pid is dead or it is older than LOCK_STALE_MS.
+const LOCK_WAIT_MS = 8000;
+const LOCK_STALE_MS = 15000;
+const lockPathOf = (dir) => join(dir, 'anchor.lock');
+
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* ignore */ }
+}
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+function acquireAnchorLock(dir) {
+  mkdirSync(dir, { recursive: true });
+  const lp = lockPathOf(dir);
+  const token = `${process.pid}.${randomBytes(8).toString('hex')}`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lp, 'wx', 0o600); // O_CREAT | O_EXCL: exactly one process wins
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, token, at: Date.now() })); } finally { closeSync(fd); }
+      return { path: lp, token };
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+    }
+    try {
+      const st = statSync(lp);
+      let stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
+      if (!stale) {
+        try {
+          const body = JSON.parse(readFileSync(lp, 'utf8'));
+          if (Number.isInteger(body?.pid) && !pidAlive(body.pid)) stale = true;
+        } catch { stale = Date.now() - st.mtimeMs > 1000; }
+      }
+      if (stale) { try { unlinkSync(lp); } catch { /* another waiter won */ } continue; }
+    } catch { continue; } // lock vanished between EEXIST and stat: retry immediately
+    if (Date.now() > deadline) throw new Error('tofu3 anchor is busy: lock held by another process');
+    sleepSync(4 + Math.floor(Math.random() * 8));
+  }
+}
+
+function releaseAnchorLock(lock) {
+  try {
+    if (!lock?.path) return;
+    const body = JSON.parse(readFileSync(lock.path, 'utf8'));
+    if (body?.token === lock.token) unlinkSync(lock.path);
+  } catch { /* lock already gone */ }
+}
+
+function withAnchorLock(anchor, fn) {
+  const lock = acquireAnchorLock(anchor.dir);
+  try {
+    // Reload under the lock: a stale in-memory snapshot must never be written back.
+    const fresh = loadAnchor(anchor.dir);
+    anchor.record = fresh.record;
+    anchor.signer = fresh.signer;
+    return fn();
+  } finally {
+    releaseAnchorLock(lock);
+  }
+}
+
 function publicRecord(anchor) {
   const r = anchor.record;
   return { v: r.v, schema: r.schema, anchorId: r.anchorId, edPublicB64: r.edPublicB64, createdAt: r.createdAt };
@@ -135,20 +203,38 @@ export function anchorPublicInfo(anchor) {
   return { v: 3, protocol: TOFU3_ANCHOR_SCHEMA, ...publicRecord(anchor), handleCount: Object.keys(anchor.record.handles || {}).length };
 }
 
-/** Pin the anchor identity + location in the wallet root (tofu-anchor.json). */
-export function writeAnchorPin(root, { anchorDir, anchorId, edPublicB64 }) {
+/**
+ * Pin the anchor identity + location in the wallet root (tofu-anchor.json).
+ * The pin is SIGNED by the anchor's Ed25519 key over {v, type, anchorDir, anchorId, edPublicB64,
+ * at}; readAnchorPin() verifies that signature, so editing the pin in the wallet directory
+ * (swapping anchorDir / anchorId / edPublicB64) yields an invalid pin that fails closed.
+ */
+export function writeAnchorPin(root, { anchorDir, anchorId, edPublicB64 }, anchor = null) {
+  if (!anchor || !anchor.signer || !anchor.signer.privateKey) {
+    throw new Error('writeAnchorPin requires the anchor signer (anchor-signed pin)');
+  }
   const abs = resolve(String(anchorDir));
-  const pin = { v: 3, anchorDir: abs, anchorId, edPublicB64 };
+  if (anchorId !== anchor.record.anchorId || edPublicB64 !== anchor.record.edPublicB64) {
+    throw new Error('writeAnchorPin: pin identity does not match the signing anchor');
+  }
+  const payload = tofu3PinPayload({ anchorDir: abs, anchorId, edPublicB64, at: nowIso() });
+  const sig = signCanonical(anchor.signer.privateKey, payload);
+  const pin = { ...payload, sig };
   writeDurable(join(root, 'tofu-anchor.json'), JSON.stringify(pin, null, 2), 0o600);
   return pin;
 }
 
+/** Read + verify the anchor-signed pin. A tampered / unsigned pin returns null (fail closed). */
 export function readAnchorPin(root) {
   const p = join(root, 'tofu-anchor.json');
   if (!existsSync(p)) return null;
   try {
     const pin = JSON.parse(readFileSync(p, 'utf8'));
-    if (!pin || pin.v !== 3 || typeof pin.anchorDir !== 'string' || !pin.anchorId) return null;
+    if (!pin || pin.v !== 3 || pin.type !== TOFU3_PIN_TYPE || typeof pin.anchorDir !== 'string'
+      || typeof pin.anchorId !== 'string' || !pin.anchorId || typeof pin.edPublicB64 !== 'string'
+      || typeof pin.sig !== 'string' || !isIso(pin.at)) return null;
+    const payload = tofu3PinPayload({ anchorDir: pin.anchorDir, anchorId: pin.anchorId, edPublicB64: pin.edPublicB64, at: pin.at });
+    if (!verifyCanonical(pin.edPublicB64, payload, pin.sig)) return null;
     return pin;
   } catch { return null; }
 }
@@ -159,7 +245,11 @@ function boxAad(h) {
 
 function boxKey(anchor, h) {
   const rootKey = Buffer.from(anchor.record.rootKeyB64, 'base64');
-  return Buffer.from(hkdfSync('sha256', rootKey, Buffer.from(h.boxNonce, 'utf8'), Buffer.from(`${BOX_DOMAIN}/key|${h.handleId}|${h.dealId}|${h.policyHash}`, 'utf8'), 32));
+  try {
+    return Buffer.from(hkdfSync('sha256', rootKey, Buffer.from(h.boxNonce, 'utf8'), Buffer.from(`${BOX_DOMAIN}/key|${h.handleId}|${h.dealId}|${h.policyHash}`, 'utf8'), 32));
+  } finally {
+    rootKey.fill(0); // do not leave the decoded noise root lying around in memory
+  }
 }
 
 function sealBox(anchor, h, keyBuf) {
@@ -217,6 +307,7 @@ function shatterHandle(h, reason) {
  * Returns the opaque box that the wallet stores inside its single tofu block.
  */
 export function anchorSeal(anchor, { dealId, key, keyCommit, ciphertextSha256, envelopeSha256, judgeId, judgePub, clientId, clientPub, maxAttempts }) {
+  return withAnchorLock(anchor, () => {
   if (typeof dealId !== 'string' || !dealId) throw new Error('anchorSeal requires dealId');
   const keyBuf = Buffer.from(key);
   if (keyBuf.length !== 32) throw new Error('anchorSeal key must be 32 bytes');
@@ -245,6 +336,7 @@ export function anchorSeal(anchor, { dealId, key, keyCommit, ciphertextSha256, e
   handles[handleId] = h;
   saveAnchor(anchor);
   return { anchorId: anchor.record.anchorId, handleId, policyHash, box, maxAttempts: ma };
+  });
 }
 
 /** Validate a verdict token against this handle's pinned policy (no state change). */
@@ -272,6 +364,7 @@ export function checkVerdictTokenForHandle(h, token) {
  * can an invalid token count as an attempt (a keyless stranger can never burn the deal).
  */
 export function anchorInsert(anchor, { handleId, box, token, requester }) {
+  return withAnchorLock(anchor, () => {
   const handles = anchor.record.handles || {};
   const h = ownGet(handles, handleId);
   if (!h) return { ok: false, code: 'unknown-handle', state: null };
@@ -279,11 +372,13 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
   const finish = (res) => { saveAnchor(anchor); return res; };
 
   if (h.state === 'shattered') {
-    return { ok: false, state: 'shattered', code: 'shattered', shatterReason: h.shatterReason, attempts: h.attempts, maxAttempts: h.maxAttempts };
+    return { ok: false, state: 'shattered', code: 'shattered', shatterReason: h.shatterReason, attempts: h.attempts, maxAttempts: h.maxAttempts, seq: h.seq };
   }
 
   // --- requester authentication (party signature; failures never count) ---
   let requesterOk = false;
+  let seqOk = false;
+  let seqSeen = null;
   try {
     const rp = requester && requester.payload;
     let expectTokenHash = 'invalid-token';
@@ -291,10 +386,18 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
     requesterOk = isPlainObj(rp) && rp.v === 3 && rp.type === TOFU3_INSERT_TYPE
       && rp.dealId === h.dealId && rp.handleId === handleId && isIso(rp.at)
       && rp.tokenHash === expectTokenHash // the envelope is bound to THIS token (no bearer capability)
+      && Number.isInteger(rp.seq)
       && verifyCanonical(h.clientPub, rp, requester.sig);
+    if (requesterOk) { seqSeen = rp.seq; seqOk = rp.seq === h.seq; }
   } catch { requesterOk = false; }
   if (!requesterOk) {
-    return { ok: false, state: h.state, code: 'unauthenticated', attempts: h.attempts, maxAttempts: h.maxAttempts };
+    return { ok: false, state: h.state, code: 'unauthenticated', attempts: h.attempts, maxAttempts: h.maxAttempts, seq: h.seq };
+  }
+  if (!seqOk) {
+    // A properly signed requester envelope from a stale state (e.g. seq=1 after the handle moved
+    // to seq=2) is refused without counting an attempt. The current seq is returned so the honest
+    // client can re-sign and retry; a replay of the same verdict then hits the idempotent branch.
+    return { ok: false, state: h.state, code: 'stale-seq', attempts: h.attempts, maxAttempts: h.maxAttempts, seq: h.seq, seenSeq: seqSeen };
   }
 
   const chk = checkVerdictTokenForHandle(h, token);
@@ -305,10 +408,10 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
       return {
         ok: true, replay: true, state: 'released', capsule: h.capsule, capsuleCommit: h.capsuleCommit,
         verdictHash: h.verdictHash, receipt: h.releaseReceipt, payee: h.releasePayee, recordHash: h.releaseRecordHash,
-        keyCommit: h.keyCommit, ciphertextSha256: h.ciphertextSha256, outcome: 'release',
+        keyCommit: h.keyCommit, ciphertextSha256: h.ciphertextSha256, outcome: 'release', seq: h.seq,
       };
     }
-    return { ok: false, state: 'released', code: 'already-released', attempts: h.attempts, maxAttempts: h.maxAttempts };
+    return { ok: false, state: 'released', code: 'already-released', attempts: h.attempts, maxAttempts: h.maxAttempts, seq: h.seq };
   }
 
   // --- sealed ---
@@ -316,16 +419,16 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
     h.attempts += 1;
     if (h.attempts >= h.maxAttempts) {
       shatterHandle(h, 'attempts-exhausted');
-      return finish({ ok: false, state: 'shattered', code: 'attempts-exhausted', error: chk.error, attempts: h.attempts, maxAttempts: h.maxAttempts });
+      return finish({ ok: false, state: 'shattered', code: 'attempts-exhausted', error: chk.error, attempts: h.attempts, maxAttempts: h.maxAttempts, seq: h.seq });
     }
-    return finish({ ok: false, state: 'sealed', code: 'invalid-insertion', error: chk.error, attempts: h.attempts, maxAttempts: h.maxAttempts });
+    return finish({ ok: false, state: 'sealed', code: 'invalid-insertion', error: chk.error, attempts: h.attempts, maxAttempts: h.maxAttempts, seq: h.seq });
   }
 
   const p = chk.payload;
   if (p.outcome === 'refund') {
     h.verdictHash = chk.verdictHash;
     shatterHandle(h, 'refund-verdict');
-    return finish({ ok: true, state: 'shattered', outcome: 'refund', refund: true, verdictHash: chk.verdictHash, code: 'refund-verdict' });
+    return finish({ ok: true, state: 'shattered', outcome: 'refund', refund: true, verdictHash: chk.verdictHash, code: 'refund-verdict', seq: h.seq });
   }
 
   // release: unseal K inside the anchor, build the one capsule for the verdict payee, zeroize K
@@ -357,12 +460,14 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
     return finish({
       ok: true, state: 'released', capsule, capsuleCommit: cc, verdictHash: chk.verdictHash, receipt,
       payee: p.payee, recordHash: p.recordHash, keyCommit: h.keyCommit, ciphertextSha256: h.ciphertextSha256, outcome: 'release',
+      seq: h.seq,
     });
   } catch (e) {
     if (K) K.fill(0);
     shatterHandle(h, 'unseal-failed');
-    return finish({ ok: false, state: 'shattered', code: 'unseal-failed', error: String(e?.message || e) });
+    return finish({ ok: false, state: 'shattered', code: 'unseal-failed', error: String(e?.message || e), seq: h.seq });
   }
+  });
 }
 
 /**
@@ -374,6 +479,7 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
  * or pending entry that merely names somebody else's handleId — is refused with no state change.
  */
 export function anchorDestroy(anchor, handleId, reason = 'shatter', auth = null) {
+  return withAnchorLock(anchor, () => {
   const h = ownGet(anchor.record.handles || {}, handleId);
   if (!h) return { ok: false, code: 'unknown-handle' };
   // --- authorization: signed by the handle's own client key, bound to THIS handle ---
@@ -400,6 +506,7 @@ export function anchorDestroy(anchor, handleId, reason = 'shatter', auth = null)
   shatterHandle(h, `local-touch:${String(payload.reason).slice(0, 120)}`);
   saveAnchor(anchor);
   return { ok: true, state: 'shattered' };
+  });
 }
 
 /** Public view of a handle (no secrets: no capsule, no key material). */
@@ -408,7 +515,7 @@ export function anchorState(anchor, handleId) {
   if (!h) return null;
   return {
     handleId: h.handleId, dealId: h.dealId, state: h.state, attempts: h.attempts, maxAttempts: h.maxAttempts,
-    keyCommit: h.keyCommit, policyHash: h.policyHash, judgeId: h.judgeId, clientId: h.clientId,
+    seq: h.seq, keyCommit: h.keyCommit, policyHash: h.policyHash, judgeId: h.judgeId, clientId: h.clientId,
     verdictHash: h.verdictHash, capsuleCommit: h.capsuleCommit, releasedAt: h.releasedAt,
     shatteredAt: h.shatteredAt, shatterReason: h.shatterReason, createdAt: h.createdAt,
   };

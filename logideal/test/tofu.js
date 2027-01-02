@@ -15,12 +15,14 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createAnchor, loadAnchor, anchorState, anchorInsert, anchorDestroy, anchorSeal, readAnchorPin, createJudge,
+  createAnchor, loadAnchor, anchorState, anchorInsert, anchorDestroy, anchorSeal, readAnchorPin, writeAnchorPin, createJudge,
   tofuSeal, tofuRefund, tofuInsert, tofuGuard, tofuShatter, tofuOpenRecipient, tofuState,
   flushTofuAnchorQueue, findTofuRecord, TOFU_SCHEMA, judgeSignVerdict, verifyVerdictToken,
   createWallet, escrow,
 } from '../src/index.js';
 import { generateX25519Pair, fileKeyAad, sha256Hex, openCapsule } from '../src/filekey.js';
+import { signCanonical as signProto, tofu3PinPayload, signingKeyOfPem, tofu3TokenHash, TOFU3_INSERT_TYPE } from '../src/tofu3-protocol.js';
+import { spawn } from 'node:child_process';
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const base = mkdtempSync(join(tmpdir(), 'logideal-tofu3-unit-'));
@@ -59,6 +61,14 @@ function badToken(id, asset) {
     payee: 'hero-wallet', recipientPub: heroFileKey.publicB64, recordHash: 'c'.repeat(64),
   });
 }
+// A pin signed by the given anchor's own key (what writeAnchorPin produces).
+function signedPin(anchorObj, dirOverride = anchorObj.dir) {
+  const payload = tofu3PinPayload({
+    anchorDir: dirOverride, anchorId: anchorObj.record.anchorId,
+    edPublicB64: anchorObj.record.edPublicB64, at: new Date().toISOString(),
+  });
+  return { ...payload, sig: signProto(anchorObj.signer.privateKey, payload) };
+}
 
 // ===== 1. whole-block seal hygiene =====
 {
@@ -92,17 +102,18 @@ function badToken(id, asset) {
   }
   const pin = readAnchorPin(root);
   assert.equal(pin.anchorId, anchor.record.anchorId); assert.equal(pin.anchorDir, anchorDir);
+  assert.equal(pin.type, 'tofu3-anchor-pin'); assert.equal(typeof pin.sig, 'string', 'pin carries the anchor signature');
   // a legacy asset (no tofu marker, no record) passes the guard untouched
   assert.doesNotThrow(() => tofuGuard(root, { kind: 'file', sha256: 'f'.repeat(64), keyRef: 'x' }, 'escrow.verify'));
   console.log('1) whole-block seal hygiene: one opaque block, no split shares, no K/plaintext/rootKey in wallet dir');
 }
 
-// ===== 2. touch = shatter on every non-verdict escrow path (+ anchor slot destroy) =====
+// ===== 2. touch = shatter on every non-verdict KEY-USING escrow path (+ anchor slot destroy) =====
 {
   const cases = [
-    ['escrow.verify', (a) => escrow.verify(root, a)],
     ['escrow.decryptToBuffer', (a) => escrow.decryptToBuffer(root, a)],
     ['escrow.exportKey', (a) => escrow.exportKey(root, a)],
+    ['escrow.releaseTo', (a) => escrow.releaseTo(root, a, join(base, 'rel-out'))],
     ['escrow.exportRawKey', (a) => { throw new Error('skip'); }],
     ['tofuGuard(verdict-release)', (a) => tofuGuard(root, a, 'verdict-release')],
   ];
@@ -124,7 +135,22 @@ function badToken(id, asset) {
     assert.equal(st.attempts, 0, 'touch shatter does not consume attempts');
     assert.throws(() => tofuGuard(root, asset, 'escrow.verify'), /shattered/, 'fail-closed afterwards');
   }
-  console.log('2) every non-verdict path (incl. tofuGuard context "verdict-release") shatters at once; anchor slot destroyed');
+  console.log('2) every non-verdict key-using path (incl. tofuGuard context "verdict-release") shatters at once; anchor slot destroyed');
+  // 2b) escrow.verify is READ-ONLY: it never touches the key and never shatters escrowed funds
+  const idv = nextId();
+  const { asset: av } = sealDeal(idv);
+  const recv = readBlock(idv);
+  const vr = escrow.verify(root, av);
+  assert.equal(vr.found, true); assert.equal(vr.tofu?.mode, 'ciphertext-commitment-only');
+  assert.equal(vr.tofu?.state, 'sealed'); assert.equal(typeof vr.file, 'string');
+  assert.equal(existsSync(blockPath(idv)), true, 'verify keeps the tofu block');
+  assert.equal(existsSync(join(root, 'escrow', av.ref)), true, 'verify keeps the ciphertext');
+  assert.equal(anchorState(loadAnchor(anchorDir), recv.anchor.handleId).state, 'sealed', 'verify never shatters the anchor slot');
+  assert.equal(existsSync(join(root, 'tofu', `${idv}.shattered.json`)), false, 'no shatter marker from verify');
+  // ... and the key-using path on the very same deal still shatters at once
+  assert.throws(() => escrow.decryptToBuffer(root, av), /shattered/);
+  assert.equal(existsSync(blockPath(idv)), false);
+  console.log('2b) escrow.verify is read-only (ciphertext commitment only, no shatter); key-using paths still shatter');
 }
 
 // ===== 3. stripped asset.tofu still resolved by registry; 1-bit box tamper -> unseal-failed =====
@@ -282,7 +308,7 @@ function badToken(id, asset) {
   const h2 = JSON.parse(backup2.toString('utf8')).anchor.handleId;
   // stale sealed block + guard touch: local block self-shatters, anchor stays released (destroy ignored)
   writeFileSync(blockPath(id2), backup2);
-  assert.throws(() => escrow.verify(root, a2), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, a2), /shattered/);
   assert.equal(anchorState(loadAnchor(anchorDir), h2).state, 'released');
   assert.equal(anchorState(loadAnchor(anchorDir), h2).capsuleCommit !== null, true);
   // ... and a replay of the same verdict against the stale block BEFORE any touch would return the same capsule
@@ -296,29 +322,29 @@ function badToken(id, asset) {
   console.log('8) rollback of wallet block cannot reset anchor attempts or un-release; replays return the same capsule');
 }
 
-// ===== 9. copied wallet dir without the anchor cannot release; rogue anchor pin rejected =====
+// ===== 9. copied wallet dir without the anchor cannot release; rogue/tampered anchor pin rejected =====
 {
   const id = nextId(); const { asset } = sealDeal(id);
   const copy = join(base, 'client-copy');
   cpSync(root, copy, { recursive: true });
   const pin = JSON.parse(readFileSync(join(copy, 'tofu-anchor.json'), 'utf8'));
-  pin.anchorDir = join(base, 'no-such-anchor');
+  pin.anchorDir = join(base, 'no-such-anchor'); // edited WITHOUT the anchor signature
   writeFileSync(join(copy, 'tofu-anchor.json'), JSON.stringify(pin));
-  assert.throws(() => tofuInsert(copy, asset, releaseToken(id, asset)), /anchor not found/);
+  assert.throws(() => tofuInsert(copy, asset, releaseToken(id, asset)), /pin is invalid or unsigned/);
   assert.throws(() => escrow.decryptToBuffer(copy, asset), /shattered/); // copy self-shatters locally; cannot reach the real anchor
   // originals are intact and still releasable
   const rec = readBlock(id);
   assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).state, 'sealed');
   assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).attempts, 0);
   assert.equal(tofuInsert(root, asset, releaseToken(id, asset)).ok, true);
-  // rogue anchor pin: copied wallet with pin pointing at a different (attacker-made) anchor -> mismatch
+  // rogue anchor pin: a pin properly signed by a DIFFERENT anchor -> identity mismatch against the block
   const id2 = nextId(); const { asset: a2 } = sealDeal(id2);
   const otherAnchor = createAnchor(join(base, 'anchor-2'));
   const copy2 = join(base, 'client-copy-2');
   cpSync(root, copy2, { recursive: true });
-  writeFileSync(join(copy2, 'tofu-anchor.json'), JSON.stringify({ v: 3, anchorDir: otherAnchor.dir, anchorId: otherAnchor.record.anchorId, edPublicB64: otherAnchor.record.edPublicB64 }));
+  writeFileSync(join(copy2, 'tofu-anchor.json'), JSON.stringify(signedPin(otherAnchor)));
   assert.throws(() => tofuInsert(copy2, a2, releaseToken(id2, a2)), /anchor identity mismatch/);
-  console.log('9) copied wallet dir without the anchor cannot release; rogue anchor pin is rejected by identity');
+  console.log('9) copied wallet dir without the anchor cannot release; tampered pin rejected; signed rogue anchor pin rejected by identity');
 }
 
 // ===== 10. forged released block fails anchor-receipt verification -> forged-released-state shatter =====
@@ -332,7 +358,7 @@ function badToken(id, asset) {
     sig: Buffer.alloc(64, 7).toString('base64'),
   };
   writeBlock(id, rec);
-  assert.throws(() => escrow.verify(root, asset), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, asset), /shattered/);
   assert.match(markerOf(id).reason, /forged-released-state/);
   assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).state, 'shattered');
   // 10b: deleting the pin must NOT make a self-signed released block pass (no fallback key)
@@ -349,7 +375,7 @@ function badToken(id, asset) {
     const rp = { v: 3, type: 'tofu3-release-receipt', anchorId: rogueAnchor.record.anchorId, dealId: idb, handleId: rb.anchor.handleId, verdictHash: rb.verdictHash, capsuleCommit: rb.capsuleCommit, payee: rb.payee, recordHash: rb.recordHash, releasedAt: new Date().toISOString() };
     rb.releaseReceipt = { payload: rp, sig: (await import('../src/tofu3-protocol.js')).signCanonical(rogueAnchor.signer.privateKey, rp) };
     writeBlock(idb, rb);
-    assert.throws(() => escrow.verify(root, ab), /shattered/, 'released proof without the pin must fail closed');
+    assert.throws(() => escrow.decryptToBuffer(root, ab), /shattered/, 'released proof without the pin must fail closed');
     assert.match(markerOf(idb).reason, /forged-released-state/);
     writeFileSync(pinPath, savedPin);
     flushTofuAnchorQueue(root); // drop the queued notice for the orphaned/unknown handle
@@ -382,10 +408,11 @@ function badToken(id, asset) {
   const rec = readBlock(id);
   const pinPath = join(root, 'tofu-anchor.json');
   const goodPin = readFileSync(pinPath, 'utf8');
-  const badPin = { ...JSON.parse(goodPin), anchorDir: join(base, 'anchor-offline') };
+  // validly signed pin pointing at an anchor directory that is temporarily unreachable
+  const badPin = signedPin(loadAnchor(anchorDir), join(base, 'anchor-offline'));
   writeFileSync(pinPath, JSON.stringify(badPin));
   // anchor unreachable: guard still shatters locally and queues the anchor destroy
-  assert.throws(() => escrow.verify(root, asset), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, asset), /shattered/);
   assert.equal(existsSync(blockPath(id)), false);
   assert.equal(existsSync(join(root, 'tofu', 'anchor-pending', `${id}.json`)), true);
   assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).state, 'sealed', 'anchor still sealed while unreachable');
@@ -511,11 +538,11 @@ function badToken(id, asset) {
   assert.equal(existsSync(blockPath(idB)), true, 'B block survives');
   assert.equal(anchorState(loadAnchor(anchorDir), recB.anchor.handleId).state, 'sealed');
   // (c) B's own asset still shatters B (and only B)
-  assert.throws(() => escrow.verify(root, aB), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, aB), /shattered/);
   assert.equal(anchorState(loadAnchor(anchorDir), recB.anchor.handleId).state, 'shattered');
   assert.equal(existsSync(blockPath(idA)), true, 'A survives B\'s shatter');
   // (d) A's genuine asset still shatters A
-  assert.throws(() => escrow.verify(root, aA), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, aA), /shattered/);
   assert.equal(existsSync(blockPath(idA)), false);
   console.log('16) strict guard ownership: a repointed ref resolves nothing and never shatters/burns an innocent deal');
 }
@@ -537,7 +564,7 @@ function badToken(id, asset) {
     state: 'sealed', seq: 1,
   };
   writeFileSync(join(root, 'tofu', 'planted_evil_1.json'), JSON.stringify(planted));
-  assert.throws(() => escrow.verify(root, { tofu: { schema: TOFU_SCHEMA, dealId: 'planted_evil_1' } }), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, { tofu: { schema: TOFU_SCHEMA, dealId: 'planted_evil_1' } }), /shattered/);
   assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'sealed', 'planted block cannot destroy B\'s anchor handle');
   assert.equal(existsSync(blockPath(idB)), true, 'B block intact');
   // poisoned pending entry: flush must refuse it (signed request names the wrong deal/keyCommit)
@@ -562,11 +589,138 @@ function badToken(id, asset) {
   assert.equal(anchorDestroy(loadAnchor(anchorDir), handleB, 'forged', forgedAuth).code, 'unauthenticated');
   assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'sealed');
   // the genuine path still destroys: touching B with its real asset signs with B's sealed client key
-  assert.throws(() => escrow.verify(root, aB), /shattered/);
+  assert.throws(() => escrow.decryptToBuffer(root, aB), /shattered/);
   assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'shattered');
   rmSync(join(root, 'tofu', 'planted_evil_1.json'), { force: true });
   rmSync(join(root, 'tofu', 'planted_evil_1.shattered.json'), { force: true });
   console.log('17) anchor destroy requires the sealed client signature bound to (anchorId, handleId, dealId, keyCommit): poisoned registry/pending entries destroy nothing');
+}
+
+// ===== 18. anchor-signed pin: tampered/foreign pin fails closed; no redirection to a fake anchor =====
+{
+  // writeAnchorPin refuses an identity that does not match the signing anchor
+  assert.throws(() => writeAnchorPin(root, { anchorDir, anchorId: 'a3_0000000000000000', edPublicB64: anchor.record.edPublicB64 }, loadAnchor(anchorDir)), /does not match the signing anchor/);
+  const id = nextId(); const { asset } = sealDeal(id);
+  const pinPath = join(root, 'tofu-anchor.json');
+  const good = readFileSync(pinPath, 'utf8');
+  // a pin edited without re-signing is invalid -> tofuInsert refuses before touching the anchor
+  const tampered = JSON.parse(good); tampered.edPublicB64 = rogueJudge.judgePub;
+  writeFileSync(pinPath, JSON.stringify(tampered));
+  assert.equal(readAnchorPin(root), null, 'tampered pin fails signature verification');
+  assert.throws(() => tofuInsert(root, asset, releaseToken(id, asset)), /pin is invalid or unsigned/);
+  assert.equal(existsSync(blockPath(id)), true, 'tampered pin did not shatter the deal block');
+  const rec = readBlock(id);
+  assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).state, 'sealed');
+  writeFileSync(pinPath, good);
+  assert.equal(tofuInsert(root, asset, releaseToken(id, asset)).ok, true, 'restoring the signed pin lets the honest verdict through');
+  // a whole rogue pin signed by a different anchor is rejected by identity against the block
+  const id2 = nextId(); const { asset: a2 } = sealDeal(id2);
+  const rogueAnchor = createAnchor(join(base, 'rogue-anchor-18'));
+  writeFileSync(pinPath, JSON.stringify(signedPin(rogueAnchor)));
+  assert.throws(() => tofuInsert(root, a2, releaseToken(id2, a2)), /anchor identity mismatch/);
+  writeFileSync(pinPath, good);
+  console.log('18) anchor-signed pin: tampered/unsigned pin rejected fail-closed; signed foreign-anchor pin rejected by identity');
+}
+
+// ===== 19. requester.seq is enforced: stale seq refused without counting; current seq replays =====
+{
+  const id = nextId(); const { asset } = sealDeal(id, { maxAttempts: 3 });
+  const rec = readBlock(id);
+  const cs = signingKeyOfPem(readFileSync(join(root, 'id.key'), 'utf8'));
+  const tok = releaseToken(id, asset);
+  const mk = (seq) => {
+    const rp = { v: 3, type: TOFU3_INSERT_TYPE, dealId: id, handleId: rec.anchor.handleId, seq, tokenHash: tofu3TokenHash(tok), at: new Date().toISOString() };
+    return { payload: rp, sig: signProto(cs.privateKey, rp) };
+  };
+  const r = anchorInsert(loadAnchor(anchorDir), { handleId: rec.anchor.handleId, box: rec.box, token: tok, requester: mk(999) });
+  assert.equal(r.ok, false); assert.equal(r.code, 'stale-seq'); assert.equal(r.state, 'sealed'); assert.equal(r.seq, 1);
+  assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).attempts, 0, 'stale-seq never counts');
+  // a requester envelope without an integer seq is not authenticated
+  const noSeq = mk(1); delete noSeq.payload.seq; noSeq.sig = signProto(cs.privateKey, noSeq.payload);
+  const r2 = anchorInsert(loadAnchor(anchorDir), { handleId: rec.anchor.handleId, box: rec.box, token: tok, requester: noSeq });
+  assert.equal(r2.code, 'unauthenticated');
+  // the genuine seq=1 insert works and moves the handle to seq=2
+  const ok1 = tofuInsert(root, asset, tok);
+  assert.equal(ok1.ok, true);
+  assert.equal(anchorState(loadAnchor(anchorDir), rec.anchor.handleId).seq, 2);
+  // a stale-seq envelope is refused; the current seq replays the same capsule
+  const r3 = anchorInsert(loadAnchor(anchorDir), { handleId: rec.anchor.handleId, box: rec.box, token: tok, requester: mk(1) });
+  assert.equal(r3.code, 'stale-seq'); assert.equal(r3.state, 'released'); assert.equal(r3.seq, 2);
+  console.log('19) requester.seq enforced: stale/missing seq refused without counting; current seq replays the same capsule');
+}
+
+// ===== 20. cross-process race: O_EXCL lock + reload-under-lock -> one capsule, no lost attempts =====
+{
+  const { fileURLToPath } = await import('node:url');
+  const worker = fileURLToPath(new URL('../tools/tofu-race-worker.mjs', import.meta.url));
+  const run = (rootDir, dealId, tokenFile, startAt) => new Promise((res, rej) => {
+    const ch = spawn(process.execPath, [worker, rootDir, anchorDir, dealId, String(startAt), tokenFile], { cwd: process.cwd() });
+    let out = ''; let err = '';
+    ch.stdout.on('data', (c) => { out += c; });
+    ch.stderr.on('data', (c) => { err += c; });
+    ch.on('close', (code) => { if (code !== 0) rej(new Error(`worker exit ${code}: ${err}`)); else res(JSON.parse(out)); });
+  });
+  // 20a) two processes insert the SAME release token at once -> one capsule (the loser replays it)
+  const idR = nextId(); const { asset: aR } = sealDeal(idR, { maxAttempts: 3 });
+  const recR = readBlock(idR);
+  const tokFile = join(base, 'race-release.json');
+  writeFileSync(tokFile, JSON.stringify(releaseToken(idR, aR)));
+  const t1 = Date.now() + 500;
+  const [ra, rb] = await Promise.all([run(root, idR, tokFile, t1), run(root, idR, tokFile, t1)]);
+  assert.equal(ra.ok, true); assert.equal(rb.ok, true);
+  assert.equal(ra.capsuleCommit !== null, true); assert.equal(ra.capsuleCommit, rb.capsuleCommit, 'both processes see the SAME capsule');
+  assert.equal([ra, rb].filter((x) => x.replay).length, 1, 'exactly one process minted, the other replayed');
+  const stR = anchorState(loadAnchor(anchorDir), recR.anchor.handleId);
+  assert.equal(stR.state, 'released'); assert.equal(stR.seq, 2); assert.equal(stR.attempts, 0);
+  // 20b) two processes send invalid tokens at maxAttempts=2 -> both attempts counted (no lost update)
+  const idB = nextId(); const { asset: aB } = sealDeal(idB, { maxAttempts: 2 });
+  const recB = readBlock(idB);
+  const badFile = join(base, 'race-bad.json');
+  writeFileSync(badFile, JSON.stringify(badToken(idB, aB)));
+  const t2 = Date.now() + 500;
+  const [xa, xb] = await Promise.all([run(root, idB, badFile, t2), run(root, idB, badFile, t2)]);
+  const stB = anchorState(loadAnchor(anchorDir), recB.anchor.handleId);
+  assert.equal(stB.state, 'shattered'); assert.equal(stB.attempts, 2, 'both increments landed');
+  assert.equal([xa.attempts, xb.attempts].sort().join(','), '1,2', 'serialized: first sees 1, second sees 2');
+  console.log('20) cross-process race: same verdict -> ONE capsule (other replays); concurrent invalid inserts -> both counted (shattered at maxAttempts=2)');
+}
+
+// ===== 21. registry fan-out protection + planted keyRef never bypasses the guard =====
+{
+  const idV = nextId(); const { asset: av } = sealDeal(idV);
+  const recV = readBlock(idV);
+  const victimCt = join(root, 'escrow', av.ref);
+  const ctBytes = readFileSync(victimCt);
+  const plantedId = nextId();
+  const planted = {
+    v: 3, schema: TOFU_SCHEMA, dealId: plantedId, ref: av.ref, keyCommit: '1'.repeat(64),
+    ciphertextSha256: sha(ctBytes), envelopeSha256: '2'.repeat(64),
+    anchor: { anchorId: anchor.record.anchorId, handleId: 'h3_' + 'ef'.repeat(12), edPublicB64: anchor.record.edPublicB64 },
+    policy: { judgeId: judge.judgeId, judgePub: judge.judgePub, clientId: 'x', clientPub: 'y', maxAttempts: 3 },
+    policyHash: '3'.repeat(64), box: { iv: 'AAAA', tag: 'AAAA', ct: 'AAAA' }, state: 'sealed', seq: 1, attempts: 0,
+  };
+  writeFileSync(blockPath(plantedId), JSON.stringify(planted));
+  const plantedAsset = { kind: 'file', name: 'x', sha256: '4'.repeat(64), ref: av.ref, keyCommit: planted.keyCommit, ciphertextSha256: planted.ciphertextSha256, tofu: { schema: TOFU_SCHEMA, dealId: plantedId } };
+  assert.throws(() => escrow.decryptToBuffer(root, plantedAsset), /shattered/);
+  assert.equal(existsSync(victimCt), true, 'shattering a planted block must NOT fan out to the victim ciphertext');
+  assert.equal(existsSync(blockPath(idV)), true, 'victim block intact');
+  assert.equal(anchorState(loadAnchor(anchorDir), recV.anchor.handleId).state, 'sealed', 'victim anchor handle intact');
+  // burn() with an asset that only names the ref must not delete a tofu-owned ciphertext either
+  const burned = escrow.burn(root, { ref: av.ref });
+  assert.equal(burned.burned, false); assert.equal(existsSync(victimCt), true);
+  // the genuine victim asset still shatters only itself (unique owner -> ciphertext removed)
+  assert.throws(() => escrow.decryptToBuffer(root, av), /shattered/);
+  assert.equal(existsSync(victimCt), false); assert.equal(existsSync(blockPath(idV)), false);
+  rmSync(blockPath(plantedId), { force: true }); rmSync(join(root, 'tofu', `${plantedId}.shattered.json`), { force: true });
+  // keyRef bypass: a planted keyRef (no matching local key) never disarms the guard
+  const idK = nextId(); const { asset: aK } = sealDeal(idK);
+  rmSync(blockPath(idK)); // no local block, no marker
+  assert.throws(() => tofuGuard(root, { ...aK, keyRef: 'planted.key' }, 'probe'), /no local tofu record/);
+  mkdirSync(join(root, 'keys'), { recursive: true });
+  writeFileSync(join(root, 'keys', 'planted.key'), Buffer.from('garbage-key-file'));
+  assert.throws(() => tofuGuard(root, { ...aK, keyRef: 'planted.key' }, 'probe'), /no local tofu record/);
+  assert.throws(() => escrow.decryptToBuffer(root, { ...aK, keyRef: 'planted.key' }), /no local tofu record/);
+  console.log('21) planted registry block cannot fan out delete the victim ciphertext; planted keyRef never bypasses the guard');
 }
 
 rmSync(base, { recursive: true, force: true });

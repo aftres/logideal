@@ -24,6 +24,7 @@ import { sign as walletSign, verifyWithKey } from './wallet.js';
 import { listExecutorPlugins, getExecutorPlugin, activeExecutorPluginName } from './executors.js';
 import { listDeliverablePlugins, getDeliverablePlugin, activeDeliverablePluginName, prepareDeliverable } from './deliverables.js';
 import { localCrackingRisk, futureTopologyBoundaries } from './risk.js';
+import { judgeFromEnv } from './tofu3-judge.js';
 import { createHash, createPublicKey, randomBytes } from 'node:crypto';
 import {
   readFileSync, writeFileSync, renameSync, mkdirSync, existsSync,
@@ -242,7 +243,11 @@ export class DealStore {
       this.deals[id] = d;
       this.persist();
     }
-    return (this.deals[id] = d);
+    const out = (this.deals[id] = d);
+    // Non-enumerable back-reference so helpers that recompose the record (makeVerdictCard) can
+    // persist their mutation without callers having to remember to pass a store. Never serialized.
+    try { Object.defineProperty(out, '__store', { value: this, enumerable: false, configurable: true, writable: false }); } catch { /* ignore */ }
+    return out;
   }
   list() {
     return Object.values(this.deals);
@@ -1701,6 +1706,7 @@ export async function autoConfirmQuest(store, id, opts = {}) {
     autoConfirmed: true,
     signers: opts.signers ?? {},
     mirrors: opts.mirrors ?? [],
+    ...(opts.tofuJudge !== undefined ? { tofuJudge: opts.tofuJudge } : {}),
   });
   return out;
 }
@@ -1962,9 +1968,14 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   const d = store.get(id);
   assertTradable(d);
   // Tofu v3: a release settlement MUST be given the adjudicator signer up front. Without it the
-  // anchor would never release and the deal would settle with no capsule for the hero.
-  if (d.asset?.tofu?.schema === 'logideal-tofu-key@3' && opts.outcome === 'release' && !opts.tofuJudge) {
-    throw new Error('tofu v3 release settlement requires opts.tofuJudge (the adjudicator signer)');
+  // anchor would never release and the deal would settle with no capsule for the hero. The
+  // prototype shells may configure the signer once via LOGIDEAL_TOFU3_JUDGE_DIR; otherwise the
+  // caller passes opts.tofuJudge explicitly.
+  const isTofuV3 = d.asset?.tofu?.schema === 'logideal-tofu-key@3';
+  let tofuJudge = opts.tofuJudge ?? null;
+  if (!tofuJudge && isTofuV3) tofuJudge = judgeFromEnv();
+  if (isTofuV3 && opts.outcome === 'release' && !tofuJudge) {
+    throw new Error('tofu v3 release settlement requires opts.tofuJudge (the adjudicator signer; or set LOGIDEAL_TOFU3_JUDGE_DIR to the judge directory)');
   }
   // F-04：已经产出最终 record 的单（settled 或 failed）重放 settle 时幂等返回同一份 record/recordHash，
   // 不重复执行轨道、不重签、不生成第二份记录。
@@ -2109,17 +2120,22 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
   const finalVerdict = { ...verdict, adjudicator: byLabel, at: new Date().toISOString() };
   // Tofu v3 fail-closed pre-flight: a RELEASE must come with the pinned adjudicator signer and the
   // anchor must know the handle; otherwise roll back to the previous state BEFORE any rail side
-  // effect instead of committing a settled deal that can never produce the capsule.
-  if (finalVerdict.outcome === 'release' && d.asset?.tofu?.schema === 'logideal-tofu-key@3') {
+  // effect instead of committing a settled deal that can never produce the capsule. A REFUND with
+  // a provided signer is checked the same way (a mismatched judge is rejected before it can count
+  // an attempt on the anchor handle or burn anything).
+  if (isTofuV3 && (finalVerdict.outcome === 'release' || tofuJudge)) {
     try {
-      escrow.tofuCheckJudge(store.root, d.asset, opts.tofuJudge);
-      // A tofu v3 release must be able to hand the capsule to somebody: the hero binding and its
-      // X25519 file key must exist BEFORE any state change, otherwise the deal would settle with
-      // no capsule and the anchor slot would stay sealed forever (fail-closed, no retry).
-      if (!d.hero || !d.heroFileKeyPub) {
-        throw new Error('tofu v3 release requires a bound hero file key (hero must accept with fileKeyPub)');
+      if (!tofuJudge) throw new Error('tofu v3 release settlement requires opts.tofuJudge (the adjudicator signer)');
+      escrow.tofuCheckJudge(store.root, d.asset, tofuJudge);
+      if (finalVerdict.outcome === 'release') {
+        // A tofu v3 release must be able to hand the capsule to somebody: the hero binding and its
+        // X25519 file key must exist BEFORE any state change, otherwise the deal would settle with
+        // no capsule and the anchor slot would stay sealed forever (fail-closed, no retry).
+        if (!d.hero || !d.heroFileKeyPub) {
+          throw new Error('tofu v3 release requires a bound hero file key (hero must accept with fileKeyPub)');
+        }
+        try { x25519PublicFromB64(d.heroFileKeyPub); } catch { throw new Error('tofu v3 release: heroFileKeyPub is not a valid X25519 key'); }
       }
-      try { x25519PublicFromB64(d.heroFileKeyPub); } catch { throw new Error('tofu v3 release: heroFileKeyPub is not a valid X25519 key'); }
     } catch (e) {
       d.state = prev;
       d.log.push({ at: new Date().toISOString(), event: 'settle-rejected', by: `tofu:${String(e?.message || e).slice(0, 120)}` });
@@ -2187,7 +2203,7 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
         try {
           out = escrow.tofuRelease(store.root, d.asset, {
             dealId: d.id, recordHash: recordBodySha256, payee: d.hero, recipientPub: d.heroFileKeyPub,
-            verdict: finalVerdict, judge: opts.tofuJudge,
+            verdict: finalVerdict, judge: tofuJudge,
           });
         } catch (e) {
           const snap = JSON.parse(preSettleSnapshot);
@@ -2248,8 +2264,8 @@ export async function settleQuest(store, id, adjudicatorName = 'mock', opts = {}
     d.verdict = finalVerdict;
     d.refund = { rail: railName, ref: out?.ref ?? null, receipt: out?.receipt ?? null, at: finalVerdict.at };
     d.log.push({ at: finalVerdict.at, event: 'verdict refund', by: byLabel, rail: railName });
-    if (d.asset?.tofu && opts.tofuJudge) {
-      try { escrow.tofuRefund(store.root, d.asset, { dealId: d.id, verdict: finalVerdict, judge: opts.tofuJudge }); } catch { /* burnAndFail shatters the slot anyway */ }
+    if (d.asset?.tofu && tofuJudge) {
+      try { escrow.tofuRefund(store.root, d.asset, { dealId: d.id, verdict: finalVerdict, judge: tofuJudge }); } catch { /* burnAndFail shatters the slot anyway */ }
     }
     burnAndFail(store, d, byLabel, mirrors, signers);
   }

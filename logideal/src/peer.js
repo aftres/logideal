@@ -875,6 +875,11 @@ export function makeVerdictCard(wallet, deal, opts = {}) {
     // 使仅带 keyRelease 的裁决卡与 p.fileKey 绑到同一个最终 recordHash（跨机不分叉）。
     if (deal.keyRelease) deal.keyRelease = bundle(rawKey);
   }
+  // The card re-signs the client confirmation and recomposes the record, which changes
+  // deal.record/recordHash. Persist it (explicit opts.store, or the non-enumerable store
+  // back-reference attached by DealStore.get): otherwise the card would carry a recordHash that
+  // differs from the one on disk (recordHash divergence after a restart).
+  { const st = opts?.store ?? deal?.__store ?? null; if (st?.persist) st.persist(); }
   return makeEnvelope(wallet, 'verdict-card', {
     dealId: deal.id,
     verdict: deal.verdict,
@@ -1033,8 +1038,13 @@ export function importConfirmCard(store, wallet, card) {
   }
   const prevClient = d.record?.settleConfirmedSig?.client
     ?? signCanonical(wallet, confPayload(d.id, hash)); // 本机裁决方补签，保证双方记录同构
-  composeRecord(d, { client: prevClient, hero: p.heroConf });
-  if (d.recordHash !== p.recordHash) throw new Error('record hash mismatch after combining confirmations (the two sides disagree)');
+  // Compose and compare on a probe copy FIRST: a mismatching confirm card must leave the local
+  // deal untouched (no record/recordHash mutation before the check — fail-closed, no half state).
+  const probe = { ...d };
+  composeRecord(probe, { client: prevClient, hero: p.heroConf });
+  if (probe.recordHash !== p.recordHash) throw new Error('record hash mismatch after combining confirmations (the two sides disagree)');
+  d.record = probe.record;
+  d.recordHash = probe.recordHash;
   d.state = 'settled';
   d.log.push({ at: env.at, event: 'confirmed by hero', by: env.from, sig: p.heroConf });
   store.persist();

@@ -9,8 +9,8 @@ import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, unlink
 import { basename, join } from 'node:path';
 import { getCrypto, activeCryptoName, DEFAULT_CRYPTO } from './crypto.js';
 import {
-  tofuGuard, tofuShatter, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient,
-  tofuRefBelongsToOther,
+  TOFU_SCHEMA, tofuGuard, tofuShatter, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient,
+  tofuRefBelongsToOther, tofuVerifyReadOnly,
 } from './tofu.js';
 import {
   generateX25519Pair, x25519PrivateFromJwk, x25519PublicB64, x25519PublicFromB64,
@@ -131,6 +131,10 @@ export const escrow = {
 
   // 验证托管密文解密后与公示哈希一致（解密到内存，不落盘；任何一方可调用）
   verify(root, asset) {
+    // Tofu v3: verify is a read-only integrity check. The sealed key is held by the anchor, not
+    // by this wallet, so it checks the ciphertext commitment only — never touches the key and
+    // never shatters (a harmless GET /deals/:id/verify must not destroy escrowed funds).
+    if (asset?.tofu?.schema === TOFU_SCHEMA) return tofuVerifyReadOnly(root, asset);
     tofuGuard(root, asset, 'escrow.verify');
     const enc = resolveRef(root, asset);
     if (!enc) return { found: false };
@@ -405,5 +409,5 @@ export function dropLocalKey(root, asset) {
 }
 
 // ===== TOFU experiment exports (isolated tree only; opt-in via asset.tofu) =====
-export { tofuSeal as intakeTofu, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient, tofuShatter, tofuGuard };
+export { tofuSeal as intakeTofu, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient, tofuShatter, tofuGuard, tofuVerifyReadOnly };
 

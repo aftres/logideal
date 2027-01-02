@@ -23,6 +23,7 @@ import {
 } from './adjudicator.js';
 import { escrow } from './escrow.js';
 import { tofuUnwrapEnvelopeForDelivery } from './tofu.js';
+import { judgeFromEnv } from './tofu3-judge.js';
 import {
   listKeyCustodians, activeKeyCustodianName, setActiveKeyCustodian,
   registerKeyCustodian, getKeyCustodian,
@@ -143,6 +144,14 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
   function partySessions(d) {
     const find = (id) => { try { return id ? host.resolve(id) : null; } catch { return null; } };
     return { client: find(d.client), hero: find(d.hero) };
+  }
+
+  // Tofu v3: the experimental REST shell has no external adjudicator service; when the deployment
+  // points LOGIDEAL_TOFU3_JUDGE_DIR at the judge directory, settle/auto-confirm pass that signer
+  // to the core (missing/invalid signer stays fail-closed — it never settles without a capsule).
+  function tofuJudgeFor(deal) {
+    if (deal?.asset?.tofu?.schema !== 'logideal-tofu-key@3') return null;
+    return judgeFromEnv();
   }
 
   // T16.5：卡片默认推给对面。没有对面/对面名片没带通道 = 只返回卡片文本，
@@ -403,10 +412,12 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
       deadlineReleasing.add(d.id);
       try {
         const parties = partySessions(clientCopy.deal);
+        const autoJudge = tofuJudgeFor(clientCopy.deal);
         const settled = await autoConfirmQuest(clientCopy.session.store, d.id, {
           caller: clientCopy.session.wallet.walletId,
           signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
           mirrors: copies.filter((c) => c !== clientCopy).map((c) => c.session.store),
+          ...(autoJudge ? { tofuJudge: autoJudge } : {}),
         });
         // 跨机自动放行时，裁决卡（含文件钥匙胶囊）也要自动送达受托方。
         if (settled?.verdict && settled.record?.real !== true) {
@@ -415,7 +426,7 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
               clientCopy.session.wallet, settled, 'verdict',
               makeVerdictCard(
                 clientCopy.session.wallet, settled,
-                pushCardOpts(clientCopy.session.wallet, settled, 'verdict', clientCopy.session.wallet.walletId),
+                { ...pushCardOpts(clientCopy.session.wallet, settled, 'verdict', clientCopy.session.wallet.walletId), store: clientCopy.session.store },
               ),
             );
           } catch { /* best effort; manual settle/pull can retry */ }
@@ -1351,13 +1362,15 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           const caller = host.resolve(body.wallet);
           const loc = locateForCaller(id, caller.wallet.walletId);
           const parties = partySessions(loc.deal);
+          const autoJudge = tofuJudgeFor(loc.deal);
           const auto = await autoConfirmQuest(loc.primary.session.store, id, {
             caller: caller.wallet.walletId,
             signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
             mirrors: loc.mirrors,
+            ...(autoJudge ? { tofuJudge: autoJudge } : {}),
           });
           const push = body.push === false || !auto.verdict || auto.record?.real === true ? null
-            : await tryPushCard(caller.wallet, auto, 'verdict', makeVerdictCard(caller.wallet, auto, pushCardOpts(caller.wallet, auto, 'verdict', caller.wallet.walletId)));
+            : await tryPushCard(caller.wallet, auto, 'verdict', makeVerdictCard(caller.wallet, auto, { ...pushCardOpts(caller.wallet, auto, 'verdict', caller.wallet.walletId), store: loc.primary.session.store }));
           return ok(res, { ...annotate({ deal: auto, wallet: caller.wallet }), push });
         }
         if (parts[2] === 'confirm') {
@@ -1396,11 +1409,13 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           if (body.party != null) {
             try { partyId = host.resolve(body.party).wallet.walletId; } catch { /* 保留原值，交给核心给出当事方校验错误 */ }
           }
+          const tofuJudge = tofuJudgeFor(loc.deal);
           const settled = await settleQuest(loc.primary.session.store, id, adjName, {
             outcome: body.outcome, reason: body.reason,
             party: partyId,
             signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
             mirrors: loc.mirrors,
+            ...(tofuJudge ? { tofuJudge } : {}),
           });
           // T16.5：裁决卡直接推给受托方（含放行回执/钥匙胶囊）；退款也一样。
           // 同机双签已经 real=true 时不需要再生成裁决卡（makeVerdictCard 会暂时把本机记录降为待确认）。
@@ -1408,7 +1423,7 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           const verdictWallet = parties.client?.wallet
             ?? (caller.wallet.walletId === settled.client ? caller.wallet : null);
           const push = body.push === false || !settled.verdict || settled.record?.real === true || !verdictWallet ? null
-            : await tryPushCard(verdictWallet, settled, 'verdict', makeVerdictCard(verdictWallet, settled, pushCardOpts(verdictWallet, settled, 'verdict', verdictWallet.walletId)));
+            : await tryPushCard(verdictWallet, settled, 'verdict', makeVerdictCard(verdictWallet, settled, { ...pushCardOpts(verdictWallet, settled, 'verdict', verdictWallet.walletId), store: loc.primary.session.store }));
           return ok(res, {
             ...annotate({ deal: settled, wallet: caller.wallet }),
             ...(settled.state === 'failed' ? { failurePrompt: failurePrompt(settled) } : {}),
@@ -1426,7 +1441,7 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
           });
           const push = body.push === false || !refunded.verdict || refunded.record?.real === true ? null
-            : await tryPushCard(caller.wallet, refunded, 'verdict', makeVerdictCard(caller.wallet, refunded, pushCardOpts(caller.wallet, refunded, 'verdict', caller.wallet.walletId)));
+            : await tryPushCard(caller.wallet, refunded, 'verdict', makeVerdictCard(caller.wallet, refunded, { ...pushCardOpts(caller.wallet, refunded, 'verdict', caller.wallet.walletId), store: loc.primary.session.store }));
           return ok(res, { ...annotate({ deal: refunded, wallet: caller.wallet }), failurePrompt: failurePrompt(refunded), push });
         }
         // D-52：币类轨道存入确认。只有委托方能触发（每单临时私钥在委托方本机）。

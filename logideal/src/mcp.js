@@ -31,6 +31,8 @@ import { exportDealReceipt, verifyDealReceipt } from './deal-receipt.js';
 import { exportDealProof, verifyDealProof } from './deal-proof.js';
 import { verifyVerdictChain } from './verdict-audit.js';
 import { createDealFileKey } from './deal-filekey.js';
+import { tofuUnwrapEnvelopeForDelivery } from './tofu.js';
+import { judgeFromEnv } from './tofu3-judge.js';
 import { VERSION, PROTO_VERSION } from './version.js';
 
 export const PROTOCOL_VERSION = '2025-06-18';
@@ -124,6 +126,16 @@ const TOOLS = [
           },
         },
         test: { type: 'boolean', description: 'Optional: mark as test quest — its record.real is always false and it is excluded from reputation stats' },
+        tofu: {
+          type: ['boolean', 'object'],
+          description: 'Tofu v3 whole-key mode (experimental): true, or {anchorDir, judgeId, judgePub, maxAttempts?}. Needs the local noise anchor directory and the pinned adjudicator identity (or env LOGIDEAL_TOFU3_ANCHOR_DIR / LOGIDEAL_TOFU3_JUDGE_ID / LOGIDEAL_TOFU3_JUDGE_PUB). When tofu is asked for, a missing anchor/judge is an explicit error — it NEVER silently creates a legacy deal. Mutually exclusive with split deliverables, previews and non-file rails.',
+          properties: {
+            anchorDir: { type: 'string' },
+            judgeId: { type: 'string' },
+            judgePub: { type: 'string' },
+            maxAttempts: { type: 'integer', minimum: 1, maximum: 10 },
+          },
+        },
       },
       required: ['title', 'faceValue'],
     },
@@ -651,6 +663,27 @@ async function callTool(name, args, { host }) {
         }
         if (args.previewFilePath != null) previewPath = checkFilePath(args.previewFilePath);
         if (args.previewBase64 != null) previewBuffer = Buffer.from(String(args.previewBase64), 'base64');
+        // Tofu v3 (opt-in): wire the MCP create path to the tofu layer. NEVER silently downgrade:
+        // `tofu` without an anchor + pinned adjudicator identity is an explicit error, and an
+        // incompatible option (deliverable / non-file rail / preview) is rejected by postQuest.
+        let tofuOn = false;
+        let tofuOpts = null;
+        if (args.tofu !== undefined && args.tofu !== null && args.tofu !== false) {
+          const t = args.tofu;
+          if (t !== true && (typeof t !== 'object' || Array.isArray(t))) {
+            throw new Error('tofu must be true or an options object {anchorDir, judgeId, judgePub, maxAttempts}');
+          }
+          const to = t === true ? {} : t;
+          const anchorDir = to.anchorDir ?? process.env.LOGIDEAL_TOFU3_ANCHOR_DIR ?? null;
+          const judgeId = to.judgeId ?? process.env.LOGIDEAL_TOFU3_JUDGE_ID ?? null;
+          const judgePub = to.judgePub ?? process.env.LOGIDEAL_TOFU3_JUDGE_PUB ?? null;
+          if (!anchorDir || !judgeId || !judgePub) {
+            throw new Error('tofu mode requires the anchor directory and the pinned adjudicator identity: pass tofu:{anchorDir, judgeId, judgePub, maxAttempts?} (or set LOGIDEAL_TOFU3_ANCHOR_DIR / LOGIDEAL_TOFU3_JUDGE_ID / LOGIDEAL_TOFU3_JUDGE_PUB)');
+          }
+          tofuOn = true;
+          tofuOpts = { anchorDir: String(anchorDir), judgeId: String(judgeId), judgePub: String(judgePub) };
+          if (to.maxAttempts !== undefined && to.maxAttempts !== null) tofuOpts.maxAttempts = to.maxAttempts;
+        }
         const deal = await postQuest(s.store, {
           client: s.wallet.walletId, title: args.title, filePath,
           faceValue: args.faceValue, value: args.value ?? null, terms: args.terms || '', timeoutSec: args.timeoutSec ?? 86400,
@@ -664,6 +697,8 @@ async function callTool(name, args, { host }) {
           executorPlugin: args.executorPlugin ?? null,
           executorCandidates: args.executorCandidates ?? null,
           deliverable: args.deliverable ?? null,
+          tofu: tofuOn,
+          tofuOpts,
         });
         return {
           ok: true,
@@ -705,6 +740,7 @@ async function callTool(name, args, { host }) {
                 caller: clientCopy.session.wallet.walletId,
                 signers: { client: parties.client?.wallet ?? null, hero: parties.hero?.wallet ?? null },
                 mirrors: copies.filter((c) => c !== clientCopy).map((c) => c.session.store),
+                ...(deal.asset?.tofu?.schema === 'logideal-tofu-key@3' ? { tofuJudge: judgeFromEnv() } : {}),
               });
               return { ok: true, deal: annotateDeal(settled, hero.wallet), next: `logideal_download {id:"${settled.id}", party:"${settled.hero}"}` };
             }
@@ -727,6 +763,7 @@ async function callTool(name, args, { host }) {
           caller: client.wallet.walletId,
           signers: { client: client.wallet, hero: hero?.wallet ?? null },
           mirrors: loc.mirrors,
+          ...(loc.deal.asset?.tofu?.schema === 'logideal-tofu-key@3' ? { tofuJudge: judgeFromEnv() } : {}),
         });
         return { ok: true, deal: annotateDeal(deal, client.wallet), next: `logideal_download {id:"${deal.id}", party:"${deal.hero}"}` };
       }
@@ -767,6 +804,9 @@ async function callTool(name, args, { host }) {
           party: partyId,
           signers: { client: client?.wallet ?? null, hero: hero?.wallet ?? null },
           mirrors: loc.mirrors,
+          // Tofu v3: the prototype shell passes the adjudicator signer configured by the
+          // deployment (LOGIDEAL_TOFU3_JUDGE_DIR). Absent/invalid -> settleQuest fails closed.
+          ...(loc.deal.asset?.tofu?.schema === 'logideal-tofu-key@3' ? { tofuJudge: judgeFromEnv() } : {}),
         });
         const claimer = deal.state === 'settled' ? deal.hero : deal.client;
         const next = deal.state === 'settled'
@@ -980,6 +1020,9 @@ async function callTool(name, args, { host }) {
           try { buf = escrow.decryptToBuffer(sourceDir, assetToDecrypt); }
           catch { throw new Error('this machine does not hold the file ciphertext/key (failure burns ciphertext+K; success never burns on its own)'); }
         }
+        // Tofu v3: the escrow ciphertext holds salt(32) || plaintext; the download returns the exact
+        // original bytes with the envelope salt stripped (legacy assets are passed through).
+        buf = tofuUnwrapEnvelopeForDelivery(assetToDecrypt, buf);
         // Success never auto-burns ciphertext/key: repeated claims keep working.
         const base = { ok: true, filename: assetToDecrypt.name || d.asset.name, sha256: assetToDecrypt.sha256, size: buf.length };
         if (buf.length <= 2 * 1024 * 1024) return { ...base, base64: buf.toString('base64') };

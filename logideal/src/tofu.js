@@ -42,6 +42,7 @@ import {
   loadAnchor, anchorSeal, anchorInsert, anchorDestroy, writeAnchorPin, readAnchorPin, verifyReleaseReceipt,
   isValidEd25519PublicB64,
 } from './tofu3-anchor.js';
+import { getCrypto, DEFAULT_CRYPTO } from './crypto.js';
 
 export const TOFU_SCHEMA = TOFU3_SCHEMA;
 export const TOFU_DOMAIN = 'tofu';
@@ -102,14 +103,45 @@ function writeFileAtomic(p, data) {
   } catch { /* directory fsync not supported on this platform: rename is still atomic */ }
 }
 
-/** Overwrite-then-unlink best effort so a shattered key slot does not linger. */
+/** Overwrite (fsync) then unlink, best effort, so a shattered key slot does not linger. */
+function unlinkWithRetry(p) {
+  for (let i = 0; ; i++) {
+    try { unlinkSync(p); return true; } catch (e) {
+      if (e?.code === 'ENOENT') return false;
+      if (i >= 7 || !['EPERM', 'EACCES', 'EBUSY'].includes(e?.code)) return false;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (i + 1)); } catch { /* ignore */ }
+    }
+  }
+}
+
 function zeroAndUnlink(p) {
   if (!existsSync(p)) return false;
   try {
     const len = readFileSync(p).length;
-    if (len > 0) writeFileSync(p, randomBytes(len), { flag: 'r+' });
+    if (len > 0) {
+      const fd = openSync(p, 'r+');
+      try {
+        writeSync(fd, randomBytes(len), 0, len, 0);
+        fsyncSync(fd); // the zeroing overwrite must reach disk before the file disappears
+      } finally { closeSync(fd); }
+    }
   } catch { /* ignore */ }
-  try { unlinkSync(p); return true; } catch { return false; }
+  return unlinkWithRetry(p);
+}
+
+/** True when root/keys/<keyRef> exists, unwraps with wallet.key and hashes to asset.keyCommit. */
+function localKeyMatchesCommit(root, asset) {
+  try {
+    if (!asset?.keyRef || !isHex64(asset.keyCommit)) return false;
+    const kp = join(root, 'keys', basename(String(asset.keyRef)));
+    if (!existsSync(kp)) return false;
+    const mp = join(root, 'wallet.key');
+    if (!existsSync(mp)) return false;
+    const hex = readFileSync(mp, 'utf8').trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(hex)) return false;
+    const raw = getCrypto(DEFAULT_CRYPTO).decrypt(Buffer.from(hex, 'hex'), readFileSync(kp));
+    return Buffer.isBuffer(raw) && raw.length === 32 && sha256Hex(raw) === asset.keyCommit;
+  } catch { return false; }
 }
 
 function readClientSigner(root) {
@@ -188,16 +220,34 @@ export function tofuRefOwner(root, refName) {
 export function tofuRefBelongsToOther(root, asset, refName) {
   const owner = tofuRefOwner(root, refName);
   if (!owner) return false;
-  return !recordMatchesAsset(owner.rec, assetLookupKeys(asset));
+  const keys = assetLookupKeys(asset);
+  // Only an asset that carries this tofu deal's own dealId (and any other identifier it presents,
+  // all of which must agree with the record) may burn this ciphertext. An asset that merely
+  // names the ref — or names another deal — belongs to "other" and is refused.
+  if (!keys.id || keys.id !== owner.dealId) return true;
+  return !recordMatchesAsset(owner.rec, keys);
 }
 
 function resolveAnchorForRecord(root, rec, opts = {}) {
+  const pinFile = join(root, 'tofu-anchor.json');
+  const hasPinFile = existsSync(pinFile);
   const pin = readAnchorPin(root);
+  if (hasPinFile && !pin) throw new Error('tofu: tofu-anchor.json pin is invalid or unsigned (refusing a tampered anchor pin)');
   const anchorDir = opts.anchorDir || pin?.anchorDir || process.env.LOGIDEAL_TOFU3_ANCHOR_DIR || null;
   if (!anchorDir) throw new Error('tofu: no local anchor configured (tofu-anchor.json / LOGIDEAL_TOFU3_ANCHOR_DIR)');
   const anchor = loadAnchor(anchorDir);
-  if (pin && pin.anchorId && pin.anchorId !== anchor.record.anchorId) throw new Error('tofu: anchor identity mismatch (tofu-anchor.json pin)');
-  if (rec?.anchor?.anchorId && rec.anchor.anchorId !== anchor.record.anchorId) throw new Error('tofu: anchor identity mismatch (block pin)');
+  if (pin) {
+    if (pin.anchorDir !== anchor.dir) throw new Error('tofu: anchor directory does not match the signed pin');
+    if (pin.anchorId !== anchor.record.anchorId || pin.edPublicB64 !== anchor.record.edPublicB64) {
+      throw new Error('tofu: anchor identity mismatch (tofu-anchor.json pin)');
+    }
+  }
+  if (rec?.anchor) {
+    if (rec.anchor.anchorId && rec.anchor.anchorId !== anchor.record.anchorId) throw new Error('tofu: anchor identity mismatch (block pin)');
+    if (rec.anchor.edPublicB64 && rec.anchor.edPublicB64 !== anchor.record.edPublicB64) {
+      throw new Error('tofu: anchor public key mismatch (block pin)');
+    }
+  }
   return anchor;
 }
 
@@ -229,11 +279,13 @@ export function tofuSeal(root, dealId, plaintext, opts = {}) {
   retryAnchorPending(root); // apply any destroy queued while the anchor was unreachable
   const anchor = loadAnchor(anchorDir);
   const cs = readClientSigner(root);
+  const pinFile = join(root, 'tofu-anchor.json');
   const pin = readAnchorPin(root);
-  if (pin && (pin.anchorId !== anchor.record.anchorId || pin.anchorDir !== resolve(String(anchorDir)))) {
+  if (existsSync(pinFile) && !pin) throw new Error('tofuSeal: tofu-anchor.json pin is invalid or unsigned; refusing to use it');
+  if (pin && (pin.anchorId !== anchor.record.anchorId || pin.edPublicB64 !== anchor.record.edPublicB64 || pin.anchorDir !== resolve(String(anchorDir)))) {
     throw new Error('tofuSeal: tofu-anchor.json already pins a different anchor; refusing to switch');
   }
-  if (!pin) writeAnchorPin(root, { anchorDir, anchorId: anchor.record.anchorId, edPublicB64: anchor.record.edPublicB64 });
+  if (!pin) writeAnchorPin(root, { anchorDir, anchorId: anchor.record.anchorId, edPublicB64: anchor.record.edPublicB64 }, anchor);
 
   const salt = randomBytes(TOFU3_SALT_LEN);
   const envelope = Buffer.concat([salt, plain]);
@@ -373,14 +425,20 @@ export function flushTofuAnchorQueue(root) {
  */
 function shatterDeal(root, dealId, rec, reason, opts = {}) {
   const removed = [];
-  // 1) local: zeroize + remove the whole tofu block and the ciphertext
-  try {
-    const p = tofuSealPath(root, dealId);
-    if (existsSync(p)) writeFileSync(p, randomBytes(Math.max(64, readFileSync(p).length)), { flag: 'r+' });
-  } catch { /* ignore */ }
+  // 1) local: zeroize (fsync) + remove the whole tofu block and, when this record is the
+  //    ciphertext's UNIQUE owner, the ciphertext too. A planted registry block may carry another
+  //    deal's ref: shattering it must never fan out and delete an innocent deal's ciphertext.
   if (zeroAndUnlink(tofuSealPath(root, dealId))) removed.push(`${dealId}.json`);
   const ref = rec?.ref || null;
-  if (ref && zeroAndUnlink(join(root, 'escrow', basename(String(ref))))) removed.push(basename(String(ref)));
+  if (ref) {
+    const refName = basename(String(ref));
+    let others = 0;
+    for (const r of iterTofuRecords(root)) if (r.ref === ref) others += 1;
+    const ctPath = join(root, 'escrow', refName);
+    let hashOk = true;
+    try { hashOk = !rec.ciphertextSha256 || sha256Hex(readFileSync(ctPath)) === rec.ciphertextSha256; } catch { hashOk = false; }
+    if (others === 0 && hashOk && zeroAndUnlink(ctPath)) removed.push(refName);
+  }
   // 2) marker (keeps evidence / recordHash untouched: this file is only about the key slot)
   try {
     writeFileAtomic(tofuShatteredPath(root, dealId), JSON.stringify({
@@ -465,10 +523,10 @@ export function tofuGuard(root, asset, context = 'non-verdict') {
     }
     if (asset?.tofu?.schema === TOFU3_SCHEMA || asset?.tofu?.dealId) {
       // Recipient machine: no tofu block lives in this root at all. Only after the lawful verdict
-      // card path imported the capsule's key into this root's keys/ (asset.keyRef present, written
-      // by escrow.importKey inside importVerdictCard) may the key be used here. Anything else is
-      // fail-closed. On the CLIENT root the block exists, so the shatter rules above apply first.
-      if (asset?.keyRef) return;
+      // card path imported the capsule's key into this root's keys/ may the key be used here.
+      // A planted keyRef does NOT count: the local key file must exist, unwrap, and hash to the
+      // signed asset.keyCommit. Anything else is fail-closed (and never silently disarms the guard).
+      if (asset?.keyRef && localKeyMatchesCommit(root, asset)) return;
       // this machine holds no tofu record for that deal: fail closed, never hand out anything
       throw new Error(`tofu: no local tofu record for deal ${asset?.tofu?.dealId ?? '?'} on this machine`);
     }
@@ -487,6 +545,35 @@ export function tofuGuard(root, asset, context = 'non-verdict') {
   // sealed: ANY non-verdict touch shatters immediately
   shatterDeal(root, dealId, rec, `unauthorized-touch:${context}`);
   throw new Error(`tofu: unauthorized ${context} touches the key; tofu shattered`);
+}
+
+/**
+ * Read-only integrity check for a tofu asset. It NEVER touches the key and NEVER shatters:
+ * the sealed key lives in the anchor, not in this wallet, so "verify" only compares the stored
+ * ciphertext bytes against the signed ciphertextSha256 commitment. A harmless GET /verify or
+ * escrow.verify therefore cannot destroy escrowed funds. Key-using paths (decrypt / exportKey /
+ * exportRawKey / download of a sealed deal) still go through tofuGuard and shatter at once.
+ */
+export function tofuVerifyReadOnly(root, asset) {
+  const found = findTofuRecord(root, asset);
+  const id = found?.dealId ?? asset?.tofu?.dealId ?? null;
+  if (!id) return { found: false };
+  const marker = readMarker(root, id);
+  if (marker) return { found: false, tofu: { dealId: id, state: 'shattered', shatterReason: marker.reason, verified: false } };
+  let p = null;
+  for (const field of ['ref', 'peerRef']) {
+    if (asset?.[field]) {
+      const q = join(root, 'escrow', basename(String(asset[field])));
+      if (existsSync(q)) { p = q; break; }
+    }
+  }
+  if (!p) return { found: false, tofu: { dealId: id, state: found ? found.rec.state : null, verified: false } };
+  const bytes = readFileSync(p);
+  const verified = !asset?.ciphertextSha256 || sha256Hex(bytes) === asset.ciphertextSha256;
+  return {
+    found: verified, file: basename(p), size: bytes.length,
+    tofu: { dealId: id, state: found ? found.rec.state : null, verified, mode: 'ciphertext-commitment-only' },
+  };
 }
 
 // ===== the single insertion channel =====
@@ -518,16 +605,29 @@ export function tofuInsert(root, asset, token) {
     return { ok: false, state: 'shattered', code: 'shattered' };
   }
   const anchor = resolveAnchorForRecord(root, rec);
+  if (asset?.tofu?.anchorId && asset.tofu.anchorId !== anchor.record.anchorId) {
+    throw new Error('tofu: anchor identity mismatch (signed asset)');
+  }
   const cs = readClientSigner(root);
   if (cs.publicB64 !== rec.policy.clientPub) throw new Error('tofu: local wallet key does not match the sealed client key');
-  let tokenHash = null;
-  try { tokenHash = tofu3TokenHash(token); } catch { tokenHash = null; }
-  const rp = {
-    v: 3, type: TOFU3_INSERT_TYPE, dealId, handleId: rec.anchor.handleId, seq: rec.seq ?? 1,
-    tokenHash: tokenHash || 'invalid-token', at: nowIso(),
-  };
-  const requester = { payload: rp, sig: signCanonical(cs.privateKey, rp) };
-  const res = anchorInsert(anchor, { handleId: rec.anchor.handleId, box: rec.box, token, requester });
+  let res;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let tokenHash = null;
+    try { tokenHash = tofu3TokenHash(token); } catch { tokenHash = null; }
+    const rp = {
+      v: 3, type: TOFU3_INSERT_TYPE, dealId, handleId: rec.anchor.handleId, seq: rec.seq ?? 1,
+      tokenHash: tokenHash || 'invalid-token', at: nowIso(),
+    };
+    const requester = { payload: rp, sig: signCanonical(cs.privateKey, rp) };
+    res = anchorInsert(anchor, { handleId: rec.anchor.handleId, box: rec.box, token, requester });
+    // A stale local seq (e.g. crash after the anchor released but before the block was updated)
+    // is retried once with the anchor's current seq; the replay then returns the same capsule.
+    if (res.code === 'stale-seq' && Number.isInteger(res.seq) && res.seq !== (rec.seq ?? 1)) {
+      rec.seq = res.seq;
+      continue;
+    }
+    break;
+  }
 
   if (res.state === 'released' && res.ok) {
     rec.state = 'released';
@@ -538,7 +638,7 @@ export function tofuInsert(root, asset, token) {
     rec.releasedAt = res.receipt?.payload?.releasedAt ?? nowIso();
     rec.payee = res.payee;
     rec.recordHash = res.recordHash;
-    rec.seq = (rec.seq ?? 1) + 1;
+    rec.seq = Number.isInteger(res.seq) ? res.seq : (rec.seq ?? 1) + 1;
     rec.box = null;
     writeSeal(root, dealId, rec);
     return res;
@@ -552,6 +652,7 @@ export function tofuInsert(root, asset, token) {
   }
   if (res.state === 'sealed' && res.code === 'invalid-insertion') {
     rec.attempts = res.attempts;
+    if (Number.isInteger(res.seq)) rec.seq = res.seq;
     writeSeal(root, dealId, rec);
     return res;
   }
@@ -602,9 +703,17 @@ export function tofuCheckJudge(root, asset, judge) {
     throw new Error('tofu v3 release requires the pinned adjudicator signer (tofuJudge)');
   }
   const anchor = resolveAnchorForRecord(root, found.rec);
+  if (asset?.tofu?.anchorId && asset.tofu.anchorId !== anchor.record.anchorId) {
+    throw new Error('tofu: anchor identity mismatch (pinned asset)');
+  }
   const h = anchor.record.handles && Object.prototype.hasOwnProperty.call(anchor.record.handles, found.rec.anchor.handleId)
     ? anchor.record.handles[found.rec.anchor.handleId] : null;
   if (!h) throw new Error('tofu: anchor handle not found for this deal');
+  if (h.dealId !== found.dealId || h.keyCommit !== found.rec.keyCommit
+    || h.ciphertextSha256 !== found.rec.ciphertextSha256 || h.envelopeSha256 !== found.rec.envelopeSha256
+    || h.policyHash !== found.rec.policyHash) {
+    throw new Error('tofu: anchor handle policy does not match the sealed block');
+  }
   if (judge.judgeId !== h.judgeId || judge.judgePub !== h.judgePub) {
     throw new Error('tofu: provided judge does not match the adjudicator pinned for this deal');
   }

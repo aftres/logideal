@@ -85,3 +85,16 @@ export function verifyVerdictToken(judgePub, token) {
 }
 
 export const TOFU3_JUDGE_SCHEMA = TOFU3_SCHEMA; // re-export marker (schema constant shared)
+
+/**
+ * Prototype deployment hook: resolve the adjudicator signer from LOGIDEAL_TOFU3_JUDGE_DIR when
+ * the environment names a judge directory. Returns null when unset (callers then fail closed for
+ * tofu release settlements). In production the signer is an external adjudication service; the
+ * env var exists so the REST/MCP shells can complete the normal flow locally without hardcoding
+ * the judge key into the wallet.
+ */
+export function judgeFromEnv() {
+  const dir = process.env.LOGIDEAL_TOFU3_JUDGE_DIR;
+  if (!dir) return null;
+  return loadJudge(dir);
+}
