@@ -103,7 +103,8 @@ export {
 export { createDealFileKey, readDealFileKey, hasDealFileKey } from './deal-filekey.js';
 export {
   TOFU_SCHEMA, DEFAULT_MAX_ATTEMPTS, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuInsert, tofuGuard,
-  tofuShatter, tofuOpenRecipient, tofuState, flushTofuAnchorQueue, findTofuRecord,
+  tofuShatter, tofuOpenRecipient, tofuState, flushTofuAnchorQueue, findTofuRecord, tofuRefOwner,
+  tofuRefBelongsToOther, tofuUnwrapEnvelopeForDelivery,
 } from './tofu.js';
 export {
   createAnchor, loadAnchor, anchorSeal, anchorInsert, anchorDestroy, anchorState, anchorPublicInfo,

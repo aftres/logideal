@@ -22,6 +22,7 @@ import {
   JUDGE_SYSTEM_PROMPT_VERSION, DRAFT_SYSTEM_PROMPT_VERSION, AML_SYSTEM_PROMPT_VERSION,
 } from './adjudicator.js';
 import { escrow } from './escrow.js';
+import { tofuUnwrapEnvelopeForDelivery } from './tofu.js';
 import {
   listKeyCustodians, activeKeyCustodianName, setActiveKeyCustodian,
   registerKeyCustodian, getKeyCustodian,
@@ -769,6 +770,9 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
           }
         }
         // 成功交易永不自动焚毁：不再在下载后删除密文/K。
+        // Tofu v3: the escrow ciphertext holds salt(32) || plaintext; the download returns the exact
+        // original bytes with the envelope salt stripped (legacy assets are passed through).
+        buf = tofuUnwrapEnvelopeForDelivery(assetToDecrypt, buf);
         res.setHeader('Content-Type', 'application/octet-stream');
         res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(assetToDecrypt.name || d.asset.name)}"`);
         res.statusCode = 200;
@@ -1067,6 +1071,26 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             throw new Error(`previewFilePath must be an absolute path (got "${body.previewFilePath}")`);
           }
           if (body.previewBase64 != null) body.previewBuffer = Buffer.from(String(body.previewBase64), 'base64');
+          // Tofu v3 (opt-in): wire the REST create path to the tofu layer. NEVER silently downgrade:
+          // `tofu: true` without an anchor + pinned adjudicator identity is an explicit 400 error.
+          let tofuOn = false;
+          let tofuOpts = null;
+          if (body.tofu !== undefined && body.tofu !== null && body.tofu !== false) {
+            const t = body.tofu;
+            if (t !== true && (typeof t !== 'object' || Array.isArray(t))) {
+              throw new Error('tofu must be true or an options object {anchorDir, judgeId, judgePub, maxAttempts}');
+            }
+            const to = t === true ? {} : t;
+            const anchorDir = to.anchorDir ?? process.env.LOGIDEAL_TOFU3_ANCHOR_DIR ?? null;
+            const judgeId = to.judgeId ?? process.env.LOGIDEAL_TOFU3_JUDGE_ID ?? null;
+            const judgePub = to.judgePub ?? process.env.LOGIDEAL_TOFU3_JUDGE_PUB ?? null;
+            if (!anchorDir || !judgeId || !judgePub) {
+              throw new Error('tofu mode requires the anchor directory and the pinned adjudicator identity: pass tofu:{anchorDir, judgeId, judgePub, maxAttempts?} (or set LOGIDEAL_TOFU3_ANCHOR_DIR / LOGIDEAL_TOFU3_JUDGE_ID / LOGIDEAL_TOFU3_JUDGE_PUB)');
+            }
+            tofuOn = true;
+            tofuOpts = { anchorDir: String(anchorDir), judgeId: String(judgeId), judgePub: String(judgePub) };
+            if (to.maxAttempts !== undefined && to.maxAttempts !== null) tofuOpts.maxAttempts = to.maxAttempts;
+          }
           const created = await postQuest(s.store, {
             client: s.wallet.walletId, // 委托方 = 钱包身份证（walletId）
             title: body.title,
@@ -1090,6 +1114,8 @@ export function startApi({ port = 8787, root, home, runOpencode, opencodeProbe }
             executorPlugin: body.executorPlugin ?? body.executor ?? null,
             executorCandidates: body.executorCandidates ?? body.heroes ?? null,
             deliverable: body.deliverable ?? null,
+            tofu: tofuOn,
+            tofuOpts,
           });
           // T16.5：新单默认把委托卡推给指定受托方（或 body.pushTo 指定的已互认钱包）。
           // 推给某一方时必须加密到那一方，否则同机别的钱包会先拆开、又无法转交。

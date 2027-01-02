@@ -8,7 +8,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { getCrypto, activeCryptoName, DEFAULT_CRYPTO } from './crypto.js';
-import { tofuGuard, tofuShatter, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient } from './tofu.js';
+import {
+  tofuGuard, tofuShatter, tofuSeal, tofuRelease, tofuRefund, tofuCheckJudge, tofuOpenRecipient,
+  tofuRefBelongsToOther,
+} from './tofu.js';
 import {
   generateX25519Pair, x25519PrivateFromJwk, x25519PublicB64, x25519PublicFromB64,
   createCapsule, openCapsule, capsuleCommit, keyCommit as computeKeyCommit,
@@ -158,7 +161,10 @@ export const escrow = {
 
   // 阅后即焚：只删本笔密文 + 本笔 K 的包封；同 sha256 的其他封印不受影响
   burn(root, asset) {
-    const enc = resolveRef(root, asset);
+    let enc = resolveRef(root, asset);
+    // Tofu v3 scoping: a repointed ref that names another tofu deal's ciphertext must never be
+    // burned here (the fail-closed guard already refuses to resolve such an asset).
+    if (enc && tofuRefBelongsToOther(root, asset, basename(enc))) enc = null;
     let burned = false;
     if (enc) {
       unlinkSync(enc);

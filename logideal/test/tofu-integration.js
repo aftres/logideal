@@ -17,6 +17,7 @@ import {
 } from '../src/peer.js';
 import { createDealFileKey, readDealFileKey } from '../src/deal-filekey.js';
 import { fileKeyAad, sha256Hex } from '../src/filekey.js';
+import { startApi } from '../src/api.js';
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const root = mkdtempSync(join(tmpdir(), 'logideal-tofu3-integration-'));
@@ -287,14 +288,15 @@ const aState = (handleId) => anchorState(loadAnchor(anchorDir), handleId);
   const recB = blockOf(w, dealB);
   const d = w.storeClient.get(deal.id);
   d.asset.ref = b.asset.ref; // repoint the ref only (keyCommit / ciphertextSha256 / tofu.dealId stay A's)
-  // hide A's block so the registry scan resolves the asset by ref -> B's record
+  // hide A's block so the registry scan tries to resolve the asset -> with strict per-deal
+  // resolution the repointed ref matches NOTHING (fail closed) instead of resolving B's record.
   const aBlk = join(w.client.dir, 'tofu', `${deal.id}.json`);
   const { renameSync } = await import('node:fs');
   renameSync(aBlk, `${aBlk}.bak`);
   await assert.rejects(() => settleQuest(w.storeClient, deal.id, 'manual', {
     outcome: 'release', party: w.client.walletId, reason: 'accepted', tofuJudge: judge,
     signers: { client: w.client, hero: w.hero }, mirrors: [w.storeHero],
-  }), /does not belong to the deal/);
+  }), /no local tofu record|does not belong to the deal/);
   assert.equal(d.state, 'accepted', 'settlement rolled back after the mismatch is caught');
   assert.ok(!d.keyRelease, 'no capsule for the repointed deal');
   const sA = aState(recA.anchor.handleId); const sB = aState(recB.anchor.handleId);
@@ -303,6 +305,99 @@ const aState = (handleId) => anchorState(loadAnchor(anchorDir), handleId);
   assert.equal(existsSync(aBlk), false);
   assert.equal(existsSync(join(w.client.dir, 'tofu', `${dealB}.json`)), true, 'B block still intact');
   console.log('I) repointed asset.ref cannot redirect a verdict into another deal\'s anchor handle (confused-deputy rejected, rolled back, B untouched)');
+}
+
+// J) REST wiring: POST /deals honors `tofu` (never silently downgrades to legacy), rejects
+//    incompatible options explicitly; GET download returns exact original bytes (no envelope salt).
+{
+  // ---- J1: create-path wiring on a fresh API root ----
+  const apiRoot = mkdtempSync(join(root, 'api-create'));
+  const server = startApi({ port: 0, root: apiRoot, opencodeProbe: async () => '1' });
+  await new Promise((r) => setTimeout(r, 400));
+  const port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const postJson = async (p, b) => {
+    const r = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b ?? {}) });
+    return { status: r.status, body: await r.json() };
+  };
+  try {
+    const wa = (await postJson('/wallets', { name: 'rest-alice' })).body;
+    const wb = (await postJson('/wallets', { name: 'rest-bob' })).body;
+    const money = join(apiRoot, 'money.bin');
+    writeFileSync(money, 'rest secret bytes — salt-free download');
+    // 1) tofu: true without anchor/adjudicator identity -> explicit 400, and NO legacy deal exists
+    const bad = await postJson('/deals', { wallet: wa.walletId, title: 't', filePath: money, faceValue: '1', tofu: true });
+    assert.equal(bad.status, 400, 'tofu without anchor/judge is a 400, not a silent legacy deal');
+    assert.match(bad.body.error, /tofu mode requires/);
+    const board = await fetch(`${base}/deals?wallet=${wa.walletId}`).then((r) => r.json());
+    assert.equal(board.length, 0, 'no silently downgraded deal was created');
+    // 2) tofu + deliverable / non-file rail -> explicit 400 (no silent exclusion)
+    const tOpts = { anchorDir, judgeId: judge.judgeId, judgePub: judge.judgePub, maxAttempts: 2 };
+    const dDeliv = await postJson('/deals', { wallet: wa.walletId, title: 't', filePath: money, faceValue: '1', tofu: { ...tOpts }, deliverable: { recipients: [wb.walletId] } });
+    assert.equal(dDeliv.status, 400);
+    assert.match(dDeliv.body.error, /does not support split deliverables/);
+    const dRail = await postJson('/deals', { wallet: wa.walletId, title: 't', filePath: money, faceValue: '1', rail: 'manual', tofu: { ...tOpts } });
+    assert.equal(dRail.status, 400);
+    assert.match(dRail.body.error, /only available on the file rail/);
+    // 3) proper tofu deal -> created with the tofu marker and the pinned adjudicator identity
+    const created = await postJson('/deals', { wallet: wa.walletId, title: 'rest tofu', filePath: money, faceValue: '1', tofu: { ...tOpts } });
+    assert.equal(created.status, 200);
+    assert.equal(created.body.asset.tofu?.schema, 'logideal-tofu-key@3');
+    assert.equal(created.body.asset.tofu.judgeId, judge.judgeId);
+    assert.equal(created.body.asset.tofu.maxAttempts, 2);
+    // 4) legacy create (no tofu field) stays legacy
+    const legacy = await postJson('/deals', { wallet: wa.walletId, title: 'legacy', filePath: money, faceValue: '1' });
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.body.asset.tofu, undefined, 'legacy create untouched');
+    console.log('J1) REST POST /deals: tofu is wired (explicit 400 without anchor/judge, 400 with deliverable/non-file rail, 200 tofu deal); legacy unchanged');
+  } finally {
+    await new Promise((res) => { try { server.closeAllConnections?.(); } catch { /* ignore */ } server.close(res); setTimeout(res, 1500); });
+  }
+  rmSync(apiRoot, { recursive: true, force: true });
+
+  // ---- J2: REST download strips the 32-byte envelope salt for a released tofu deal ----
+  const apiRoot2 = mkdtempSync(join(root, 'api-download'));
+  const ca = createWallet(apiRoot2, 'dl-alice');
+  const hb = createWallet(apiRoot2, 'dl-bob');
+  addPeerFromCard(ca, makePairCard(hb));
+  addPeerFromCard(hb, makePairCard(ca));
+  const sc = new DealStore(ca.dir);
+  const sh = new DealStore(hb.dir);
+  const now2 = Date.now();
+  const iso2 = (ms) => new Date(ms).toISOString();
+  const deal = await postQuest(sc, {
+    client: ca.walletId, title: 'dl tofu', contentBuffer: plain, filename: 'deal.txt',
+    faceValue: '1 图片币', terms: '按约定交付', signer: ca, tofu: true, tofuOpts: { anchorDir, judge },
+    deadlines: normalizeDeadlines({
+      acceptBy: iso2(now2 + 24 * 3600e3), deliverBy: iso2(now2 + 72 * 3600e3),
+      reviewSec: 0, objectionSec: 24 * 3600, deliveryGraceSec: 24 * 3600, autoConfirm: true,
+    }, new Date(now2)),
+  });
+  importDealCard(sh, hb, makeDealCard(ca, deal));
+  const fkPub = createDealFileKey(hb, deal.id);
+  acceptQuest(sh, deal.id, hb.walletId, { signer: hb, fileKeyPub: fkPub });
+  importAcceptCard(sc, ca, makeAcceptCard(hb, sh.get(deal.id), { encrypt: true }));
+  importFileCard(sh, hb, makeFileCard(ca, sc.get(deal.id), { encrypt: true }));
+  deliverQuest(sh, deal.id, hb.walletId, { mirrors: [sc] });
+  await settleQuest(sc, deal.id, 'manual', {
+    outcome: 'release', party: ca.walletId, reason: 'ok', tofuJudge: judge,
+    signers: { client: ca, hero: hb }, mirrors: [sh],
+  });
+  importVerdictCard(sh, hb, makeVerdictCard(ca, sc.get(deal.id)));
+  const server2 = startApi({ port: 0, root: apiRoot2, opencodeProbe: async () => '1' });
+  await new Promise((r) => setTimeout(r, 400));
+  try {
+    const port2 = server2.address().port;
+    const r = await fetch(`http://127.0.0.1:${port2}/deals/${deal.id}/download?party=${hb.walletId}`);
+    assert.equal(r.status, 200, 'hero download of a released tofu deal succeeds');
+    const buf = Buffer.from(await r.arrayBuffer());
+    assert.equal(buf.length, plain.length, 'download length equals the original plaintext (32-byte salt stripped)');
+    assert.equal(buf.equals(plain), true, 'REST download returns the exact original bytes');
+    console.log('J2) REST download returns the exact original bytes for a tofu deal (envelope salt stripped)');
+  } finally {
+    await new Promise((res) => { try { server2.closeAllConnections?.(); } catch { /* ignore */ } server2.close(res); setTimeout(res, 1500); });
+  }
+  rmSync(apiRoot2, { recursive: true, force: true });
 }
 
 rmSync(root, { recursive: true, force: true });

@@ -11,6 +11,7 @@ export const TOFU3_ANCHOR_SCHEMA = 'logideal-tofu3-anchor@1';
 export const TOFU3_TOKEN_TYPE = 'tofu3-verdict-token';
 export const TOFU3_RECEIPT_TYPE = 'tofu3-release-receipt';
 export const TOFU3_INSERT_TYPE = 'tofu3-insert-request';
+export const TOFU3_DESTROY_TYPE = 'tofu3-destroy-request';
 export const TOFU3_DEFAULT_MAX_ATTEMPTS = 3;
 export const TOFU3_MAX_ATTEMPTS_LIMIT = 10;
 export const TOFU3_SALT_LEN = 32;
@@ -60,6 +61,19 @@ export function tofu3TokenHash(token) {
 
 export function tofu3ReleaseReceiptPayload({ anchorId, dealId, handleId, verdictHash, capsuleCommit, payee, recordHash, releasedAt }) {
   return { v: 3, type: TOFU3_RECEIPT_TYPE, anchorId, dealId, handleId, verdictHash, capsuleCommit, payee, recordHash, releasedAt };
+}
+
+/**
+ * Payload of a local-touch destroy request. The anchor only destroys a handle when this is
+ * signed by the very client key the handle was sealed for, and (anchorId, handleId, dealId,
+ * keyCommit) all match the handle — so a poisoned wallet block or pending entry that merely
+ * names somebody else's handleId can never destroy it.
+ */
+export function tofu3DestroyPayload({ anchorId, handleId, dealId, keyCommit, reason, at }) {
+  return {
+    v: 3, type: TOFU3_DESTROY_TYPE, anchorId, handleId, dealId, keyCommit,
+    reason: String(reason ?? 'shatter').slice(0, 200), at,
+  };
 }
 
 export function isHex64(v) {

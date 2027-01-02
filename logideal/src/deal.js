@@ -1042,6 +1042,12 @@ export async function postQuest(store, { client, title, terms = '', faceValue, v
   const railCaps = railImpl.capabilities();
   // D-52：币类轨道不需要上传文件（钱在链上）；其余轨道仍然必须托管一份钱文件。
   const assetless = railCaps.requiresAsset === false;
+  // Tofu v3 is opt-in on the plain file rail only. Any combination that would silently ignore the
+  // tofu flag (another rail, split deliverables) is rejected explicitly — never downgraded.
+  if (tofu) {
+    if (railName !== 'file') throw new Error('tofu mode is only available on the file rail');
+    if (deliverable != null) throw new Error('tofu mode does not support split deliverables');
+  }
   let asset = null;
   const id = newId(); // TOFU experiment: id needed before sealing the verdict-anchor domain
   let deliverableRecord = null;

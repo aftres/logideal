@@ -27,15 +27,16 @@ import {
   createCipheriv, createDecipheriv, randomBytes,
 } from 'node:crypto';
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   createCapsule, openCapsule, x25519PublicFromB64, sha256Hex, generateX25519Pair,
 } from './filekey.js';
 import {
   TOFU3_SCHEMA, TOFU3_SALT_LEN, TOFU3_DEFAULT_MAX_ATTEMPTS, TOFU3_MAX_ATTEMPTS_LIMIT,
   TOFU3_INSERT_TYPE, signingKeyOfPem, signCanonical, verifyCanonical, tofu3TokenHash, isHex64,
+  tofu3DestroyPayload,
 } from './tofu3-protocol.js';
 import {
   loadAnchor, anchorSeal, anchorInsert, anchorDestroy, writeAnchorPin, readAnchorPin, verifyReleaseReceipt,
@@ -84,10 +85,21 @@ function renameWithRetry(from, to) {
 }
 
 function writeFileAtomic(p, data) {
-  mkdirSync(join(p, '..'), { recursive: true });
+  mkdirSync(dirname(p), { recursive: true });
   const tmp = `${p}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmp, data, { mode: 0o600 });
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeSync(fd, buf, 0, buf.length, 0);
+    fsyncSync(fd); // power-loss window: the data must be on disk BEFORE the rename is visible
+  } finally {
+    closeSync(fd);
+  }
   renameWithRetry(tmp, p);
+  try {
+    const dfd = openSync(dirname(p), 'r');
+    try { fsyncSync(dfd); } finally { closeSync(dfd); }
+  } catch { /* directory fsync not supported on this platform: rename is still atomic */ }
 }
 
 /** Overwrite-then-unlink best effort so a shattered key slot does not linger. */
@@ -116,27 +128,67 @@ function readMarker(root, dealId) {
   try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return { dealId, reason: 'shattered' }; }
 }
 
-/** Resolve the tofu record for an asset by registry scan (dealId / keyCommit / ciphertextSha256 / ref). */
-export function findTofuRecord(root, asset) {
+function assetLookupKeys(asset) {
+  return {
+    id: typeof asset?.tofu?.dealId === 'string' && asset.tofu.dealId ? asset.tofu.dealId : null,
+    kc: typeof asset?.keyCommit === 'string' && asset.keyCommit ? asset.keyCommit : null,
+    ct: typeof asset?.ciphertextSha256 === 'string' && asset.ciphertextSha256 ? asset.ciphertextSha256 : null,
+    ref: typeof asset?.ref === 'string' && asset.ref ? asset.ref : null,
+  };
+}
+
+// Every identifier the asset carries must AGREE with the record. A repointed field (e.g. another
+// deal's ref, or a borrowed keyCommit) therefore resolves to NOTHING instead of resolving — and
+// shattering or burning — an innocent deal that merely shares one attribute.
+function recordMatchesAsset(rec, want) {
+  if (want.id && rec.dealId !== want.id) return false;
+  if (want.kc && rec.keyCommit !== want.kc) return false;
+  if (want.ct && rec.ciphertextSha256 !== want.ct) return false;
+  if (want.ref && rec.ref !== want.ref) return false;
+  return true;
+}
+
+function* iterTofuRecords(root) {
   const dir = tofuDir(root);
-  if (!existsSync(dir)) return null;
-  const wantId = asset?.tofu?.dealId ?? null;
-  const wantKc = asset?.keyCommit ?? null;
-  const wantCt = asset?.ciphertextSha256 ?? null;
-  const wantRef = asset?.ref ?? null;
+  if (!existsSync(dir)) return;
   let files;
-  try { files = readdirSync(dir); } catch { return null; }
+  try { files = readdirSync(dir); } catch { return; }
   for (const f of files) {
     if (!f.endsWith('.json')) continue;
     let rec;
     try { rec = JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { continue; }
     if (!rec || rec.v !== 3 || rec.schema !== TOFU3_SCHEMA || typeof rec.dealId !== 'string') continue;
-    if ((wantId && rec.dealId === wantId) || (wantKc && rec.keyCommit === wantKc)
-      || (wantCt && rec.ciphertextSha256 === wantCt) || (wantRef && rec.ref === wantRef)) {
-      return { dealId: rec.dealId, rec };
-    }
+    yield rec;
+  }
+}
+
+/** Resolve the tofu record for an asset by registry scan (dealId / keyCommit / ciphertextSha256 / ref). */
+export function findTofuRecord(root, asset) {
+  const want = assetLookupKeys(asset);
+  if (!want.id && !want.kc && !want.ct && !want.ref) return null;
+  for (const rec of iterTofuRecords(root)) {
+    if (recordMatchesAsset(rec, want)) return { dealId: rec.dealId, rec };
   }
   return null;
+}
+
+/** The local tofu record (if any) whose ciphertext ref is `refName`. */
+export function tofuRefOwner(root, refName) {
+  if (!refName) return null;
+  for (const rec of iterTofuRecords(root)) {
+    if (rec.ref === refName) return { dealId: rec.dealId, rec };
+  }
+  return null;
+}
+
+/**
+ * True when `refName` names a live tofu deal DIFFERENT from the one `asset` identifies — used by
+ * the burn path so a repointed ref can never destroy another tofu deal's ciphertext.
+ */
+export function tofuRefBelongsToOther(root, asset, refName) {
+  const owner = tofuRefOwner(root, refName);
+  if (!owner) return false;
+  return !recordMatchesAsset(owner.rec, assetLookupKeys(asset));
 }
 
 function resolveAnchorForRecord(root, rec, opts = {}) {
@@ -174,6 +226,7 @@ export function tofuSeal(root, dealId, plaintext, opts = {}) {
   const maxAttempts = opts.maxAttempts === undefined || opts.maxAttempts === null ? TOFU3_DEFAULT_MAX_ATTEMPTS : opts.maxAttempts;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > TOFU3_MAX_ATTEMPTS_LIMIT) throw new Error(`tofuSeal: maxAttempts must be an integer in [1, ${TOFU3_MAX_ATTEMPTS_LIMIT}]`);
 
+  retryAnchorPending(root); // apply any destroy queued while the anchor was unreachable
   const anchor = loadAnchor(anchorDir);
   const cs = readClientSigner(root);
   const pin = readAnchorPin(root);
@@ -199,7 +252,7 @@ export function tofuSeal(root, dealId, plaintext, opts = {}) {
   const ctBytes = Buffer.concat([
     Buffer.from(ciphertext.iv, 'base64'), Buffer.from(ciphertext.tag, 'base64'), Buffer.from(ciphertext.ct, 'base64'),
   ]);
-  writeFileSync(join(dir, ref), ctBytes);
+  writeFileAtomic(join(dir, ref), ctBytes);
   const ciphertextSha256 = sha256Hex(ctBytes);
 
   let sealed;
@@ -250,16 +303,33 @@ function queueAnchorPending(root, dealId, item) {
     // dealId can come from a block file inside the (attacker-writable) wallet dir: never let it
     // escape tofu/anchor-pending/ via path separators or dots.
     const safeId = basename(String(dealId ?? '')).replace(/[^a-z0-9_-]/gi, '_').slice(0, 80) || 'unknown';
-    mkdirSync(pendingDir(root), { recursive: true });
-    writeFileSync(join(pendingDir(root), `${safeId}.json`), JSON.stringify({ ...item, dealId: safeId }), { mode: 0o600 });
+    const body = { ...item, dealId: typeof item?.dealId === 'string' ? item.dealId : safeId };
+    writeFileAtomic(join(pendingDir(root), `${safeId}.json`), JSON.stringify(body));
   } catch { /* ignore */ }
+}
+
+/**
+ * Sign a local-touch destroy request with this root's client key (id.key). The anchor verifies it
+ * against the handle's sealed clientPub and requires handleId/dealId/keyCommit/anchorId to match,
+ * so naming another deal's handle in a planted block or pending file destroys nothing.
+ */
+function signDestroyRequest(root, { anchorId, handleId, dealId, keyCommit, reason }) {
+  const cs = readClientSigner(root);
+  const payload = tofu3DestroyPayload({ anchorId, handleId, dealId, keyCommit, reason, at: nowIso() });
+  return { payload, sig: signCanonical(cs.privateKey, payload) };
+}
+
+// Opportunistic retry: called at the start of seal/insert so a destroy queued while the anchor was
+// unreachable is applied as soon as the anchor answers again (before any new verdict can land).
+function retryAnchorPending(root) {
+  try { flushTofuAnchorQueue(root); } catch { /* best effort */ }
 }
 
 /** Retry anchor destroy for shatters that happened while the anchor was unreachable. */
 export function flushTofuAnchorQueue(root) {
   const dir = pendingDir(root);
-  if (!existsSync(dir)) return { flushed: 0, pending: 0 };
-  let flushed = 0; let pending = 0;
+  if (!existsSync(dir)) return { flushed: 0, pending: 0, rejected: 0 };
+  let flushed = 0; let pending = 0; let rejected = 0;
   for (const f of readdirSync(dir)) {
     if (!f.endsWith('.json')) continue;
     const p = join(dir, f);
@@ -267,14 +337,34 @@ export function flushTofuAnchorQueue(root) {
     try { item = JSON.parse(readFileSync(p, 'utf8')); } catch { pending++; continue; }
     try {
       const pin = readAnchorPin(root);
-      const anchorDir = pin?.anchorDir || item.anchorDir || process.env.LOGIDEAL_TOFU3_ANCHOR_DIR;
+      const anchorDir = pin?.anchorDir || item?.anchorDir || process.env.LOGIDEAL_TOFU3_ANCHOR_DIR;
       if (!anchorDir) { pending++; continue; }
       const anchor = loadAnchor(anchorDir);
-      const res = anchorDestroy(anchor, item.handleId, item.reason || 'shatter');
-      if (res.ok || res.code === 'unknown-handle') { try { unlinkSync(p); } catch { /* ignore */ } flushed++; } else pending++;
+      const handles = anchor.record.handles || {};
+      if (typeof item?.handleId !== 'string' || !Object.prototype.hasOwnProperty.call(handles, item.handleId)) {
+        // handle does not exist (already destroyed / foreign / fabricated): nothing to do
+        try { unlinkSync(p); } catch { /* ignore */ }
+        flushed++;
+        continue;
+      }
+      if (typeof item.dealId !== 'string' || typeof item.keyCommit !== 'string') {
+        // old or fabricated entry without the full binding: never guess a handle's identity
+        try { unlinkSync(p); } catch { /* ignore */ }
+        rejected++;
+        continue;
+      }
+      const reason = typeof item.reason === 'string' && item.reason ? item.reason : 'shatter';
+      const auth = signDestroyRequest(root, {
+        anchorId: anchor.record.anchorId, handleId: item.handleId,
+        dealId: item.dealId, keyCommit: item.keyCommit, reason,
+      });
+      const res = anchorDestroy(anchor, item.handleId, reason, auth);
+      if (res.ok || res.code === 'unknown-handle') { try { unlinkSync(p); } catch { /* ignore */ } flushed++; }
+      else if (res.code === 'unauthenticated') { try { unlinkSync(p); } catch { /* ignore */ } rejected++; }
+      else pending++;
     } catch { pending++; }
   }
-  return { flushed, pending };
+  return { flushed, pending, rejected };
 }
 
 /**
@@ -298,15 +388,24 @@ function shatterDeal(root, dealId, rec, reason, opts = {}) {
       anchorId: rec?.anchor?.anchorId ?? null, handleId: rec?.anchor?.handleId ?? null,
     }, null, 2));
   } catch { /* ignore */ }
-  // 3) anchor slot destroy (monotonic; released slots ignore destroy)
+  // 3) anchor slot destroy (monotonic; released slots ignore destroy) — signed by this root's
+  //    client key and bound to the handle's own anchorId/handleId/dealId/keyCommit.
   let anchorRes = null;
   if (rec?.anchor?.handleId && !opts.anchorAlreadyDone) {
     try {
       const anchor = resolveAnchorForRecord(root, rec, opts);
-      anchorRes = anchorDestroy(anchor, rec.anchor.handleId, reason);
+      if (rec.keyCommit) {
+        const auth = signDestroyRequest(root, {
+          anchorId: anchor.record.anchorId, handleId: rec.anchor.handleId,
+          dealId, keyCommit: rec.keyCommit, reason,
+        });
+        anchorRes = anchorDestroy(anchor, rec.anchor.handleId, reason, auth);
+      } else {
+        anchorRes = { ok: false, code: 'unauthenticated', note: 'record has no keyCommit to bind a destroy request' };
+      }
     } catch {
       queueAnchorPending(root, dealId, {
-        dealId, handleId: rec.anchor.handleId, reason, at: nowIso(),
+        dealId, handleId: rec.anchor.handleId, keyCommit: rec.keyCommit ?? null, reason, at: nowIso(),
         anchorDir: readAnchorPin(root)?.anchorDir ?? null,
       });
     }
@@ -323,9 +422,15 @@ export function tofuShatter(root, asset, reason = 'unauthorized-touch') {
     if (readMarker(root, id)) return { shattered: true, already: true, reason };
     return shatterDeal(root, id, found.rec, reason);
   }
-  // no local record: still zero the ciphertext if the ref is known
-  const ref = asset?.ref ? join(root, 'escrow', basename(String(asset.ref))) : null;
-  if (ref) zeroAndUnlink(ref);
+  // No local record resolved. Clean up the ciphertext only if the ref is not claimed by another
+  // tofu record — a repointed ref must never destroy an innocent deal's ciphertext.
+  const refName = asset?.ref ? basename(String(asset.ref)) : null;
+  if (refName) {
+    if (tofuRefOwner(root, refName)) {
+      return { shattered: false, reason, note: 'ref belongs to another tofu deal; nothing destroyed' };
+    }
+    zeroAndUnlink(join(root, 'escrow', refName));
+  }
   return { shattered: true, reason, note: 'no local tofu record' };
 }
 
@@ -391,6 +496,9 @@ export function tofuGuard(root, asset, context = 'non-verdict') {
  * with this root's client key (id.key), matching the policy pinned at seal time.
  */
 export function tofuInsert(root, asset, token) {
+  // A destroy queued while the anchor was unreachable must land BEFORE a verdict can: otherwise a
+  // restored old block could be released against a handle that should already be shattered.
+  retryAnchorPending(root);
   const found = findTofuRecord(root, asset);
   if (!found) {
     const mid = asset?.tofu?.dealId;
@@ -570,4 +678,18 @@ export function tofuOpenRecipient(root, asset, capsule, recipientPrivateKey, aad
   }, '');
   if (sha256Hex(plain) !== asset.sha256) throw new Error('tofu: envelope hash mismatch');
   return plain.subarray(SALT_LEN); // exact original bytes
+}
+
+/**
+ * REST delivery helper. The v3 tofu ciphertext encrypts salt(32) || plaintext (so the public
+ * asset.sha256 never equals a bare-plaintext hash); raw downloads must strip the envelope salt
+ * and return the exact original bytes. Legacy assets pass through untouched.
+ */
+export function tofuUnwrapEnvelopeForDelivery(asset, buf) {
+  if (asset?.tofu?.schema === TOFU3_SCHEMA) {
+    const sl = Number.isInteger(asset.tofu.saltLen) ? asset.tofu.saltLen : TOFU3_SALT_LEN;
+    if (!Buffer.isBuffer(buf) || buf.length < sl) throw new Error('tofu: decrypted envelope is shorter than its salt');
+    return buf.subarray(sl);
+  }
+  return buf;
 }

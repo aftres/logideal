@@ -28,12 +28,14 @@
 import {
   createCipheriv, createDecipheriv, createHash, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes,
 } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import {
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { createCapsule, capsuleCommit, x25519PublicFromB64, sha256Hex, fileKeyAad } from './filekey.js';
 import { canonicalize } from './canonical.js';
 import {
-  TOFU3_ANCHOR_SCHEMA, TOFU3_TOKEN_TYPE, TOFU3_INSERT_TYPE, TOFU3_MAX_ATTEMPTS_LIMIT,
+  TOFU3_ANCHOR_SCHEMA, TOFU3_TOKEN_TYPE, TOFU3_INSERT_TYPE, TOFU3_DESTROY_TYPE, TOFU3_MAX_ATTEMPTS_LIMIT,
   TOFU3_DEFAULT_MAX_ATTEMPTS, TOFU3_RECEIPT_TYPE, publicKeyB64Of, signingKeyOfPem,
   signCanonical, verifyCanonical, tofu3TokenHash, tofu3ReleaseReceiptPayload, isHex64, isIso,
 } from './tofu3-protocol.js';
@@ -51,11 +53,38 @@ function ownGet(handles, id) {
   return handles && Object.prototype.hasOwnProperty.call(handles, id) ? handles[id] : null;
 }
 
+function renameWithRetry(from, to) {
+  for (let i = 0; ; i++) {
+    try { renameSync(from, to); return; } catch (e) {
+      if (i >= 7 || !['EPERM', 'EACCES', 'EBUSY'].includes(e?.code)) { try { unlinkSync(from); } catch { /* ignore */ } throw e; }
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (i + 1)); } catch { /* ignore */ }
+    }
+  }
+}
+
+// Crash-durable replace: write tmp -> fsync(file) -> rename -> fsync(dir, best effort). Without
+// the file fsync a power loss right after the rename can leave a zero-length anchor/handle file.
+function writeDurable(p, data, mode = 0o600) {
+  mkdirSync(dirname(p), { recursive: true });
+  const tmp = `${p}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  const fd = openSync(tmp, 'w', mode);
+  try {
+    writeSync(fd, buf, 0, buf.length, 0);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameWithRetry(tmp, p);
+  try {
+    const dfd = openSync(dirname(p), 'r');
+    try { fsyncSync(dfd); } finally { closeSync(dfd); }
+  } catch { /* directory fsync not supported on this platform: rename is still atomic */ }
+}
+
 function saveAnchor(anchor) {
   const p = anchorPath(anchor.dir);
-  const tmp = `${p}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmp, JSON.stringify(anchor.record, null, 2), { mode: 0o600 });
-  renameSync(tmp, p);
+  writeDurable(p, JSON.stringify(anchor.record, null, 2), 0o600);
   return p;
 }
 
@@ -85,9 +114,7 @@ export function createAnchor(dir) {
       createdAt: nowIso(), handles: {},
     };
     rootKey.fill(0);
-    const tmp = `${p}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
-    renameSync(tmp, p);
+    writeDurable(p, JSON.stringify(record, null, 2), 0o600);
   }
   return loadAnchor(abs);
 }
@@ -112,7 +139,7 @@ export function anchorPublicInfo(anchor) {
 export function writeAnchorPin(root, { anchorDir, anchorId, edPublicB64 }) {
   const abs = resolve(String(anchorDir));
   const pin = { v: 3, anchorDir: abs, anchorId, edPublicB64 };
-  writeFileSync(join(root, 'tofu-anchor.json'), JSON.stringify(pin, null, 2), { mode: 0o600 });
+  writeDurable(join(root, 'tofu-anchor.json'), JSON.stringify(pin, null, 2), 0o600);
   return pin;
 }
 
@@ -338,16 +365,39 @@ export function anchorInsert(anchor, { handleId, box, token, requester }) {
   }
 }
 
-/** Destroy one handle (called by the local guard on any unauthorized touch). Released is final. */
-export function anchorDestroy(anchor, handleId, reason = 'shatter') {
+/**
+ * Destroy one handle (called by the local guard on any unauthorized touch). Released is final.
+ *
+ * The caller MUST prove it is the client the handle was sealed for: `auth` is a payload
+ * {v:3, type:'tofu3-destroy-request', anchorId, handleId, dealId, keyCommit, reason, at}
+ * signed by the handle's sealed client key. Anything else — an unsigned call, a wallet block
+ * or pending entry that merely names somebody else's handleId — is refused with no state change.
+ */
+export function anchorDestroy(anchor, handleId, reason = 'shatter', auth = null) {
   const h = ownGet(anchor.record.handles || {}, handleId);
   if (!h) return { ok: false, code: 'unknown-handle' };
+  // --- authorization: signed by the handle's own client key, bound to THIS handle ---
+  let payload = null;
+  try {
+    payload = auth && isPlainObj(auth.payload) ? auth.payload : null;
+    const authOk = !!payload && payload.v === 3 && payload.type === TOFU3_DESTROY_TYPE
+      && payload.anchorId === anchor.record.anchorId
+      && payload.handleId === handleId
+      && payload.dealId === h.dealId
+      && payload.keyCommit === h.keyCommit
+      && typeof payload.reason === 'string' && payload.reason.length > 0 && payload.reason.length <= 200
+      && isIso(payload.at)
+      && verifyCanonical(h.clientPub, payload, auth.sig);
+    if (!authOk) return { ok: false, code: 'unauthenticated', state: h.state };
+  } catch {
+    return { ok: false, code: 'unauthenticated', state: h.state };
+  }
   if (h.state === 'released') {
     return { ok: true, state: 'released', ignored: true, note: 'already released; the capsule cannot be recalled' };
   }
   if (h.state === 'shattered') return { ok: true, state: 'shattered', already: true };
   h.attempts = h.attempts;
-  shatterHandle(h, `local-touch:${String(reason).slice(0, 120)}`);
+  shatterHandle(h, `local-touch:${String(payload.reason).slice(0, 120)}`);
   saveAnchor(anchor);
   return { ok: true, state: 'shattered' };
 }

@@ -8,7 +8,7 @@
 // counter or un-release, forged released block, copied wallet dir without anchor, rogue anchor
 // pin, validation, pending-shatter queue.
 import { strict as assert } from 'node:assert';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -489,6 +489,84 @@ function badToken(id, asset) {
   assert.equal(existsSync(join(root2, 'escrow')) ? readdirSync(join(root2, 'escrow')).length : 0, 0, 'no orphan ciphertext left behind');
   assert.equal(Object.keys(loadAnchor(anchorDir).record.handles).length, handlesBefore, 'no anchor handle allocated');
   console.log('15) strict anchorSeal (real key parse, integer maxAttempts); pending-queue filename confined (no traversal); failed seal leaves no residue');
+}
+
+// ===== 16. guard ownership: strict per-deal resolution; a repointed field resolves NOTHING and never shatters/burns an innocent deal =====
+{
+  const idA = nextId(); const { asset: aA } = sealDeal(idA);
+  const idB = nextId(); const { asset: aB } = sealDeal(idB);
+  const recB = readBlock(idB);
+  // (a) asset A with a repointed ref (B's ciphertext): every identifier the asset carries must
+  //     agree, so it resolves to nothing -> fail closed; neither A nor B is destroyed.
+  const repointed = { ...aA, ref: aB.ref };
+  assert.throws(() => escrow.decryptToBuffer(root, repointed), /no local tofu record/);
+  assert.equal(existsSync(blockPath(idA)), true, 'A block untouched by the unresolvable asset');
+  assert.equal(existsSync(blockPath(idB)), true, 'innocent B block intact');
+  assert.equal(existsSync(join(root, 'escrow', aB.ref)), true, 'innocent B ciphertext intact');
+  assert.equal(anchorState(loadAnchor(anchorDir), recB.anchor.handleId).state, 'sealed', 'innocent B anchor handle still sealed');
+  // (b) burn() with the repointed asset must not unlink B's ciphertext or shatter B either
+  const burned = escrow.burn(root, repointed);
+  assert.equal(burned.burned, false, 'repointed ref is not burned');
+  assert.equal(existsSync(join(root, 'escrow', aB.ref)), true, 'B ciphertext survives burn() with a repointed ref');
+  assert.equal(existsSync(blockPath(idB)), true, 'B block survives');
+  assert.equal(anchorState(loadAnchor(anchorDir), recB.anchor.handleId).state, 'sealed');
+  // (c) B's own asset still shatters B (and only B)
+  assert.throws(() => escrow.verify(root, aB), /shattered/);
+  assert.equal(anchorState(loadAnchor(anchorDir), recB.anchor.handleId).state, 'shattered');
+  assert.equal(existsSync(blockPath(idA)), true, 'A survives B\'s shatter');
+  // (d) A's genuine asset still shatters A
+  assert.throws(() => escrow.verify(root, aA), /shattered/);
+  assert.equal(existsSync(blockPath(idA)), false);
+  console.log('16) strict guard ownership: a repointed ref resolves nothing and never shatters/burns an innocent deal');
+}
+
+// ===== 17. anchor destroy is signed by the sealed client key and bound to the handle's own identity =====
+{
+  const idA = nextId(); sealDeal(idA);
+  const idB = nextId(); const { asset: aB } = sealDeal(idB);
+  const recB = readBlock(idB);
+  const handleB = recB.anchor.handleId;
+  // unsigned / bogus auth -> refused, no state change
+  assert.equal(anchorDestroy(loadAnchor(anchorDir), handleB, 'unsigned').code, 'unauthenticated');
+  assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'sealed');
+  // planted registry block naming B's handleId (with its own dealId/keyCommit): touching it must not destroy B
+  const planted = {
+    v: 3, schema: TOFU_SCHEMA, dealId: 'planted_evil_1', ref: 'nope.enc', keyCommit: 'e'.repeat(64),
+    ciphertextSha256: 'f'.repeat(64),
+    anchor: { anchorId: recB.anchor.anchorId, handleId: handleB, edPublicB64: recB.anchor.edPublicB64 },
+    state: 'sealed', seq: 1,
+  };
+  writeFileSync(join(root, 'tofu', 'planted_evil_1.json'), JSON.stringify(planted));
+  assert.throws(() => escrow.verify(root, { tofu: { schema: TOFU_SCHEMA, dealId: 'planted_evil_1' } }), /shattered/);
+  assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'sealed', 'planted block cannot destroy B\'s anchor handle');
+  assert.equal(existsSync(blockPath(idB)), true, 'B block intact');
+  // poisoned pending entry: flush must refuse it (signed request names the wrong deal/keyCommit)
+  mkdirSync(join(root, 'tofu', 'anchor-pending'), { recursive: true });
+  writeFileSync(join(root, 'tofu', 'anchor-pending', 'poison_1.json'), JSON.stringify({
+    dealId: 'poison_1', handleId: handleB, keyCommit: 'e'.repeat(64), reason: 'poison', at: new Date().toISOString(),
+  }));
+  const fl = flushTofuAnchorQueue(root);
+  assert.equal(fl.rejected, 1, 'poisoned pending entry rejected');
+  assert.equal(fl.flushed, 0);
+  assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'sealed', 'poisoned pending entry cannot destroy B');
+  assert.equal(existsSync(join(root, 'tofu', 'anchor-pending', 'poison_1.json')), false, 'poisoned entry dropped');
+  // forged auth: correct names, signed by a foreign key -> unauthenticated
+  const { signingKeyOfPem, tofu3DestroyPayload, signCanonical } = await import('../src/tofu3-protocol.js');
+  const foreignKey = generateKeyPairSync('ed25519');
+  const fk = signingKeyOfPem(foreignKey.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const forgedPayload = tofu3DestroyPayload({
+    anchorId: recB.anchor.anchorId, handleId: handleB, dealId: idB, keyCommit: aB.keyCommit,
+    reason: 'forged', at: new Date().toISOString(),
+  });
+  const forgedAuth = { payload: forgedPayload, sig: signCanonical(fk.privateKey, forgedPayload) };
+  assert.equal(anchorDestroy(loadAnchor(anchorDir), handleB, 'forged', forgedAuth).code, 'unauthenticated');
+  assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'sealed');
+  // the genuine path still destroys: touching B with its real asset signs with B's sealed client key
+  assert.throws(() => escrow.verify(root, aB), /shattered/);
+  assert.equal(anchorState(loadAnchor(anchorDir), handleB).state, 'shattered');
+  rmSync(join(root, 'tofu', 'planted_evil_1.json'), { force: true });
+  rmSync(join(root, 'tofu', 'planted_evil_1.shattered.json'), { force: true });
+  console.log('17) anchor destroy requires the sealed client signature bound to (anchorId, handleId, dealId, keyCommit): poisoned registry/pending entries destroy nothing');
 }
 
 rmSync(base, { recursive: true, force: true });
